@@ -2,6 +2,13 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v1.2.2] - 2026-12-11
+
+### Fixed
+- **彻底解决 iOS Safari 每次重选文件只传完当前这批分片（3片或1片）就停住的问题**：
+  - 每次选文件创建独立 `<input type="file">` 并由上传任务持有至完成，不再在 `change` 事件里同步清空 `input.value = ""`（避免 iOS WebKit 提前回收沙盒临时文件句柄）。
+  - 恢复 Werkzeug `Connection: close` 避免 HTTP/1.1 Keep-Alive 半关闭导致的 `status: 0` TCP 重置；并为 `complete` 接口补充自动重试。
+
 ## [v1.2.1] - 2026-12-11
 
 ### Fixed

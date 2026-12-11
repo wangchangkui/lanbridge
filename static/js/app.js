@@ -209,9 +209,9 @@
   // Fast pure-JS deterministic fingerprint (works on plain HTTP LAN without crypto.subtle)
   async function computeFileFingerprint(file) {
     const sampleSize = 65536;
-    const headBuf = new Uint8Array(await file.slice(0, Math.min(sampleSize, file.size)).arrayBuffer());
+    const headBuf = new Uint8Array(await readBlobAsArrayBuffer(file.slice(0, Math.min(sampleSize, file.size))));
     const tailStart = Math.max(0, file.size - sampleSize);
-    const tailBuf = new Uint8Array(await file.slice(tailStart, file.size).arrayBuffer());
+    const tailBuf = new Uint8Array(await readBlobAsArrayBuffer(file.slice(tailStart, file.size)));
 
     let h1 = 0x811c9dc5;
     let h2 = 0x01000193;
@@ -454,10 +454,28 @@
   }
 
   // ==================== Resumable Chunked Upload Engine ====================
+  function readBlobAsArrayBuffer(blob) {
+    if (typeof blob.arrayBuffer === "function") {
+      return blob.arrayBuffer().catch(() => readBlobViaFileReader(blob));
+    }
+    return readBlobViaFileReader(blob);
+  }
+
+  function readBlobViaFileReader(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error("读取本地文件分片失败，请重新选择文件"));
+      reader.readAsArrayBuffer(blob);
+    });
+  }
+
   class UploadTask {
-    constructor(file) {
-      this.key = `${file.name}_${file.size}_${file.lastModified}_${Date.now()}`;
+    constructor(file, sourceInput = null) {
+      this.key = `${file.name}_${file.size}_${file.lastModified}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       this.file = file;
+      // Keep the originating <input type="file"> alive on iOS Safari so WebKit never revokes the sandbox file handle mid-upload
+      this.sourceInput = sourceInput;
       this.uploadId = null;
       this.fingerprint = "";
       this.chunkSize = CHUNK_SIZE;
@@ -471,6 +489,15 @@
       this.controllers = new Set();
       this.speedSamples = []; // { t, bytes }
       this.lastRenderedBytes = 0;
+    }
+
+    _releaseSourceInput() {
+      if (this.sourceInput) {
+        try {
+          this.sourceInput.remove();
+        } catch (_) {}
+        this.sourceInput = null;
+      }
     }
 
     get completedBytes() {
@@ -544,11 +571,21 @@
         this.status = "merging";
         renderActiveUploads();
 
-        const completed = await apiJson(`/api/uploads/${this.uploadId}/complete`, {
-          method: "POST",
-        });
+        let completed = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            completed = await apiJson(`/api/uploads/${this.uploadId}/complete`, {
+              method: "POST",
+            });
+            break;
+          } catch (err) {
+            if (attempt === 2) throw err;
+            await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+          }
+        }
 
         this.status = "done";
+        this._releaseSourceInput();
         upsertFile(completed.file);
         state.pendingUploads = state.pendingUploads.filter((p) => p.upload_id !== this.uploadId);
         renderPendingUploads();
@@ -613,7 +650,7 @@
       const start = chunkIdx * this.chunkSize;
       const end = Math.min(this.file.size, start + this.chunkSize);
       // Read slice into ArrayBuffer first to avoid iOS Safari WebKit File.slice XHR stalls
-      const arrayBuf = await this.file.slice(start, end).arrayBuffer();
+      const arrayBuf = await readBlobAsArrayBuffer(this.file.slice(start, end));
       if (this.status !== "uploading") {
         throw new Error("已暂停");
       }
@@ -720,6 +757,7 @@
       for (const abortFn of this.controllers) abortFn();
       this.controllers.clear();
       this.inFlightBytes.clear();
+      this._releaseSourceInput();
       if (this.uploadId) {
         fetch(`/api/uploads/${this.uploadId}`, { method: "DELETE" }).catch(() => {});
       }
@@ -738,15 +776,34 @@
     }, 120);
   }
 
-  function enqueueFiles(fileList) {
+  function enqueueFiles(fileList, sourceInput = null) {
     const files = Array.from(fileList || []);
     if (!files.length) return;
-    for (const file of files) {
-      const task = new UploadTask(file);
+    for (let i = 0; i < files.length; i++) {
+      // Attach sourceInput to the last task so it stays alive until upload completes
+      const task = new UploadTask(files[i], i === files.length - 1 ? sourceInput : null);
       state.activeTasks.set(task.key, task);
       task.start();
     }
     renderActiveUploads();
+  }
+
+  function openFreshFilePicker() {
+    // Create a dedicated <input type="file"> per pick and NEVER reset .value while uploading
+    // (clearing input.value synchronously inside `change` revokes iOS Safari's temporary file handle!)
+    const inp = document.createElement("input");
+    inp.type = "file";
+    inp.multiple = true;
+    inp.style.display = "none";
+    document.body.appendChild(inp);
+    inp.addEventListener("change", () => {
+      if (inp.files && inp.files.length) {
+        enqueueFiles(inp.files, inp);
+      } else {
+        inp.remove();
+      }
+    });
+    inp.click();
   }
 
   function renderActiveUploads() {
@@ -1506,11 +1563,10 @@
     });
 
     // File upload interactions
-    el.selectFileBtn.addEventListener("click", () => el.fileInput.click());
+    el.selectFileBtn.addEventListener("click", () => openFreshFilePicker());
     el.fileInput.addEventListener("change", (e) => {
       if (e.target.files && e.target.files.length) {
         enqueueFiles(e.target.files);
-        e.target.value = "";
       }
     });
 
@@ -1553,7 +1609,7 @@
       if (!btn) return;
       const action = btn.getAttribute("data-pending-action");
       if (action === "reselect") {
-        el.fileInput.click();
+        openFreshFilePicker();
       } else if (action === "discard") {
         const uploadId = btn.getAttribute("data-id");
         try {

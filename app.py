@@ -25,7 +25,6 @@ from flask import (
     stream_with_context,
 )
 from PIL import Image
-from werkzeug.serving import WSGIRequestHandler
 
 from clipboard_watcher import create_clipboard_watcher
 from db import Database
@@ -546,10 +545,9 @@ def main():
 
         threading.Thread(target=open_soon, daemon=True).start()
 
-    # Use Werkzeug threaded HTTP/1.1 server for fast keep-alive chunk transfers
+    # Use Werkzeug threaded server (HTTP/1.0 with clean Connection: close avoids keep-alive TCP RST on chunked POSTs)
     import logging
     logging.getLogger("werkzeug").setLevel(logging.WARNING)
-    WSGIRequestHandler.protocol_version = "HTTP/1.1"
     app.run(host="0.0.0.0", port=port, threaded=True, use_reloader=False)
 
 
