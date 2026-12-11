@@ -1,0 +1,427 @@
+import os
+import sqlite3
+import threading
+import time
+import hashlib
+from typing import Optional, List, Dict, Any
+
+MAX_CLIPBOARD_ITEMS = 100
+
+
+class Database:
+    def __init__(self, data_dir: str):
+        self.data_dir = data_dir
+        self.db_path = os.path.join(data_dir, "lanbridge.db")
+        self.clip_img_dir = os.path.join(data_dir, "clip_images")
+        self.files_dir = os.path.join(data_dir, "files")
+        self.tmp_dir = os.path.join(data_dir, "tmp_uploads")
+
+        os.makedirs(self.data_dir, exist_ok=True)
+        os.makedirs(self.clip_img_dir, exist_ok=True)
+        os.makedirs(self.files_dir, exist_ok=True)
+        os.makedirs(self.tmp_dir, exist_ok=True)
+
+        self._lock = threading.RLock()
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=15, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        return conn
+
+    def _init_schema(self):
+        with self._lock, self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS clipboard_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    content_type TEXT NOT NULL DEFAULT 'text',
+                    content TEXT NOT NULL DEFAULT '',
+                    image_filename TEXT,
+                    image_width INTEGER DEFAULT 0,
+                    image_height INTEGER DEFAULT 0,
+                    content_hash TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'windows',
+                    source_label TEXT NOT NULL DEFAULT 'Windows',
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_clip_updated ON clipboard_items(pinned DESC, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_clip_hash ON clipboard_items(content_hash);
+
+                CREATE TABLE IF NOT EXISTS shared_files (
+                    id TEXT PRIMARY KEY,
+                    original_name TEXT NOT NULL,
+                    stored_name TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+                    source TEXT NOT NULL DEFAULT 'web',
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_files_created ON shared_files(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS upload_sessions (
+                    upload_id TEXT PRIMARY KEY,
+                    fingerprint TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    total_size INTEGER NOT NULL,
+                    chunk_size INTEGER NOT NULL,
+                    total_chunks INTEGER NOT NULL,
+                    mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+                    source TEXT NOT NULL DEFAULT 'web',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_upload_fp ON upload_sessions(fingerprint);
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                """
+            )
+            # Default settings
+            conn.execute(
+                "INSERT OR IGNORE INTO settings(key, value) VALUES ('auto_sync_to_windows', '1')"
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO settings(key, value) VALUES ('watcher_enabled', '1')"
+            )
+            conn.commit()
+
+    # ---------------- Settings ----------------
+
+    def get_settings(self) -> Dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+            raw = {r["key"]: r["value"] for r in rows}
+            return {
+                "auto_sync_to_windows": raw.get("auto_sync_to_windows", "1") == "1",
+                "watcher_enabled": raw.get("watcher_enabled", "1") == "1",
+            }
+
+    def set_setting(self, key: str, value: bool) -> Dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)",
+                (key, "1" if value else "0"),
+            )
+            conn.commit()
+        return self.get_settings()
+
+    # ---------------- Clipboard ----------------
+
+    @staticmethod
+    def hash_text(text: str) -> str:
+        return hashlib.sha256(("text:" + text).encode("utf-8", errors="replace")).hexdigest()
+
+    @staticmethod
+    def hash_bytes(data: bytes) -> str:
+        return hashlib.sha256(b"img:" + data).hexdigest()
+
+    def _row_to_clip(self, row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["pinned"] = bool(d["pinned"])
+        if d.get("image_filename"):
+            d["image_url"] = f"/api/clipboard/image/{d['image_filename']}"
+        else:
+            d["image_url"] = None
+        return d
+
+    def add_clipboard_item(
+        self,
+        content_type: str,
+        content: str,
+        content_hash: str,
+        source: str,
+        source_label: str,
+        image_filename: Optional[str] = None,
+        image_width: int = 0,
+        image_height: int = 0,
+    ) -> Dict[str, Any]:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            # If the exact latest unpinned/matching item has the same hash, bump it to top instead of duplicating
+            existing = conn.execute(
+                "SELECT * FROM clipboard_items WHERE content_hash = ? ORDER BY updated_at DESC LIMIT 1",
+                (content_hash,),
+            ).fetchone()
+
+            if existing:
+                # If a duplicate image file was just written, remove the redundant new file
+                if image_filename and existing["image_filename"] and image_filename != existing["image_filename"]:
+                    new_path = os.path.join(self.clip_img_dir, image_filename)
+                    if os.path.exists(new_path):
+                        try:
+                            os.remove(new_path)
+                        except OSError:
+                            pass
+                conn.execute(
+                    "UPDATE clipboard_items SET updated_at = ?, source = ?, source_label = ? WHERE id = ?",
+                    (now, source, source_label, existing["id"]),
+                )
+                conn.commit()
+                updated = conn.execute(
+                    "SELECT * FROM clipboard_items WHERE id = ?", (existing["id"],)
+                ).fetchone()
+                return self._row_to_clip(updated)
+
+            cur = conn.execute(
+                """
+                INSERT INTO clipboard_items
+                (content_type, content, image_filename, image_width, image_height,
+                 content_hash, source, source_label, pinned, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                """,
+                (
+                    content_type,
+                    content,
+                    image_filename,
+                    image_width,
+                    image_height,
+                    content_hash,
+                    source,
+                    source_label,
+                    now,
+                    now,
+                ),
+            )
+            new_id = cur.lastrowid
+            self._prune_clipboard(conn)
+            conn.commit()
+            row = conn.execute("SELECT * FROM clipboard_items WHERE id = ?", (new_id,)).fetchone()
+            return self._row_to_clip(row)
+
+    def _prune_clipboard(self, conn: sqlite3.Connection):
+        """Keep at most MAX_CLIPBOARD_ITEMS unpinned entries (pinned items are preserved)."""
+        overflow = conn.execute(
+            """
+            SELECT id, image_filename FROM clipboard_items
+            WHERE pinned = 0
+            ORDER BY updated_at DESC
+            LIMIT -1 OFFSET ?
+            """,
+            (MAX_CLIPBOARD_ITEMS,),
+        ).fetchall()
+        for row in overflow:
+            conn.execute("DELETE FROM clipboard_items WHERE id = ?", (row["id"],))
+            if row["image_filename"]:
+                path = os.path.join(self.clip_img_dir, row["image_filename"])
+                if os.path.exists(path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+
+    def list_clipboard_items(
+        self, search: str = "", source: str = "", pinned_only: bool = False, limit: int = 200
+    ) -> List[Dict[str, Any]]:
+        clauses = []
+        params: List[Any] = []
+        if search:
+            clauses.append("content LIKE ?")
+            params.append(f"%{search}%")
+        if source and source in ("windows", "web"):
+            clauses.append("source = ?")
+            params.append(source)
+        if pinned_only:
+            clauses.append("pinned = 1")
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT * FROM clipboard_items
+            {where}
+            ORDER BY pinned DESC, updated_at DESC
+            LIMIT ?
+        """
+        params.append(min(max(limit, 1), 200))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [self._row_to_clip(r) for r in rows]
+
+    def get_clipboard_item(self, item_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM clipboard_items WHERE id = ?", (item_id,)).fetchone()
+            return self._row_to_clip(row) if row else None
+
+    def toggle_pin_clipboard(self, item_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM clipboard_items WHERE id = ?", (item_id,)).fetchone()
+            if not row:
+                return None
+            new_pin = 0 if row["pinned"] else 1
+            conn.execute("UPDATE clipboard_items SET pinned = ? WHERE id = ?", (new_pin, item_id))
+            conn.commit()
+            updated = conn.execute("SELECT * FROM clipboard_items WHERE id = ?", (item_id,)).fetchone()
+            return self._row_to_clip(updated)
+
+    def delete_clipboard_item(self, item_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT image_filename FROM clipboard_items WHERE id = ?", (item_id,)
+            ).fetchone()
+            if not row:
+                return False
+            conn.execute("DELETE FROM clipboard_items WHERE id = ?", (item_id,))
+            conn.commit()
+            if row["image_filename"]:
+                path = os.path.join(self.clip_img_dir, row["image_filename"])
+                if os.path.exists(path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+            return True
+
+    def clear_clipboard(self, include_pinned: bool = False) -> int:
+        with self._lock, self._connect() as conn:
+            if include_pinned:
+                rows = conn.execute("SELECT image_filename FROM clipboard_items").fetchall()
+                cur = conn.execute("DELETE FROM clipboard_items")
+            else:
+                rows = conn.execute(
+                    "SELECT image_filename FROM clipboard_items WHERE pinned = 0"
+                ).fetchall()
+                cur = conn.execute("DELETE FROM clipboard_items WHERE pinned = 0")
+            conn.commit()
+            for r in rows:
+                if r["image_filename"]:
+                    path = os.path.join(self.clip_img_dir, r["image_filename"])
+                    if os.path.exists(path):
+                        try:
+                            os.remove(path)
+                        except OSError:
+                            pass
+            return cur.rowcount
+
+    # ---------------- Shared Files ----------------
+
+    def add_shared_file(
+        self, file_id: str, original_name: str, stored_name: str, size: int, mime_type: str, source: str = "web"
+    ) -> Dict[str, Any]:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO shared_files (id, original_name, stored_name, size, mime_type, source, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (file_id, original_name, stored_name, size, mime_type, source, now),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM shared_files WHERE id = ?", (file_id,)).fetchone()
+            return self._row_to_file(row)
+
+    def _row_to_file(self, row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["download_url"] = f"/api/files/{d['id']}/download"
+        return d
+
+    def list_shared_files(self) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM shared_files ORDER BY created_at DESC").fetchall()
+            # Filter out any missing files cleanly
+            result = []
+            for r in rows:
+                full_path = os.path.join(self.files_dir, r["stored_name"])
+                if os.path.exists(full_path):
+                    result.append(self._row_to_file(r))
+            return result
+
+    def get_shared_file(self, file_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM shared_files WHERE id = ?", (file_id,)).fetchone()
+            return self._row_to_file(row) if row else None
+
+    def delete_shared_file(self, file_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT stored_name FROM shared_files WHERE id = ?", (file_id,)).fetchone()
+            if not row:
+                return False
+            conn.execute("DELETE FROM shared_files WHERE id = ?", (file_id,))
+            conn.commit()
+            path = os.path.join(self.files_dir, row["stored_name"])
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            return True
+
+    # ---------------- Upload Sessions (Resumable) ----------------
+
+    def find_upload_session_by_fingerprint(self, fingerprint: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM upload_sessions WHERE fingerprint = ? ORDER BY updated_at DESC LIMIT 1",
+                (fingerprint,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_upload_session(self, upload_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM upload_sessions WHERE upload_id = ?", (upload_id,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def create_upload_session(
+        self,
+        upload_id: str,
+        fingerprint: str,
+        filename: str,
+        total_size: int,
+        chunk_size: int,
+        total_chunks: int,
+        mime_type: str,
+        source: str = "web",
+    ) -> Dict[str, Any]:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO upload_sessions
+                (upload_id, fingerprint, filename, total_size, chunk_size, total_chunks, mime_type, source, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    upload_id,
+                    fingerprint,
+                    filename,
+                    total_size,
+                    chunk_size,
+                    total_chunks,
+                    mime_type,
+                    source,
+                    now,
+                    now,
+                ),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM upload_sessions WHERE upload_id = ?", (upload_id,)
+            ).fetchone()
+            return dict(row)
+
+    def touch_upload_session(self, upload_id: str):
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE upload_sessions SET updated_at = ? WHERE upload_id = ?",
+                (time.time(), upload_id),
+            )
+            conn.commit()
+
+    def list_upload_sessions(self) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM upload_sessions ORDER BY updated_at DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_upload_session(self, upload_id: str):
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM upload_sessions WHERE upload_id = ?", (upload_id,))
+            conn.commit()

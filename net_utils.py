@@ -1,0 +1,122 @@
+import ipaddress
+import socket
+import subprocess
+import re
+from typing import List, Dict
+
+
+def _score_ip(ip: str, adapter_name: str = "") -> int:
+    """Rank LAN IPv4 addresses so physical Wi-Fi/Ethernet adapters come first."""
+    name = adapter_name.lower()
+    score = 0
+
+    # Strongly penalize common virtual/tunnel adapters on Windows
+    virtual_keywords = [
+        "vethernet", "wsl", "hyper-v", "virtualbox", "vmware", "docker",
+        "loopback", "tailscale", "zerotier", "clash", "mihomo", "sing-box", "singbox",
+        "tun", "tap", "vpn", "bluetooth", "npcap", "hamachi", "radmin"
+    ]
+    if any(k in name for k in virtual_keywords):
+        score -= 100
+
+    # Prefer physical Wi-Fi / Ethernet names
+    if any(k in name for k in ["wi-fi", "wifi", "wlan", "无线", "ethernet", "以太网"]):
+        score += 50
+
+    try:
+        addr = ipaddress.IPv4Address(ip)
+        if addr.is_loopback or addr.is_link_local:
+            return -999
+        if ip.startswith("192.168."):
+            score += 30
+        elif ip.startswith("10."):
+            score += 20
+        elif ip.startswith("172."):
+            score += 10
+        # 198.18.x.x is commonly Fake-IP proxy TUN
+        if ip.startswith("198.18.") or ip.startswith("198.19."):
+            score -= 200
+    except Exception:
+        return -999
+
+    return score
+
+
+def _get_windows_ipconfig_ips() -> List[Dict[str, str]]:
+    """Parse Windows ipconfig output to pair adapter names with IPv4 addresses."""
+    results = []
+    try:
+        out = subprocess.check_output(
+            ["ipconfig"],
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        # Decode using system OEM/GBK or UTF-8 gracefully
+        text = None
+        for enc in ("gbk", "utf-8", "mbcs", "latin1"):
+            try:
+                text = out.decode(enc)
+                break
+            except Exception:
+                continue
+        if not text:
+            return results
+
+        current_adapter = ""
+        for raw_line in text.splitlines():
+            line = raw_line.rstrip()
+            if not line:
+                continue
+            if not line.startswith(" ") and line.endswith(":"):
+                current_adapter = line[:-1].strip()
+                continue
+            if "IPv4" in line or "IP Address" in line:
+                m = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", line)
+                if m:
+                    ip = m.group(1)
+                    if not ip.startswith("127.") and not ip.startswith("169.254."):
+                        results.append({"ip": ip, "adapter": current_adapter or "LAN"})
+    except Exception:
+        pass
+    return results
+
+
+def get_lan_addresses() -> List[Dict[str, str]]:
+    """Return sorted list of candidate LAN IPv4 addresses, best first."""
+    candidates: Dict[str, str] = {}
+
+    for item in _get_windows_ipconfig_ips():
+        candidates[item["ip"]] = item["adapter"]
+
+    # Primary outbound route trick (no packets sent)
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.5)
+        s.connect(("223.5.5.5", 80))
+        primary_ip = s.getsockname()[0]
+        s.close()
+        if primary_ip and not primary_ip.startswith("127.") and primary_ip not in candidates:
+            candidates[primary_ip] = "Primary Network"
+    except Exception:
+        pass
+
+    # Fallback via hostname
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if not ip.startswith("127.") and not ip.startswith("169.254.") and ip not in candidates:
+                candidates[ip] = "Host Adapter"
+    except Exception:
+        pass
+
+    ranked = [
+        {"ip": ip, "adapter": adapter, "score": _score_ip(ip, adapter)}
+        for ip, adapter in candidates.items()
+        if _score_ip(ip, adapter) > -500
+    ]
+    ranked.sort(key=lambda x: x["score"], reverse=True)
+
+    if not ranked:
+        ranked = [{"ip": "127.0.0.1", "adapter": "Localhost", "score": 0}]
+
+    return [{"ip": r["ip"], "adapter": r["adapter"]} for r in ranked]

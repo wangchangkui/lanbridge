@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LanBridge · 局域网剪贴板与文件传输</title>
+  <link rel="stylesheet" href="/static/css/style.css?v=4">
+</head>
+<body>
+  <!-- Top Utility Bar -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <div class="brand-mark">
+          <span class="brand-icon" aria-hidden="true">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+              <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+            </svg>
+          </span>
+          <span>LanBridge</span>
+        </div>
+        <span class="brand-divider" aria-hidden="true"></span>
+        <span class="brand-tagline">局域网剪贴板与文件传输</span>
+      </div>
+
+      <div class="topbar-actions">
+        <div id="liveStatus" class="live-status" role="status" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="liveStatusText">连接中</span>
+        </div>
+
+        <div class="lan-address-bar" title="在 Mac 或手机浏览器输入此地址">
+          <svg class="lan-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10"/>
+            <line x1="2" y1="12" x2="22" y2="12"/>
+            <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+          </svg>
+          <span id="lanUrlText" class="lan-url-text">http://127.0.0.1:8787</span>
+          <span class="lan-sep" aria-hidden="true"></span>
+          <button id="copyUrlBtn" type="button" class="lan-btn" aria-label="复制局域网访问地址" title="复制地址">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="13" height="13" rx="2"/>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+            </svg>
+            <span>复制</span>
+          </button>
+          <button id="openQrBtn" type="button" class="lan-btn" aria-label="显示扫码连接和全部地址" title="扫码与更多地址">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="7" height="7" rx="1"/>
+              <rect x="14" y="3" width="7" height="7" rx="1"/>
+              <rect x="3" y="14" width="7" height="7" rx="1"/>
+              <path d="M14 14h3v3h-3zM20 14v3h-3M14 20h6"/>
+            </svg>
+            <span>扫码</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- Persistent Dismissible Error Alert -->
+  <div id="alertBar" class="alert-bar" hidden role="alert">
+    <div class="alert-inner">
+      <div class="alert-msg">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="10"/>
+          <line x1="12" y1="8" x2="12" y2="12"/>
+          <line x1="12" y1="16" x2="12.01" y2="16"/>
+        </svg>
+        <span id="alertText"></span>
+      </div>
+      <button id="alertDismissBtn" type="button" class="alert-dismiss">关闭</button>
+    </div>
+  </div>
+
+  <!-- Mobile / Tablet Segmented Tab Switcher -->
+  <nav class="mobile-tabs" aria-label="功能切换">
+    <div class="segmented" role="tablist">
+      <button id="tabClipboard" type="button" class="seg-btn active" role="tab" aria-selected="true" aria-controls="clipboardPane">
+        <span>剪贴板</span>
+        <span id="mobileClipCount" class="count-pill">0</span>
+      </button>
+      <button id="tabFiles" type="button" class="seg-btn" role="tab" aria-selected="false" aria-controls="filesPane">
+        <span>文件传输</span>
+        <span id="mobileFileCount" class="count-pill">0</span>
+      </button>
+    </div>
+  </nav>
+
+  <!-- Main 2-Column Precision Workbench -->
+  <main class="workbench">
+    <!-- Left Pane: Clipboard Sync -->
+    <section id="clipboardPane" class="pane" aria-labelledby="clipboardHeading">
+      <div class="pane-header">
+        <div class="pane-title-wrap">
+          <h1 id="clipboardHeading" class="pane-title">剪贴板流</h1>
+          <span id="clipCountBadge" class="count-pill">0 / 100</span>
+        </div>
+        <button id="clearClipsBtn" type="button" class="btn btn-danger-ghost" title="清空未置顶的剪贴板记录">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="3 6 5 6 21 6"/>
+            <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+            <path d="M10 11v6M14 11v6"/>
+          </svg>
+          <span>清空记录</span>
+        </button>
+      </div>
+
+      <!-- Quick Paste / Send Composer (for Mac / Browser -> Windows) -->
+      <div class="composer">
+        <div class="composer-box">
+          <label for="composerInput" class="sr-only">输入或粘贴要同步的文本或截图</label>
+          <textarea
+            id="composerInput"
+            class="composer-textarea"
+            placeholder="在 Mac 或浏览器中直接粘贴文本 / 截图（Cmd+V），即可同步给 Windows..."
+          ></textarea>
+
+          <div id="composerImagePreview" class="composer-preview" hidden>
+            <div class="composer-preview-left">
+              <img id="composerPreviewImg" src="" alt="待发送的截图预览">
+              <div>
+                <div style="font-size:13px;font-weight:600;">已捕获剪贴板图片</div>
+                <div id="composerPreviewMeta" style="font-size:12px;color:var(--ink-tertiary);"></div>
+              </div>
+            </div>
+            <button id="clearPreviewBtn" type="button" class="btn btn-ghost">移除</button>
+          </div>
+
+          <div class="composer-footer">
+            <div class="composer-hint">
+              <span>支持文本与截图</span>
+              <span><span class="kbd">⌘</span> / <span class="kbd">Ctrl</span> + <span class="kbd">Enter</span> 快速发送</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <input id="pasteImageFileInput" type="file" accept="image/*" hidden>
+              <button id="pickClipImageBtn" type="button" class="btn btn-secondary" title="选择图片发送到剪贴板">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="3" width="18" height="18" rx="2"/>
+                  <circle cx="8.5" cy="8.5" r="1.5"/>
+                  <polyline points="21 15 16 10 5 21"/>
+                </svg>
+                <span>发图</span>
+              </button>
+              <button id="sendClipBtn" type="button" class="btn btn-primary">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="22" y1="2" x2="11" y2="13"/>
+                  <polygon points="22 2 15 22 11 13 2 9 22 2"/>
+                </svg>
+                <span>发送到剪贴板</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Search & Filter Bar -->
+      <div class="clip-toolbar">
+        <div class="search-wrap">
+          <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="8"/>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+          </svg>
+          <label for="clipSearchInput" class="sr-only">搜索剪贴板历史</label>
+          <input id="clipSearchInput" type="search" class="search-input" placeholder="搜索剪贴板内容...">
+        </div>
+        <div class="filter-pills" role="group" aria-label="按来源筛选">
+          <button type="button" class="filter-pill active" data-filter="all">全部</button>
+          <button type="button" class="filter-pill" data-filter="windows">Windows</button>
+          <button type="button" class="filter-pill" data-filter="web">Mac / 网页</button>
+          <button type="button" class="filter-pill" data-filter="pinned">已置顶</button>
+        </div>
+      </div>
+
+      <!-- Clipboard Items Stream -->
+      <div id="clipList" class="clip-list" aria-live="polite"></div>
+    </section>
+
+    <!-- Right Pane: Resumable LAN File Transfer -->
+    <section id="filesPane" class="pane" aria-labelledby="filesHeading">
+      <div class="pane-header">
+        <div class="pane-title-wrap">
+          <h2 id="filesHeading" class="pane-title">局域网文件传输</h2>
+          <span id="fileCountBadge" class="count-pill">0</span>
+        </div>
+        <span class="pane-subtitle">4 MB 分片 · 支持大文件断点续传</span>
+      </div>
+
+      <!-- Dropzone -->
+      <div class="dropzone-section">
+        <div id="fileDropzone" class="dropzone">
+          <div class="dropzone-icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="17 8 12 3 7 8"/>
+              <line x1="12" y1="3" x2="12" y2="15"/>
+            </svg>
+          </div>
+          <p class="dropzone-title">拖拽文件到此处上传</p>
+          <p class="dropzone-desc">支持单个文件、压缩包与 GB 级大文件，断网或刷新后重新选择同一文件可自动续传</p>
+          <div class="dropzone-actions">
+            <input id="fileInput" type="file" multiple hidden>
+            <button id="selectFileBtn" type="button" class="btn btn-primary">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                <polyline points="14 2 14 8 20 8"/>
+                <line x1="12" y1="18" x2="12" y2="12"/>
+                <line x1="9" y1="15" x2="15" y2="15"/>
+              </svg>
+              <span>选择文件上传</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Active Transfers -->
+      <div id="activeUploadsSection" class="transfer-section" hidden>
+        <div class="section-heading">
+          <span>正在传输</span>
+          <span id="activeUploadCount" class="count-pill">0</span>
+        </div>
+        <div id="activeUploadsList"></div>
+      </div>
+
+      <!-- Pending Resumable Sessions from Server -->
+      <div id="pendingUploadsSection" class="transfer-section" hidden>
+        <div class="section-heading">
+          <span>可续传的未完成任务</span>
+          <span class="pane-subtitle">重新选择原文件即可接着传</span>
+        </div>
+        <div id="pendingUploadsList"></div>
+      </div>
+
+      <!-- Batch Download Bar -->
+      <div id="batchBar" class="batch-bar" hidden>
+        <span id="batchCountText" style="font-size:13.5px;font-weight:600;color:var(--color-primary);">已选 0 个文件</span>
+        <div style="display:flex;gap:8px;">
+          <button id="batchClearBtn" type="button" class="btn btn-ghost">取消选择</button>
+          <button id="batchZipBtn" type="button" class="btn btn-primary">打包下载 (.zip)</button>
+        </div>
+      </div>
+
+      <!-- Shared Files List -->
+      <div id="fileList" class="file-list"></div>
+    </section>
+  </main>
+
+  <!-- QR & LAN URL Modal -->
+  <div id="qrModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="qrModalTitle">
+    <div class="modal-panel">
+      <div class="modal-header">
+        <h3 id="qrModalTitle" class="modal-title">局域网访问地址</h3>
+        <button id="closeQrModalBtn" type="button" class="icon-btn" aria-label="关闭弹窗">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+      <div id="qrBox" class="qr-box"></div>
+      <p style="margin:0 0 12px;font-size:13px;color:var(--ink-secondary);text-align:center;">
+        在 Mac 或手机浏览器输入下方地址，或直接扫码打开
+      </p>
+      <div id="urlOptionsList" class="url-list"></div>
+    </div>
+  </div>
+
+  <!-- Image Lightbox Modal (Zoom / Pan / 1:1 Viewer) -->
+  <div id="lightboxModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-label="图片预览">
+    <div class="modal-panel lightbox">
+      <div class="modal-header lightbox-header">
+        <h3 id="lightboxTitle" class="modal-title">图片预览</h3>
+        <div class="lightbox-toolbar">
+          <div class="zoom-controls" role="group" aria-label="图片缩放控制">
+            <button id="zoomOutBtn" type="button" class="icon-btn" aria-label="缩小" title="缩小 (-)">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8"/>
+                <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+                <line x1="8" y1="11" x2="14" y2="11"/>
+              </svg>
+            </button>
+            <button id="zoomResetBtn" type="button" class="zoom-label-btn" title="点击重置为适应窗口 (0)">100%</button>
+            <button id="zoomInBtn" type="button" class="icon-btn" aria-label="放大" title="放大 (+)">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8"/>
+                <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+                <line x1="11" y1="8" x2="11" y2="14"/>
+                <line x1="8" y1="11" x2="14" y2="11"/>
+              </svg>
+            </button>
+            <button id="zoomActualBtn" type="button" class="action-btn" title="切换 1:1 原始像素大小 (1)">1:1</button>
+            <button id="zoomFitBtn" type="button" class="action-btn" title="适应窗口大小 (0)">适应</button>
+          </div>
+          <a id="lightboxDownload" href="#" download class="btn btn-secondary">下载原图</a>
+          <button id="closeLightboxBtn" type="button" class="icon-btn" aria-label="关闭预览">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18"/>
+              <line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div id="lightboxStage" class="lightbox-stage">
+        <img id="lightboxImg" class="lightbox-img" src="" alt="剪贴板图片大图" draggable="false">
+      </div>
+      <div class="lightbox-footer">
+        滚轮缩放 · 双击放大/还原 · 放大后按住拖动查看局部 · 快捷键 + / - / 0 / Esc
+      </div>
+    </div>
+  </div>
+
+  <!-- Auto-dismissing Confirmation Toasts -->
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+  <script src="/static/js/qrcode.js?v=4"></script>
+  <script src="/static/js/app.js?v=4"></script>
+</body>
+</html>

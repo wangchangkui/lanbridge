@@ -1,0 +1,27 @@
+# Runtime data & user privacy (NEVER commit)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Build & release artifacts
+build/
+dist/
+release/
+*.spec
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Editor & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
