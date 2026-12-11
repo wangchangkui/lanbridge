@@ -82,8 +82,17 @@ def build_windows(version: str, release_dir: str, dist_dir: str):
     return zip_path, zip_name
 
 
+def normalize_linux_arch() -> str:
+    raw = (platform.machine() or "x86_64").lower()
+    if raw in ("aarch64", "arm64"):
+        return "arm64"
+    if raw in ("x86_64", "amd64"):
+        return "x86_64"
+    return raw
+
+
 def build_linux(version: str, release_dir: str, dist_dir: str):
-    arch = platform.machine().lower() or "x86_64"
+    arch = normalize_linux_arch()
     cmd = [
         sys.executable,
         "-m",
@@ -194,10 +203,10 @@ def main():
 
     if sys.platform == "win32":
         pkg_path, pkg_name = build_windows(version, release_dir, dist_dir)
-        sums_name = "SHA256SUMS-windows.txt"
+        sums_name = "SHA256SUMS-win64.txt"
     elif sys.platform.startswith("linux"):
         pkg_path, pkg_name = build_linux(version, release_dir, dist_dir)
-        sums_name = "SHA256SUMS-linux.txt"
+        sums_name = f"SHA256SUMS-linux-{normalize_linux_arch()}.txt"
     else:
         raise RuntimeError(f"Unsupported build platform: {sys.platform}")
 

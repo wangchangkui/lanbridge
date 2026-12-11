@@ -2,6 +2,13 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v1.2.0] - 2026-12-11
+
+### Added
+- **原生 ARM64 (aarch64) Linux 支持**：
+  - GitHub Actions 新增原生 `ubuntu-24.04-arm` 构建与实跑冒烟测试任务，自动产出 `LanBridge-vX.Y.Z-linux-arm64.tar.gz`（适用于树莓派 4/5、香橙派、ARM NAS、ARM 云服务器与 Apple Silicon Linux 虚拟机）。
+  - `build_release.py` 自动规范架构命名（`aarch64` → `arm64`）并按平台生成独立 SHA-256 校验文件，发布时自动合并到 `SHA256SUMS.txt`。
+
 ## [v1.1.0] - 2026-12-11
 
 ### Added

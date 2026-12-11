@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release version tag (e.g. v1.1.0)"
+        description: "Release version tag (e.g. v1.2.0)"
         required: true
-        default: "v1.1.0"
+        default: "v1.2.0"
 
 permissions:
   contents: write
@@ -48,13 +48,21 @@ jobs:
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-windows
+          name: release-win64
           path: |
             release/LanBridge-*-win64.zip
-            release/SHA256SUMS-windows.txt
+            release/SHA256SUMS-win64.txt
 
   build-linux:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -80,14 +88,14 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Build Linux release package
+      - name: Build Linux (${{ matrix.arch }}) release package
         run: python build_release.py --version ${{ steps.meta.outputs.tag }}
 
-      - name: Smoke-test Linux binary
+      - name: Smoke-test Linux (${{ matrix.arch }}) binary
         shell: bash
         run: |
           TMP_DIR=$(mktemp -d)
-          tar -xzf release/LanBridge-${{ steps.meta.outputs.tag }}-linux-*.tar.gz -C "$TMP_DIR"
+          tar -xzf release/LanBridge-${{ steps.meta.outputs.tag }}-linux-${{ matrix.arch }}.tar.gz -C "$TMP_DIR"
           "$TMP_DIR/LanBridge/LanBridge" --cli --port 18787 &
           PID=$!
           sleep 3
@@ -97,13 +105,13 @@ jobs:
           wait "$PID" || true
           rm -rf "$TMP_DIR"
 
-      - name: Upload Linux artifact
+      - name: Upload Linux (${{ matrix.arch }}) artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-linux
+          name: release-linux-${{ matrix.arch }}
           path: |
-            release/LanBridge-*-linux-*.tar.gz
-            release/SHA256SUMS-linux.txt
+            release/LanBridge-*-linux-${{ matrix.arch }}.tar.gz
+            release/SHA256SUMS-linux-${{ matrix.arch }}.txt
 
   publish-release:
     needs: [build-windows, build-linux]
@@ -129,8 +137,8 @@ jobs:
       - name: Combine SHA256SUMS
         shell: bash
         run: |
-          cat dist-release/SHA256SUMS-windows.txt dist-release/SHA256SUMS-linux.txt > dist-release/SHA256SUMS.txt
-          rm -f dist-release/SHA256SUMS-windows.txt dist-release/SHA256SUMS-linux.txt
+          cat dist-release/SHA256SUMS-*.txt | sort -k2 > dist-release/SHA256SUMS.txt
+          rm -f dist-release/SHA256SUMS-*.txt
           ls -lh dist-release/
 
       - name: Publish GitHub Release

@@ -39,10 +39,12 @@
 2. 双击 `LanBridge.exe` 即可启动（无需安装 Python），在 Mac / 手机浏览器打开窗口显示的局域网地址即可。
 3. 如同一局域网下的 Mac 首次无法访问，请右键管理员运行压缩包内的 `放行防火墙8787端口` 脚本。
 
-### 方式二：Linux 免安装版（x86_64）
-1. 前往 [Releases](../../releases) 下载最新的 `LanBridge-vX.Y.Z-linux-x86_64.tar.gz` 并解压：
+### 方式二：Linux 免安装版（支持 `x86_64` 与 `ARM64 / aarch64`）
+1. 前往 [Releases](../../releases) 根据架构下载对应压缩包并解压：
+   * x86_64（普通 PC / 云服务器）：`LanBridge-vX.Y.Z-linux-x86_64.tar.gz`
+   * ARM64（树莓派 4/5、香橙派、ARM NAS、ARM 云服务器、Apple Silicon Linux 虚拟机）：`LanBridge-vX.Y.Z-linux-arm64.tar.gz`
    ```bash
-   tar -xzf LanBridge-v1.1.0-linux-x86_64.tar.gz
+   tar -xzf LanBridge-v1.2.0-linux-arm64.tar.gz   # x86_64 请换为 linux-x86_64
    cd LanBridge
    chmod +x ./LanBridge
    ./LanBridge --cli          # 终端 / 服务器模式
@@ -87,9 +89,9 @@ pip install -r requirements-build.txt
 python build_release.py --version v1.1.0
 ```
 
-* 在 Windows 上运行会生成 `release/LanBridge-v1.1.0-win64.zip`
-* 在 Linux 上运行会生成 `release/LanBridge-v1.1.0-linux-x86_64.tar.gz`
-* 推送 `v*` Tag 时，GitHub Actions（[`.github/workflows/release.yml`](./.github/workflows/release.yml)）会自动并行构建 **Windows + Linux 双平台产物**并发布到 GitHub Releases。
+* 在 Windows 上运行会生成 `release/LanBridge-v1.2.0-win64.zip`
+* 在 Linux 上运行会按当前架构生成 `release/LanBridge-v1.2.0-linux-x86_64.tar.gz` 或 `release/LanBridge-v1.2.0-linux-arm64.tar.gz`
+* 推送 `v*` Tag 时，GitHub Actions（[`.github/workflows/release.yml`](./.github/workflows/release.yml)）会自动并行构建 **Windows x64 + Linux x86_64 + Linux ARM64 三平台产物**并发布到 GitHub Releases。
 
 ---
 
