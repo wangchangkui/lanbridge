@@ -5,6 +5,7 @@ import os
 import queue
 import re
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -25,7 +26,7 @@ from flask import (
 )
 from PIL import Image
 
-from clipboard_watcher import WindowsClipboardWatcher
+from clipboard_watcher import create_clipboard_watcher
 from db import Database
 from net_utils import get_lan_addresses
 from paths import get_data_dir, get_resource_dir
@@ -97,7 +98,7 @@ def create_app(port: int = 8787, start_watcher: bool = True):
     def on_windows_clip(item: Dict[str, Any]):
         bus.publish("clipboard_added", item)
 
-    watcher = WindowsClipboardWatcher(db=db, on_new_item=on_windows_clip)
+    watcher = create_clipboard_watcher(db=db, on_new_item=on_windows_clip)
     if start_watcher:
         watcher.start()
 
@@ -131,6 +132,8 @@ def create_app(port: int = 8787, start_watcher: bool = True):
         return jsonify(
             {
                 "hostname": socket.gethostname(),
+                "platform": sys.platform,
+                "clipboard_backend": getattr(watcher, "backend_name", "none"),
                 "port": p,
                 "primary_url": urls[0]["url"] if urls else f"http://127.0.0.1:{p}",
                 "urls": urls,
@@ -516,14 +519,18 @@ def main():
     addrs = get_lan_addresses()
     primary = addrs[0]["ip"] if addrs else "127.0.0.1"
 
+    backend_name = getattr(app.extensions.get("watcher"), "backend_name", "none")
     print("\n" + "=" * 62)
     print("  LanBridge 局域网剪贴板 & 大文件断点续传服务已启动")
     print("=" * 62)
     print(f"  本机访问地址 :  http://127.0.0.1:{port}")
     for a in addrs[:4]:
-        print(f"  Mac/手机访问 :  http://{a['ip']}:{port}   ({a['adapter']})")
+        print(f"  局域网访问   :  http://{a['ip']}:{port}   ({a['adapter']})")
     print("-" * 62)
-    print("  Windows 剪贴板监听: 已运行 (按下 Ctrl+C 自动同步，保留近 100 条)")
+    if backend_name in ("win32", "wayland", "xclip", "xsel"):
+        print(f"  本机剪贴板监听: 已运行 ({backend_name}, 按 Ctrl+C 自动同步，保留近 100 条)")
+    else:
+        print("  本机剪贴板监听: 无桌面环境/未安装 wl-clipboard 或 xclip（纯网页同步模式）")
     print("  按 Ctrl+C 停止服务")
     print("=" * 62 + "\n", flush=True)
 

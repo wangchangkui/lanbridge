@@ -1,22 +1,305 @@
 import ctypes
 import io
 import os
+import shutil
+import subprocess
+import sys
 import threading
 import time
 import traceback
 import uuid
 from typing import Callable, Optional, Tuple
 
-import win32clipboard
-import win32con
-from PIL import Image, ImageGrab
+from PIL import Image
 
 from db import Database
 
-user32 = ctypes.windll.user32
+if sys.platform == "win32":
+    import win32clipboard
+    import win32con
+    from PIL import ImageGrab
+
+    user32 = ctypes.windll.user32
+else:
+    win32clipboard = None
+    win32con = None
+    ImageGrab = None
+    user32 = None
 
 IMAGE_FILE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
 MAX_IMAGE_FILE_BYTES = 25 * 1024 * 1024  # 25 MB
+
+
+class NoopClipboardWatcher:
+    """Fallback watcher for headless Linux servers without a desktop clipboard."""
+
+    def __init__(self, db: Database, on_new_item: Callable[[dict], None]):
+        self.db = db
+        self.on_new_item = on_new_item
+        self.backend_name = "headless"
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def write_text(self, text: str) -> bool:
+        return False
+
+    def write_image_file(self, image_path: str) -> bool:
+        return False
+
+
+class LinuxClipboardWatcher:
+    """
+    Cross-desktop Linux clipboard watcher supporting Wayland (wl-clipboard)
+    and X11 (xclip / xsel), capturing both UTF-8 text and PNG images,
+    with loop-free bidirectional write-back.
+    """
+
+    def __init__(self, db: Database, on_new_item: Callable[[dict], None]):
+        self.db = db
+        self.on_new_item = on_new_item
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._clip_lock = threading.RLock()
+        self._last_hash: Optional[str] = None
+        self._ignored_hash: Optional[str] = None
+        self._ignored_until: float = 0.0
+        self.backend_name = self._detect_backend()
+
+    @staticmethod
+    def _detect_backend() -> str:
+        has_wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
+        has_x11 = bool(os.environ.get("DISPLAY"))
+        if has_wayland and shutil.which("wl-paste") and shutil.which("wl-copy"):
+            return "wayland"
+        if has_x11 and shutil.which("xclip"):
+            return "xclip"
+        if has_x11 and shutil.which("xsel"):
+            return "xsel"
+        if shutil.which("wl-paste") and shutil.which("wl-copy"):
+            return "wayland"
+        if shutil.which("xclip"):
+            return "xclip"
+        if shutil.which("xsel"):
+            return "xsel"
+        return "none"
+
+    def start(self):
+        if self.backend_name == "none":
+            return
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        # Seed initial hash so existing clipboard isn't re-emitted on startup
+        self._seed_initial_hash()
+        self._thread = threading.Thread(
+            target=self._run, name="LinuxClipboardWatcher", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self):
+        self._stop_event.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+    def _seed_initial_hash(self):
+        kind, payload = self._read_current_payload()
+        if kind == "text" and isinstance(payload, str):
+            self._last_hash = self.db.hash_text(payload)
+        elif kind == "image" and isinstance(payload, bytes):
+            self._last_hash = self.db.hash_bytes(payload)
+
+    def _is_ignored(self, content_hash: str) -> bool:
+        if self._ignored_hash == content_hash and time.time() < self._ignored_until:
+            self._ignored_hash = None
+            return True
+        return False
+
+    def write_text(self, text: str) -> bool:
+        if self.backend_name == "none":
+            return False
+        content_hash = self.db.hash_text(text)
+        data = text.encode("utf-8")
+        with self._clip_lock:
+            self._ignored_hash = content_hash
+            self._ignored_until = time.time() + 3.0
+            self._last_hash = content_hash
+            try:
+                if self.backend_name == "wayland":
+                    subprocess.run(["wl-copy"], input=data, timeout=2, check=True)
+                    return True
+                if self.backend_name == "xclip":
+                    subprocess.run(
+                        ["xclip", "-selection", "clipboard", "-i"],
+                        input=data,
+                        timeout=2,
+                        check=True,
+                    )
+                    return True
+                if self.backend_name == "xsel":
+                    subprocess.run(
+                        ["xsel", "--clipboard", "--input"],
+                        input=data,
+                        timeout=2,
+                        check=True,
+                    )
+                    return True
+            except Exception:
+                return False
+        return False
+
+    def write_image_file(self, image_path: str) -> bool:
+        if self.backend_name not in ("wayland", "xclip") or not os.path.isfile(image_path):
+            return False
+        try:
+            with open(image_path, "rb") as f:
+                raw_png = f.read()
+        except Exception:
+            return False
+        img_hash = self.db.hash_bytes(raw_png)
+        with self._clip_lock:
+            self._ignored_hash = img_hash
+            self._ignored_until = time.time() + 3.0
+            self._last_hash = img_hash
+            try:
+                if self.backend_name == "wayland":
+                    subprocess.run(
+                        ["wl-copy", "--type", "image/png"],
+                        input=raw_png,
+                        timeout=3,
+                        check=True,
+                    )
+                    return True
+                if self.backend_name == "xclip":
+                    subprocess.run(
+                        ["xclip", "-selection", "clipboard", "-t", "image/png", "-i"],
+                        input=raw_png,
+                        timeout=3,
+                        check=True,
+                    )
+                    return True
+            except Exception:
+                return False
+        return False
+
+    def _run(self):
+        while not self._stop_event.is_set():
+            try:
+                settings = self.db.get_settings()
+                if settings.get("watcher_enabled", True):
+                    self._poll_once()
+            except Exception:
+                pass
+            time.sleep(0.45)
+
+    def _poll_once(self):
+        with self._clip_lock:
+            kind, payload = self._read_current_payload()
+            if kind == "text" and isinstance(payload, str) and payload != "":
+                h = self.db.hash_text(payload)
+                if h == self._last_hash or self._is_ignored(h):
+                    return
+                self._last_hash = h
+                item = self.db.add_clipboard_item(
+                    content_type="text",
+                    content=payload,
+                    content_hash=h,
+                    source="windows",
+                    source_label="Linux",
+                )
+                self.on_new_item(item)
+            elif kind == "image" and isinstance(payload, bytes) and len(payload) > 16:
+                h = self.db.hash_bytes(payload)
+                if h == self._last_hash or self._is_ignored(h):
+                    return
+                self._last_hash = h
+                try:
+                    with Image.open(io.BytesIO(payload)) as im:
+                        w, ht = im.size
+                except Exception:
+                    return
+                filename = f"clip_{int(time.time())}_{uuid.uuid4().hex[:8]}.png"
+                full_path = os.path.join(self.db.clip_img_dir, filename)
+                with open(full_path, "wb") as f:
+                    f.write(payload)
+                item = self.db.add_clipboard_item(
+                    content_type="image",
+                    content=f"截图 {w}×{ht}",
+                    content_hash=h,
+                    source="windows",
+                    source_label="Linux",
+                    image_filename=filename,
+                    image_width=w,
+                    image_height=ht,
+                )
+                self.on_new_item(item)
+
+    def _read_current_payload(self) -> Tuple[Optional[str], Optional[object]]:
+        try:
+            if self.backend_name == "wayland":
+                types_res = subprocess.run(
+                    ["wl-paste", "--list-types"],
+                    capture_output=True,
+                    timeout=1.2,
+                )
+                types = types_res.stdout.decode("utf-8", errors="ignore").splitlines()
+                if "image/png" in types and "text/plain" not in types and "text/plain;charset=utf-8" not in types:
+                    img_res = subprocess.run(
+                        ["wl-paste", "--no-newline", "--type", "image/png"],
+                        capture_output=True,
+                        timeout=2.0,
+                    )
+                    if img_res.returncode == 0 and img_res.stdout:
+                        return "image", img_res.stdout
+                txt_res = subprocess.run(
+                    ["wl-paste", "--no-newline"],
+                    capture_output=True,
+                    timeout=1.2,
+                )
+                if txt_res.returncode == 0 and txt_res.stdout:
+                    return "text", txt_res.stdout.decode("utf-8", errors="replace")
+                return None, None
+
+            if self.backend_name == "xclip":
+                targets_res = subprocess.run(
+                    ["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"],
+                    capture_output=True,
+                    timeout=1.2,
+                )
+                targets = targets_res.stdout.decode("utf-8", errors="ignore").splitlines()
+                has_text = any(t in ("UTF8_STRING", "STRING", "text/plain") for t in targets)
+                if "image/png" in targets and not has_text:
+                    img_res = subprocess.run(
+                        ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"],
+                        capture_output=True,
+                        timeout=2.0,
+                    )
+                    if img_res.returncode == 0 and img_res.stdout:
+                        return "image", img_res.stdout
+                if has_text:
+                    txt_res = subprocess.run(
+                        ["xclip", "-selection", "clipboard", "-o"],
+                        capture_output=True,
+                        timeout=1.2,
+                    )
+                    if txt_res.returncode == 0 and txt_res.stdout:
+                        return "text", txt_res.stdout.decode("utf-8", errors="replace")
+                return None, None
+
+            if self.backend_name == "xsel":
+                txt_res = subprocess.run(
+                    ["xsel", "--clipboard", "--output"],
+                    capture_output=True,
+                    timeout=1.2,
+                )
+                if txt_res.returncode == 0 and txt_res.stdout:
+                    return "text", txt_res.stdout.decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        return None, None
 
 
 class WindowsClipboardWatcher:
@@ -34,6 +317,7 @@ class WindowsClipboardWatcher:
     def __init__(self, db: Database, on_new_item: Callable[[dict], None]):
         self.db = db
         self.on_new_item = on_new_item
+        self.backend_name = "win32"
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._clip_lock = threading.RLock()
@@ -41,12 +325,15 @@ class WindowsClipboardWatcher:
         self._ignored_hash: Optional[str] = None
         self._ignored_until: float = 0.0
         self._png_format_id: int = 0
-        try:
-            self._png_format_id = win32clipboard.RegisterClipboardFormat("PNG")
-        except Exception:
-            self._png_format_id = 0
+        if win32clipboard is not None:
+            try:
+                self._png_format_id = win32clipboard.RegisterClipboardFormat("PNG")
+            except Exception:
+                self._png_format_id = 0
 
     def start(self):
+        if win32clipboard is None or user32 is None:
+            return
         if self._thread and self._thread.is_alive():
             return
         self._stop_event.clear()
@@ -72,6 +359,8 @@ class WindowsClipboardWatcher:
 
     def write_text(self, text: str) -> bool:
         """Write text sent from Mac/Web into the Windows system clipboard without triggering an echo loop."""
+        if win32clipboard is None:
+            return False
         content_hash = self.db.hash_text(text)
         with self._clip_lock:
             self._ignored_hash = content_hash
@@ -92,7 +381,7 @@ class WindowsClipboardWatcher:
 
     def write_image_file(self, image_path: str) -> bool:
         """Write a PNG/JPG image into Windows system clipboard as CF_DIB + PNG without triggering an echo loop."""
-        if not os.path.exists(image_path):
+        if win32clipboard is None or not os.path.exists(image_path):
             return False
         try:
             with open(image_path, "rb") as f:
@@ -132,10 +421,8 @@ class WindowsClipboardWatcher:
                     self._last_seq = seq
                     settings = self.db.get_settings()
                     if settings.get("watcher_enabled", True):
-                        # Settle delay so screenshot apps (PixPin/Snipaste/Win+Shift+S) finish writing
                         time.sleep(0.12)
                         self._capture_current()
-                        # Re-sync sequence number in case app committed multiple formats in a burst
                         new_seq = user32.GetClipboardSequenceNumber()
                         if new_seq != self._last_seq:
                             self._last_seq = new_seq
@@ -170,17 +457,13 @@ class WindowsClipboardWatcher:
         with self._clip_lock:
             has_text, has_image, has_files = self._inspect_formats()
 
-            # 1. Pure image copy (PixPin, Snipaste, Win+Shift+S, Chrome "Copy Image", WeChat screenshot)
-            #    OR copied single image file from Explorer (CF_HDROP without plain text)
             if (has_image or has_files) and not has_text:
                 if self._try_capture_image():
                     return
 
-            # 2. Text (or rich text like Excel/Word)
             if has_text:
                 text = self._read_text_with_retry()
                 if text is not None and text != "":
-                    # If clipboard ALSO has an image AND text looks like just an image file path, prefer image
                     if has_image and self._looks_like_image_path(text):
                         if self._try_capture_image():
                             return
@@ -198,7 +481,6 @@ class WindowsClipboardWatcher:
                     self.on_new_item(item)
                     return
 
-            # 3. Fallback: try capturing image anyway (handles delayed-render screenshot tools)
             if has_image or has_files:
                 self._try_capture_image()
 
@@ -278,13 +560,8 @@ class WindowsClipboardWatcher:
         return None
 
     def _read_image_bytes_with_retry(self) -> Tuple[Optional[bytes], Tuple[int, int], str]:
-        """
-        Try multiple strategies with escalating backoff to reliably capture images from:
-        PixPin, Snipaste, Win+Shift+S, Chrome/Edge, WeChat/QQ, and Explorer file copy.
-        """
         delays = [0.05, 0.08, 0.12, 0.16, 0.22, 0.28]
         for delay in delays:
-            # Strategy 1: Registered PNG clipboard format (lossless, preserves alpha)
             raw_png = self._read_registered_png()
             if raw_png:
                 try:
@@ -294,7 +571,6 @@ class WindowsClipboardWatcher:
                 except Exception:
                     pass
 
-            # Strategy 2: PIL ImageGrab (handles CF_DIB, CF_DIBV5, CF_BITMAP, and CF_HDROP file lists)
             try:
                 grabbed = ImageGrab.grabclipboard()
                 if isinstance(grabbed, Image.Image):
@@ -324,3 +600,14 @@ class WindowsClipboardWatcher:
             time.sleep(delay)
 
         return None, (0, 0), ""
+
+
+def create_clipboard_watcher(db: Database, on_new_item: Callable[[dict], None]):
+    """Factory that returns the right clipboard watcher for Windows, Linux desktop, or headless Linux."""
+    if sys.platform == "win32" and win32clipboard is not None:
+        return WindowsClipboardWatcher(db=db, on_new_item=on_new_item)
+    if sys.platform.startswith("linux"):
+        watcher = LinuxClipboardWatcher(db=db, on_new_item=on_new_item)
+        if watcher.backend_name != "none":
+            return watcher
+    return NoopClipboardWatcher(db=db, on_new_item=on_new_item)

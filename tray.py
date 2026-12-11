@@ -1,13 +1,22 @@
 import os
+import sys
 import threading
 from typing import Callable, Optional
 
-import win32api
-import win32con
-import win32gui
 from PIL import Image, ImageDraw
 
-WM_TRAYICON = win32con.WM_USER + 20
+if sys.platform == "win32":
+    import win32api
+    import win32con
+    import win32gui
+
+    WM_TRAYICON = win32con.WM_USER + 20
+else:
+    win32api = None
+    win32con = None
+    win32gui = None
+    WM_TRAYICON = 0x0414
+
 MENU_OPEN = 1001
 MENU_EXIT = 1002
 
@@ -52,9 +61,13 @@ class WindowsSystemTray:
         self._hicon = None
         self._thread: Optional[threading.Thread] = None
         self._ready = threading.Event()
-        self._taskbar_created_msg = win32gui.RegisterWindowMessage("TaskbarCreated")
+        self._taskbar_created_msg = (
+            win32gui.RegisterWindowMessage("TaskbarCreated") if win32gui is not None else 0
+        )
 
     def start(self):
+        if sys.platform != "win32" or win32gui is None:
+            return
         if self._thread and self._thread.is_alive():
             return
         self._ready.clear()

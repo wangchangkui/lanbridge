@@ -1,8 +1,9 @@
 import ipaddress
+import re
 import socket
 import subprocess
-import re
-from typing import List, Dict
+import sys
+from typing import Dict, List
 
 
 def _score_ip(ip: str, adapter_name: str = "") -> int:
@@ -10,17 +11,18 @@ def _score_ip(ip: str, adapter_name: str = "") -> int:
     name = adapter_name.lower()
     score = 0
 
-    # Strongly penalize common virtual/tunnel adapters on Windows
+    # Strongly penalize common virtual/tunnel adapters on Windows & Linux
     virtual_keywords = [
         "vethernet", "wsl", "hyper-v", "virtualbox", "vmware", "docker",
         "loopback", "tailscale", "zerotier", "clash", "mihomo", "sing-box", "singbox",
-        "tun", "tap", "vpn", "bluetooth", "npcap", "hamachi", "radmin"
+        "tun", "tap", "vpn", "bluetooth", "npcap", "hamachi", "radmin",
+        "veth", "virbr", "br-", "cni", "flannel", "wg", "podman", "lxc"
     ]
     if any(k in name for k in virtual_keywords):
         score -= 100
 
-    # Prefer physical Wi-Fi / Ethernet names
-    if any(k in name for k in ["wi-fi", "wifi", "wlan", "无线", "ethernet", "以太网"]):
+    # Prefer physical Wi-Fi / Ethernet names (Windows + Linux systemd predictable names)
+    if any(k in name for k in ["wi-fi", "wifi", "wlan", "wlp", "无线", "ethernet", "以太网", "eth", "enp", "eno", "ens"]):
         score += 50
 
     try:
@@ -51,7 +53,6 @@ def _get_windows_ipconfig_ips() -> List[Dict[str, str]]:
             stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        # Decode using system OEM/GBK or UTF-8 gracefully
         text = None
         for enc in ("gbk", "utf-8", "mbcs", "latin1"):
             try:
@@ -81,12 +82,37 @@ def _get_windows_ipconfig_ips() -> List[Dict[str, str]]:
     return results
 
 
+def parse_linux_ip_addr_output(text: str) -> List[Dict[str, str]]:
+    """Parse `ip -4 -o addr show` output into adapter/IP pairs."""
+    results = []
+    for line in text.splitlines():
+        # Example: 2: eth0    inet 192.168.1.20/24 brd 192.168.1.255 scope global eth0
+        m = re.match(r"^\d+:\s+([^\s:]+)\s+inet\s+(\d{1,3}(?:\.\d{1,3}){3})/\d+", line.strip())
+        if m:
+            iface, ip = m.group(1), m.group(2)
+            if not ip.startswith("127.") and not ip.startswith("169.254."):
+                results.append({"ip": ip, "adapter": iface})
+    return results
+
+
+def _get_linux_ips() -> List[Dict[str, str]]:
+    try:
+        out = subprocess.check_output(["ip", "-4", "-o", "addr", "show"], stderr=subprocess.DEVNULL)
+        return parse_linux_ip_addr_output(out.decode("utf-8", errors="replace"))
+    except Exception:
+        return []
+
+
 def get_lan_addresses() -> List[Dict[str, str]]:
     """Return sorted list of candidate LAN IPv4 addresses, best first."""
     candidates: Dict[str, str] = {}
 
-    for item in _get_windows_ipconfig_ips():
-        candidates[item["ip"]] = item["adapter"]
+    if sys.platform == "win32":
+        for item in _get_windows_ipconfig_ips():
+            candidates[item["ip"]] = item["adapter"]
+    else:
+        for item in _get_linux_ips():
+            candidates[item["ip"]] = item["adapter"]
 
     # Primary outbound route trick (no packets sent)
     try:

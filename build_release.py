@@ -1,9 +1,12 @@
 import argparse
 import hashlib
+import io
 import os
+import platform
 import shutil
 import subprocess
 import sys
+import tarfile
 import zipfile
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -17,24 +20,11 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Build standalone Windows release for LanBridge")
-    parser.add_argument("--version", default="v1.0.0", help="Release version tag, e.g. v1.0.0")
-    args = parser.parse_args()
-    version = args.version.strip()
-
-    # Ensure tray icon exists before bundling
+def build_windows(version: str, release_dir: str, dist_dir: str):
     sys.path.insert(0, ROOT_DIR)
     from tray import ensure_tray_icon_file
 
     ico_path = ensure_tray_icon_file(os.path.join(ROOT_DIR, "static", "lanbridge.ico"))
-
-    dist_dir = os.path.join(ROOT_DIR, "dist")
-    build_dir = os.path.join(ROOT_DIR, "build")
-    release_dir = os.path.join(ROOT_DIR, "release")
-    shutil.rmtree(dist_dir, ignore_errors=True)
-    shutil.rmtree(build_dir, ignore_errors=True)
-    os.makedirs(release_dir, exist_ok=True)
 
     cmd = [
         sys.executable,
@@ -56,8 +46,7 @@ def main():
         "win32timezone",
         os.path.join(ROOT_DIR, "launcher.py"),
     ]
-
-    print("Running PyInstaller:", " ".join(cmd))
+    print("Running PyInstaller (Windows):", " ".join(cmd))
     subprocess.check_call(cmd, cwd=ROOT_DIR)
 
     exe_path = os.path.join(dist_dir, "LanBridge.exe")
@@ -90,14 +79,136 @@ def main():
             zf.write(license_file, arcname="LanBridge/LICENSE")
         zf.writestr("LanBridge/使用说明.txt", quick_start.encode("utf-8-sig"))
 
-    checksum = sha256_file(zip_path)
-    sums_path = os.path.join(release_dir, "SHA256SUMS.txt")
-    with open(sums_path, "w", encoding="utf-8") as f:
-        f.write(f"{checksum}  {zip_name}\n")
+    return zip_path, zip_name
 
-    size_mb = os.path.getsize(zip_path) / (1024 * 1024)
-    print(f"\nRelease built successfully:")
-    print(f"  ZIP     : {zip_path} ({size_mb:.2f} MB)")
+
+def build_linux(version: str, release_dir: str, dist_dir: str):
+    arch = platform.machine().lower() or "x86_64"
+    cmd = [
+        sys.executable,
+        "-m",
+        "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        "--onefile",
+        "--name",
+        "LanBridge",
+        "--add-data",
+        f"{os.path.join(ROOT_DIR, 'templates')}{os.pathsep}templates",
+        "--add-data",
+        f"{os.path.join(ROOT_DIR, 'static')}{os.pathsep}static",
+        os.path.join(ROOT_DIR, "launcher.py"),
+    ]
+    print("Running PyInstaller (Linux):", " ".join(cmd))
+    subprocess.check_call(cmd, cwd=ROOT_DIR)
+
+    bin_path = os.path.join(dist_dir, "LanBridge")
+    if not os.path.isfile(bin_path):
+        raise RuntimeError(f"Expected binary not found: {bin_path}")
+    os.chmod(bin_path, 0o755)
+
+    tar_name = f"LanBridge-{version}-linux-{arch}.tar.gz"
+    tar_path = os.path.join(release_dir, tar_name)
+
+    install_systemd = """#!/usr/bin/env bash
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BIN="$DIR/LanBridge"
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+UNIT_FILE="$UNIT_DIR/lanbridge.service"
+
+chmod +x "$BIN"
+mkdir -p "$UNIT_DIR"
+
+cat > "$UNIT_FILE" <<EOF
+[Unit]
+Description=LanBridge LAN Clipboard & File Transfer Service
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=$DIR
+ExecStart=$BIN --cli --port 8787
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+
+systemctl --user daemon-reload
+systemctl --user enable --now lanbridge.service
+echo "LanBridge systemd user service installed and started!"
+echo "Check status with: systemctl --user status lanbridge.service"
+"""
+
+    quick_start = (
+        f"LanBridge {version} (Linux {arch} 独立免安装版)\n"
+        "==========================================\n\n"
+        "1. 赋予执行权限并启动：\n"
+        "   chmod +x ./LanBridge\n"
+        "   ./LanBridge --cli          # 终端/服务器模式（无界面）\n"
+        "   ./LanBridge                # 桌面环境自动弹出图形控制面板（无桌面自动回落 CLI）\n\n"
+        "2. 桌面环境自动监听本机 Ctrl+C（可选安装其一）：\n"
+        "   - Wayland: sudo apt install wl-clipboard\n"
+        "   - X11    : sudo apt install xclip\n"
+        "   （未安装或无桌面服务器模式也可正常使用网页剪贴板同步与大文件断点续传）\n\n"
+        "3. 配置开机自启（systemd 用户服务）：\n"
+        "   bash ./install-systemd.sh\n\n"
+        "4. 防火墙放行 8787 端口（如有启用 ufw/firewalld）：\n"
+        "   sudo ufw allow 8787/tcp\n"
+    )
+
+    license_file = os.path.join(ROOT_DIR, "LICENSE")
+
+    def add_text_file(tf: tarfile.TarFile, arcname: str, text: str, mode: int = 0o644):
+        raw = text.encode("utf-8")
+        info = tarfile.TarInfo(name=arcname)
+        info.size = len(raw)
+        info.mode = mode
+        tf.addfile(info, io.BytesIO(raw))
+
+    with tarfile.open(tar_path, "w:gz") as tf:
+        tf.add(bin_path, arcname="LanBridge/LanBridge")
+        add_text_file(tf, "LanBridge/install-systemd.sh", install_systemd, mode=0o755)
+        add_text_file(tf, "LanBridge/README.txt", quick_start, mode=0o644)
+        if os.path.isfile(license_file):
+            tf.add(license_file, arcname="LanBridge/LICENSE")
+
+    return tar_path, tar_name
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Build standalone Windows/Linux release for LanBridge")
+    parser.add_argument("--version", default="v1.1.0", help="Release version tag, e.g. v1.1.0")
+    args = parser.parse_args()
+    version = args.version.strip()
+
+    dist_dir = os.path.join(ROOT_DIR, "dist")
+    build_dir = os.path.join(ROOT_DIR, "build")
+    release_dir = os.path.join(ROOT_DIR, "release")
+    shutil.rmtree(dist_dir, ignore_errors=True)
+    shutil.rmtree(build_dir, ignore_errors=True)
+    os.makedirs(release_dir, exist_ok=True)
+
+    if sys.platform == "win32":
+        pkg_path, pkg_name = build_windows(version, release_dir, dist_dir)
+        sums_name = "SHA256SUMS-windows.txt"
+    elif sys.platform.startswith("linux"):
+        pkg_path, pkg_name = build_linux(version, release_dir, dist_dir)
+        sums_name = "SHA256SUMS-linux.txt"
+    else:
+        raise RuntimeError(f"Unsupported build platform: {sys.platform}")
+
+    checksum = sha256_file(pkg_path)
+    sums_path = os.path.join(release_dir, sums_name)
+    with open(sums_path, "w", encoding="utf-8") as f:
+        f.write(f"{checksum}  {pkg_name}\n")
+
+    size_mb = os.path.getsize(pkg_path) / (1024 * 1024)
+    print("\nRelease built successfully:")
+    print(f"  PACKAGE : {pkg_path} ({size_mb:.2f} MB)")
     print(f"  SHA-256 : {checksum}")
 
 

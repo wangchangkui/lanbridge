@@ -2,6 +2,18 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v1.1.0] - 2026-12-11
+
+### Added
+- **完整 Linux 平台支持**：
+  - 新增 `LinuxClipboardWatcher`：支持 Wayland（`wl-clipboard`）与 X11（`xclip` / `xsel`）文本与 PNG 截图双向剪贴板同步，无桌面环境自动降级为纯网页同步与文件传输模式。
+  - 增强 `net_utils.py`：支持解析 Linux `ip -4 -o addr show` 并自动过滤 Docker/veth/virbr/TUN 等虚拟网卡。
+  - 跨平台 `launcher.py`：支持 Linux 桌面 GUI、XDG 开机自启（`~/.config/autostart/lanbridge.desktop`）以及 `--cli` 无桌面服务器模式。
+  - 新增 `Dockerfile` 支持一键容器化部署（NAS / Ubuntu / Debian 服务器）。
+- **Linux 独立免安装 Release 与 CI 自动化**：
+  - `build_release.py` 支持在 Linux 下打包独立单文件可执行程序 `LanBridge-vX.Y.Z-linux-x86_64.tar.gz`（附带 `install-systemd.sh` 一键开机自启脚本）。
+  - GitHub Actions 升级为 **Windows + Linux 双平台并行构建**，并在 Ubuntu Runner 中自动执行 Linux 二进制冒烟测试后统一发布 Release。
+
 ## [v1.0.0] - 2026-12-11
 
 ### Added

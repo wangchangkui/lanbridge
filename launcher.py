@@ -3,28 +3,37 @@ import ctypes
 import json
 import logging
 import os
+import signal
 import sys
 import threading
 import traceback
 import urllib.request
 import webbrowser
-import winreg
-import tkinter as tk
-from tkinter import messagebox
 
 # Ensure project directory is on sys.path regardless of working directory
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-# Enable crisp high-DPI rendering on Windows
-try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(1)
-except Exception:
+if sys.platform == "win32":
+    import winreg
+
     try:
-        ctypes.windll.user32.SetProcessDPIAware()
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
-        pass
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+else:
+    winreg = None
+
+try:
+    import tkinter as tk
+    from tkinter import messagebox
+except Exception:
+    tk = None
+    messagebox = None
 
 from flask import jsonify
 from werkzeug.serving import make_server
@@ -42,7 +51,7 @@ RUN_REG_NAME = "LanBridge"
 
 def _get_pythonw_exe() -> str:
     exe = sys.executable
-    if exe.lower().endswith("python.exe"):
+    if sys.platform == "win32" and exe.lower().endswith("python.exe"):
         candidate = exe[:-10] + "pythonw.exe"
         if os.path.isfile(candidate):
             return candidate
@@ -55,30 +64,64 @@ def get_autostart_command() -> str:
     return f'"{_get_pythonw_exe()}" "{os.path.abspath(__file__)}" --silent'
 
 
+def _linux_desktop_entry_path() -> str:
+    cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(cfg, "autostart", "lanbridge.desktop")
+
+
 def is_autostart_enabled() -> bool:
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_READ) as key:
-            val, _ = winreg.QueryValueEx(key, RUN_REG_NAME)
-            return bool(val)
-    except FileNotFoundError:
-        return False
-    except Exception:
-        return False
+    if sys.platform == "win32" and winreg is not None:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_READ) as key:
+                val, _ = winreg.QueryValueEx(key, RUN_REG_NAME)
+                return bool(val)
+        except FileNotFoundError:
+            return False
+        except Exception:
+            return False
+    if sys.platform.startswith("linux"):
+        return os.path.isfile(_linux_desktop_entry_path())
+    return False
 
 
 def set_autostart(enabled: bool) -> bool:
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+    if sys.platform == "win32" and winreg is not None:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+                if enabled:
+                    winreg.SetValueEx(key, RUN_REG_NAME, 0, winreg.REG_SZ, get_autostart_command())
+                else:
+                    try:
+                        winreg.DeleteValue(key, RUN_REG_NAME)
+                    except FileNotFoundError:
+                        pass
+            return True
+        except Exception:
+            return False
+
+    if sys.platform.startswith("linux"):
+        path = _linux_desktop_entry_path()
+        try:
             if enabled:
-                winreg.SetValueEx(key, RUN_REG_NAME, 0, winreg.REG_SZ, get_autostart_command())
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                content = (
+                    "[Desktop Entry]\n"
+                    "Type=Application\n"
+                    "Name=LanBridge\n"
+                    "Comment=LAN Clipboard Sync & Resumable File Transfer\n"
+                    f"Exec={get_autostart_command()}\n"
+                    "Terminal=false\n"
+                    "X-GNOME-Autostart-enabled=true\n"
+                )
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(content)
             else:
-                try:
-                    winreg.DeleteValue(key, RUN_REG_NAME)
-                except FileNotFoundError:
-                    pass
-        return True
-    except Exception:
-        return False
+                if os.path.exists(path):
+                    os.remove(path)
+            return True
+        except Exception:
+            return False
+    return False
 
 
 def _local_opener():
@@ -102,28 +145,36 @@ def try_wake_existing_instance(port: int) -> bool:
     except Exception:
         pass
 
-    # Fallback check if an older/CLI instance is running on the port
     try:
         with opener.open(f"http://127.0.0.1:{port}/api/info", timeout=0.6) as resp:
             if resp.status == 200:
                 info = json.loads(resp.read().decode("utf-8"))
                 url = info.get("primary_url", f"http://127.0.0.1:{port}")
-                root = tk.Tk()
-                root.withdraw()
-                open_now = messagebox.askyesno(
-                    "LanBridge 已在运行",
-                    f"LanBridge 服务已在运行！\n\n"
-                    f"Mac / 手机访问地址：\n{url}\n\n"
-                    f"本机访问地址：\nhttp://127.0.0.1:{port}\n\n"
-                    f"是否立即在浏览器中打开？",
-                )
-                root.destroy()
-                if open_now:
-                    webbrowser.open(f"http://127.0.0.1:{port}")
+                if tk is not None and messagebox is not None and _has_gui_display():
+                    root = tk.Tk()
+                    root.withdraw()
+                    open_now = messagebox.askyesno(
+                        "LanBridge 已在运行",
+                        f"LanBridge 服务已在运行！\n\n"
+                        f"局域网访问地址：\n{url}\n\n"
+                        f"本机访问地址：\nhttp://127.0.0.1:{port}\n\n"
+                        f"是否立即在浏览器中打开？",
+                    )
+                    root.destroy()
+                    if open_now:
+                        webbrowser.open(f"http://127.0.0.1:{port}")
+                else:
+                    print(f"LanBridge 已在运行: {url} (本机 http://127.0.0.1:{port})")
                 return True
     except Exception:
         pass
     return False
+
+
+def _has_gui_display() -> bool:
+    if sys.platform == "win32":
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
 class LanBridgeLauncherApp:
@@ -138,6 +189,7 @@ class LanBridgeLauncherApp:
         self.bus = bus
         self._closing = False
         self._shown_tray_hint = start_silent
+        self._is_win = sys.platform == "win32"
 
         ico = ensure_tray_icon_file(ICON_PATH)
 
@@ -145,31 +197,33 @@ class LanBridgeLauncherApp:
         self.root.title("LanBridge · 局域网剪贴板与传文件")
         self.root.configure(bg="#F4F6F9")
         self.root.resizable(False, False)
-        try:
-            self.root.iconbitmap(ico)
-        except Exception:
-            pass
+        if self._is_win:
+            try:
+                self.root.iconbitmap(ico)
+            except Exception:
+                pass
 
         self._build_ui()
         self._center_window(530, 520)
 
-        if start_silent:
+        if start_silent and self._is_win:
             self.root.withdraw()
         else:
-            # Bring window cleanly to front on launch
             self._bring_to_front()
 
-        # Closing window hides to system tray instead of killing the server!
-        self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
-
-        # Start native Windows system tray icon (Open / Exit)
-        self.tray = WindowsSystemTray(
-            ico_path=ico,
-            tooltip=f"LanBridge ({self.primary_url})",
-            on_open=self.schedule_show,
-            on_exit=self.schedule_exit,
-        )
-        self.tray.start()
+        # On Windows, closing hides to system tray; on Linux GUI, closing exits cleanly
+        if self._is_win:
+            self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
+            self.tray = WindowsSystemTray(
+                ico_path=ico,
+                tooltip=f"LanBridge ({self.primary_url})",
+                on_open=self.schedule_show,
+                on_exit=self.schedule_exit,
+            )
+            self.tray.start()
+        else:
+            self.tray = None
+            self.root.protocol("WM_DELETE_WINDOW", self.quit_app)
 
     def _center_window(self, w: int, h: int):
         self.root.update_idletasks()
@@ -183,34 +237,39 @@ class LanBridgeLauncherApp:
 
     def _bring_to_front(self):
         self.root.deiconify()
-        self.root.state("normal")
+        try:
+            self.root.state("normal")
+        except Exception:
+            pass
         self.root.lift()
-        self.root.attributes("-topmost", True)
-        self.root.focus_force()
-        self.root.after(350, lambda: self.root.attributes("-topmost", False))
+        if self._is_win:
+            self.root.attributes("-topmost", True)
+            self.root.focus_force()
+            self.root.after(350, lambda: self.root.attributes("-topmost", False))
 
     def _build_ui(self):
-        font_title = ("Microsoft YaHei UI", 15, "bold")
-        font_body = ("Microsoft YaHei UI", 10)
-        font_label = ("Microsoft YaHei UI", 9, "bold")
-        font_mono = ("Consolas", 12, "bold")
-        font_small = ("Microsoft YaHei UI", 9)
+        ui_font = "Microsoft YaHei UI" if self._is_win else "Sans"
+        mono_font = "Consolas" if self._is_win else "Monospace"
+        os_label = "Windows" if self._is_win else "Linux"
+
+        font_title = (ui_font, 15, "bold")
+        font_body = (ui_font, 10)
+        font_label = (ui_font, 9, "bold")
+        font_mono = (mono_font, 12, "bold")
+        font_small = (ui_font, 9)
 
         container = tk.Frame(self.root, bg="#F4F6F9", padx=22, pady=18)
         container.pack(fill="both", expand=True)
 
-        # Header row
         header = tk.Frame(container, bg="#F4F6F9")
         header.pack(fill="x", pady=(0, 6))
 
-        tk.Label(
-            header, text="LanBridge", font=font_title, bg="#F4F6F9", fg="#0F172A"
-        ).pack(side="left")
+        tk.Label(header, text="LanBridge", font=font_title, bg="#F4F6F9", fg="#0F172A").pack(side="left")
 
         tk.Label(
             header,
             text="  ● 后台运行中  ",
-            font=("Microsoft YaHei UI", 9, "bold"),
+            font=(ui_font, 9, "bold"),
             bg="#ECFDF5",
             fg="#059669",
             pady=3,
@@ -218,14 +277,14 @@ class LanBridgeLauncherApp:
 
         tk.Label(
             container,
-            text="Windows Ctrl+C 剪贴板监听已开启（保留近 100 条），支持大文件断点续传。",
+            text=f"{os_label} Ctrl+C 剪贴板监听已开启（保留近 100 条），支持大文件断点续传。",
             font=font_small,
             bg="#F4F6F9",
             fg="#475569",
             anchor="w",
         ).pack(fill="x", pady=(0, 14))
 
-        # Primary LAN URL Card (for Mac / Phone)
+        # Primary LAN URL Card
         lan_card = tk.Frame(
             container,
             bg="#FFFFFF",
@@ -264,7 +323,7 @@ class LanBridgeLauncherApp:
         self.copy_btn = tk.Button(
             lan_row,
             text="复制地址",
-            font=("Microsoft YaHei UI", 9, "bold"),
+            font=(ui_font, 9, "bold"),
             bg="#EFF6FF",
             fg="#2563EB",
             activebackground="#DBEAFE",
@@ -283,7 +342,7 @@ class LanBridgeLauncherApp:
                 tk.Label(
                     lan_card,
                     text=f"网卡：{adapter_name}",
-                    font=("Microsoft YaHei UI", 8),
+                    font=(ui_font, 8),
                     bg="#FFFFFF",
                     fg="#64748B",
                     anchor="w",
@@ -303,27 +362,17 @@ class LanBridgeLauncherApp:
         local_row = tk.Frame(local_card, bg="#FFFFFF")
         local_row.pack(fill="x")
 
-        tk.Label(
-            local_row,
-            text="本机地址：",
-            font=font_body,
-            bg="#FFFFFF",
-            fg="#475569",
-        ).pack(side="left")
+        tk.Label(local_row, text="本机地址：", font=font_body, bg="#FFFFFF", fg="#475569").pack(side="left")
+        tk.Label(local_row, text=self.local_url, font=(mono_font, 11, "bold"), bg="#FFFFFF", fg="#0F172A").pack(
+            side="left"
+        )
 
-        tk.Label(
-            local_row,
-            text=self.local_url,
-            font=("Consolas", 11, "bold"),
-            bg="#FFFFFF",
-            fg="#0F172A",
-        ).pack(side="left")
-
-        # Windows Sync & Startup Settings Card
-        current_settings = self.db.get_settings() if self.db else {
-            "watcher_enabled": True,
-            "auto_sync_to_windows": True,
-        }
+        # Sync & Startup Settings Card
+        current_settings = (
+            self.db.get_settings()
+            if self.db
+            else {"watcher_enabled": True, "auto_sync_to_windows": True}
+        )
         settings_card = tk.Frame(
             container,
             bg="#FFFFFF",
@@ -336,7 +385,7 @@ class LanBridgeLauncherApp:
 
         tk.Label(
             settings_card,
-            text="Windows 同步与启动设置",
+            text=f"{os_label} 同步与启动设置",
             font=font_label,
             bg="#FFFFFF",
             fg="#0F172A",
@@ -346,10 +395,10 @@ class LanBridgeLauncherApp:
         self.watcher_var = tk.BooleanVar(value=bool(current_settings.get("watcher_enabled", True)))
         tk.Checkbutton(
             settings_card,
-            text="监听 Windows Ctrl+C（复制文字或截图自动同步到网页）",
+            text=f"监听 {os_label} Ctrl+C（复制文字或截图自动同步到网页）",
             variable=self.watcher_var,
             command=self.toggle_watcher,
-            font=("Microsoft YaHei UI", 9),
+            font=(ui_font, 9),
             bg="#FFFFFF",
             fg="#0F172A",
             activebackground="#FFFFFF",
@@ -361,10 +410,10 @@ class LanBridgeLauncherApp:
         self.auto_sync_var = tk.BooleanVar(value=bool(current_settings.get("auto_sync_to_windows", True)))
         tk.Checkbutton(
             settings_card,
-            text="自动写入 Windows 剪贴板（Mac/网页发送内容直接 Ctrl+V 粘贴）",
+            text=f"自动写入 {os_label} 剪贴板（Mac/网页发送内容直接 Ctrl+V 粘贴）",
             variable=self.auto_sync_var,
             command=self.toggle_auto_sync,
-            font=("Microsoft YaHei UI", 9),
+            font=(ui_font, 9),
             bg="#FFFFFF",
             fg="#0F172A",
             activebackground="#FFFFFF",
@@ -376,10 +425,10 @@ class LanBridgeLauncherApp:
         self.autostart_var = tk.BooleanVar(value=is_autostart_enabled())
         tk.Checkbutton(
             settings_card,
-            text="开机自动静默启动（直接驻留右下角托盘，不弹窗打扰）",
+            text="开机自动启动（Windows 静默驻留托盘 / Linux XDG 自启）",
             variable=self.autostart_var,
             command=self.toggle_autostart,
-            font=("Microsoft YaHei UI", 9),
+            font=(ui_font, 9),
             bg="#FFFFFF",
             fg="#0F172A",
             activebackground="#FFFFFF",
@@ -388,24 +437,27 @@ class LanBridgeLauncherApp:
             anchor="w",
         ).pack(fill="x", pady=2)
 
-        # Tray Tip
+        tip_text = (
+            "关闭此窗口会自动隐藏到右下角托盘继续运行；右键托盘图标可「打开」或「退出」。"
+            if self._is_win
+            else "提示：点击「最小化」可在后台持续运行；命令行运行可加 --cli 参数。"
+        )
         tk.Label(
             container,
-            text="关闭此窗口会自动隐藏到右下角托盘继续运行；右键托盘图标可「打开」或「退出」。",
-            font=("Microsoft YaHei UI", 9),
+            text=tip_text,
+            font=(ui_font, 9),
             bg="#F4F6F9",
             fg="#64748B",
             anchor="w",
         ).pack(fill="x", pady=(0, 12))
 
-        # Action Buttons
         btn_row = tk.Frame(container, bg="#F4F6F9")
         btn_row.pack(fill="x")
 
         tk.Button(
             btn_row,
             text="在浏览器打开",
-            font=("Microsoft YaHei UI", 10, "bold"),
+            font=(ui_font, 10, "bold"),
             bg="#2563EB",
             fg="#FFFFFF",
             activebackground="#1D4ED8",
@@ -417,20 +469,36 @@ class LanBridgeLauncherApp:
             command=self.open_browser,
         ).pack(side="left", padx=(0, 10))
 
-        tk.Button(
-            btn_row,
-            text="隐藏到右下角托盘",
-            font=("Microsoft YaHei UI", 10),
-            bg="#FFFFFF",
-            fg="#0F172A",
-            activebackground="#E2E8F0",
-            relief="solid",
-            bd=1,
-            padx=14,
-            pady=7,
-            cursor="hand2",
-            command=self.hide_to_tray,
-        ).pack(side="left")
+        if self._is_win:
+            tk.Button(
+                btn_row,
+                text="隐藏到右下角托盘",
+                font=(ui_font, 10),
+                bg="#FFFFFF",
+                fg="#0F172A",
+                activebackground="#E2E8F0",
+                relief="solid",
+                bd=1,
+                padx=14,
+                pady=7,
+                cursor="hand2",
+                command=self.hide_to_tray,
+            ).pack(side="left")
+        else:
+            tk.Button(
+                btn_row,
+                text="最小化",
+                font=(ui_font, 10),
+                bg="#FFFFFF",
+                fg="#0F172A",
+                activebackground="#E2E8F0",
+                relief="solid",
+                bd=1,
+                padx=14,
+                pady=7,
+                cursor="hand2",
+                command=self.root.iconify,
+            ).pack(side="left")
 
     def copy_lan_url(self):
         try:
@@ -462,14 +530,15 @@ class LanBridgeLauncherApp:
         ok = set_autostart(desired)
         if not ok:
             self.autostart_var.set(not desired)
-            messagebox.showerror("设置失败", "写入开机自启配置失败，请检查权限后重试。")
+            if messagebox is not None:
+                messagebox.showerror("设置失败", "写入开机自启配置失败，请检查权限后重试。")
 
     def open_browser(self):
         webbrowser.open(self.local_url)
 
     def hide_to_tray(self):
         self.root.withdraw()
-        if not self._shown_tray_hint:
+        if not self._shown_tray_hint and self.tray:
             self._shown_tray_hint = True
             self.tray.show_balloon(
                 "LanBridge 仍在后台运行",
@@ -518,16 +587,51 @@ class LanBridgeLauncherApp:
         self.root.mainloop()
 
 
+def run_cli_mode(port: int, lan_urls: list, server, watcher):
+    """Headless / CLI runner for Linux servers, Docker, and systemd services."""
+    backend = getattr(watcher, "backend_name", "none")
+    print("\n" + "=" * 62)
+    print("  LanBridge 局域网剪贴板 & 大文件断点续传服务已启动 (CLI 模式)")
+    print("=" * 62)
+    print(f"  本机访问地址 :  http://127.0.0.1:{port}")
+    for u in lan_urls[:4]:
+        print(f"  局域网访问   :  {u['url']}   ({u['adapter']})")
+    print("-" * 62)
+    if backend in ("win32", "wayland", "xclip", "xsel"):
+        print(f"  剪贴板监听   :  已开启 ({backend})")
+    else:
+        print("  剪贴板监听   :  无桌面环境（纯网页剪贴板同步 + 文件传输模式）")
+    print("  按 Ctrl+C 停止服务")
+    print("=" * 62 + "\n", flush=True)
+
+    stop_event = threading.Event()
+
+    def _handle_sig(_sig, _frame):
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _handle_sig)
+
+    try:
+        while not stop_event.is_set():
+            stop_event.wait(0.5)
+    finally:
+        if watcher:
+            watcher.stop()
+        server.shutdown()
+
+
 def main():
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--silent", action="store_true")
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser = argparse.ArgumentParser(description="LanBridge - 局域网剪贴板与大文件断点续传")
+    parser.add_argument("--silent", action="store_true", help="静默启动到托盘（Windows）")
+    parser.add_argument("--cli", action="store_true", help="以纯命令行/后台服务模式启动（不弹窗）")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="监听端口（默认 8787）")
     args, _ = parser.parse_known_args()
 
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
-    # If already running in tray, wake up its window (unless silent boot)
-    if try_wake_existing_instance(args.port):
+    if not args.cli and try_wake_existing_instance(args.port):
         return
 
     port = find_available_port(args.port)
@@ -555,6 +659,11 @@ def main():
         for a in addrs
     ]
 
+    use_gui = (not args.cli) and (tk is not None) and _has_gui_display()
+    if not use_gui:
+        run_cli_mode(port=port, lan_urls=lan_urls, server=server, watcher=watcher)
+        return
+
     ui = LanBridgeLauncherApp(
         port=port,
         lan_urls=lan_urls,
@@ -578,10 +687,14 @@ if __name__ == "__main__":
                 f.write(err_text)
         except Exception:
             pass
-        try:
-            root = tk.Tk()
-            root.withdraw()
-            messagebox.showerror("LanBridge 启动失败", f"启动时发生错误：\n\n{err_text[:600]}")
-            root.destroy()
-        except Exception:
-            pass
+        if tk is not None and messagebox is not None and _has_gui_display():
+            try:
+                root = tk.Tk()
+                root.withdraw()
+                messagebox.showerror("LanBridge 启动失败", f"启动时发生错误：\n\n{err_text[:600]}")
+                root.destroy()
+            except Exception:
+                pass
+        else:
+            sys.stderr.write(err_text)
+            sys.exit(1)
