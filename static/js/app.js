@@ -1,8 +1,11 @@
 (function () {
   "use strict";
 
-  const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB
-  const MAX_CONCURRENCY = 3;
+  const IS_MOBILE = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || "");
+  const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB per chunk (smooth & responsive on Wi-Fi/iOS)
+  const MAX_CONCURRENCY = IS_MOBILE ? 1 : 2;
+  const CHUNK_TIMEOUT_MS = 30000;
+  const CHUNK_STALL_MS = 15000;
 
   const state = {
     info: null,
@@ -587,7 +590,7 @@
     }
 
     async _uploadSingleChunkWithRetry(chunkIdx) {
-      const maxRetries = 3;
+      const maxRetries = 4;
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         if (this.status !== "uploading") return;
         try {
@@ -601,25 +604,58 @@
           this.inFlightBytes.delete(chunkIdx);
           if (this.status !== "uploading") return;
           if (attempt === maxRetries) throw err;
-          await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+          await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
         }
       }
     }
 
-    _uploadChunkXHR(chunkIdx) {
-      return new Promise((resolve, reject) => {
-        const start = chunkIdx * this.chunkSize;
-        const end = Math.min(this.file.size, start + this.chunkSize);
-        const blob = this.file.slice(start, end);
+    async _uploadChunkXHR(chunkIdx) {
+      const start = chunkIdx * this.chunkSize;
+      const end = Math.min(this.file.size, start + this.chunkSize);
+      // Read slice into ArrayBuffer first to avoid iOS Safari WebKit File.slice XHR stalls
+      const arrayBuf = await this.file.slice(start, end).arrayBuffer();
+      if (this.status !== "uploading") {
+        throw new Error("已暂停");
+      }
 
+      return new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
-        const abortHandle = () => xhr.abort();
+        let settled = false;
+        let lastProgressAt = Date.now();
+
+        const stallTimer = setInterval(() => {
+          if (Date.now() - lastProgressAt > CHUNK_STALL_MS) {
+            clearInterval(stallTimer);
+            try {
+              xhr.abort();
+            } catch (_) {}
+            if (!settled) {
+              settled = true;
+              this.controllers.delete(abortHandle);
+              reject(new Error(`分片 #${chunkIdx + 1} 传输超时，正在重试`));
+            }
+          }
+        }, 3000);
+
+        const cleanup = () => {
+          clearInterval(stallTimer);
+          this.controllers.delete(abortHandle);
+        };
+
+        const abortHandle = () => {
+          clearInterval(stallTimer);
+          try {
+            xhr.abort();
+          } catch (_) {}
+        };
         this.controllers.add(abortHandle);
 
-        xhr.open("PUT", `/api/uploads/${this.uploadId}/chunk/${chunkIdx}`, true);
+        xhr.open("POST", `/api/uploads/${this.uploadId}/chunk/${chunkIdx}`, true);
+        xhr.timeout = CHUNK_TIMEOUT_MS;
         xhr.setRequestHeader("Content-Type", "application/octet-stream");
 
         xhr.upload.onprogress = (ev) => {
+          lastProgressAt = Date.now();
           if (ev.lengthComputable && this.status === "uploading") {
             this.inFlightBytes.set(chunkIdx, ev.loaded);
             this.recordSample();
@@ -628,7 +664,9 @@
         };
 
         xhr.onload = () => {
-          this.controllers.delete(abortHandle);
+          if (settled) return;
+          settled = true;
+          cleanup();
           if (xhr.status >= 200 && xhr.status < 300) {
             resolve();
           } else {
@@ -636,17 +674,28 @@
           }
         };
 
+        xhr.ontimeout = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error(`分片 #${chunkIdx + 1} 上传超时`));
+        };
+
         xhr.onerror = () => {
-          this.controllers.delete(abortHandle);
+          if (settled) return;
+          settled = true;
+          cleanup();
           reject(new Error("网络连接异常"));
         };
 
         xhr.onabort = () => {
-          this.controllers.delete(abortHandle);
+          if (settled) return;
+          settled = true;
+          cleanup();
           reject(new Error("已暂停"));
         };
 
-        xhr.send(blob);
+        xhr.send(arrayBuf);
       });
     }
 

@@ -2,6 +2,14 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v1.2.1] - 2026-12-11
+
+### Fixed
+- **修复 iPhone / iOS Safari 上传大文件在传完前 3 片后卡住不动的问题**：
+  - 分片上传先将 `File.slice` 读入 `ArrayBuffer` 再经 `POST` 发送，规避 iOS WebKit 并发读取 `File` 切片 XHR 假死的经典 Bug。
+  - 默认分片优化为 **2 MB**，移动端自动使用单通道稳定顺序传输、桌面端 2 并发；并新增 **15 秒无进度卡死检测 + 30 秒单片超时自动重试**，绝不无限挂起。
+  - 服务端启用 **HTTP/1.1 Keep-Alive** 并改进分片完整性读取；续传自动继承已有未完成会话的分片大小，历史未完成任务可直接无损续传。
+
 ## [v1.2.0] - 2026-12-11
 
 ### Added

@@ -66,24 +66,21 @@ class ResumableUploadManager:
         total_chunks = max(1, (total_size + chunk_size - 1) // chunk_size) if total_size > 0 else 1
 
         existing = self.db.find_upload_session_by_fingerprint(fingerprint)
-        if (
-            existing
-            and existing["total_size"] == total_size
-            and existing["chunk_size"] == chunk_size
-            and existing["total_chunks"] == total_chunks
-        ):
+        if existing and existing["total_size"] == total_size:
             sdir = self._session_dir(existing["upload_id"])
             os.makedirs(sdir, exist_ok=True)
+            ex_chunk_size = existing["chunk_size"]
+            ex_total_chunks = existing["total_chunks"]
             uploaded = self._scan_uploaded_chunks(
-                existing["upload_id"], total_chunks, chunk_size, total_size
+                existing["upload_id"], ex_total_chunks, ex_chunk_size, total_size
             )
             self.db.touch_upload_session(existing["upload_id"])
             return {
                 "upload_id": existing["upload_id"],
                 "filename": existing["filename"],
                 "total_size": total_size,
-                "chunk_size": chunk_size,
-                "total_chunks": total_chunks,
+                "chunk_size": ex_chunk_size,
+                "total_chunks": ex_total_chunks,
                 "uploaded_chunks": uploaded,
                 "resumed": len(uploaded) > 0,
             }
@@ -109,6 +106,32 @@ class ResumableUploadManager:
             "uploaded_chunks": [],
             "resumed": False,
         }
+
+    def save_chunk_bytes(self, upload_id: str, index: int, data: bytes) -> Tuple[bool, str]:
+        session = self.db.get_upload_session(upload_id)
+        if not session:
+            return False, "上传会话不存在或已过期"
+        if index < 0 or index >= session["total_chunks"]:
+            return False, "分片索引超出范围"
+
+        sdir = self._session_dir(upload_id)
+        os.makedirs(sdir, exist_ok=True)
+        final_path = self._chunk_path(upload_id, index)
+        part_path = final_path + ".part"
+
+        try:
+            with open(part_path, "wb") as out:
+                out.write(data)
+            os.replace(part_path, final_path)
+            self.db.touch_upload_session(upload_id)
+            return True, str(len(data))
+        except Exception as e:
+            if os.path.exists(part_path):
+                try:
+                    os.remove(part_path)
+                except OSError:
+                    pass
+            return False, f"写入分片失败: {e}"
 
     def save_chunk(self, upload_id: str, index: int, stream) -> Tuple[bool, str]:
         session = self.db.get_upload_session(upload_id)

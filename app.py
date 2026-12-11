@@ -25,6 +25,7 @@ from flask import (
     stream_with_context,
 )
 from PIL import Image
+from werkzeug.serving import WSGIRequestHandler
 
 from clipboard_watcher import create_clipboard_watcher
 from db import Database
@@ -330,7 +331,8 @@ def create_app(port: int = 8787, start_watcher: bool = True):
 
     @app.route("/api/uploads/<upload_id>/chunk/<int:index>", methods=["PUT", "POST"])
     def api_upload_chunk(upload_id: str, index: int):
-        ok, info = uploader.save_chunk(upload_id, index, request.stream)
+        data = request.get_data(cache=False)
+        ok, info = uploader.save_chunk_bytes(upload_id, index, data)
         if not ok:
             return jsonify({"error": info}), 400
         return jsonify({"ok": True, "index": index, "bytes": int(info)})
@@ -544,9 +546,10 @@ def main():
 
         threading.Thread(target=open_soon, daemon=True).start()
 
-    # Use Werkzeug threaded server; quiet request logs for cleaner console
+    # Use Werkzeug threaded HTTP/1.1 server for fast keep-alive chunk transfers
     import logging
     logging.getLogger("werkzeug").setLevel(logging.WARNING)
+    WSGIRequestHandler.protocol_version = "HTTP/1.1"
     app.run(host="0.0.0.0", port=port, threaded=True, use_reloader=False)
 
 

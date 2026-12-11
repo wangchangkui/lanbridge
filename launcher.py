@@ -36,7 +36,7 @@ except Exception:
     messagebox = None
 
 from flask import jsonify
-from werkzeug.serving import make_server
+from werkzeug.serving import WSGIRequestHandler, make_server
 
 from app import create_app, find_available_port
 from net_utils import get_lan_addresses
@@ -649,6 +649,7 @@ def main():
             ui.schedule_show()
         return jsonify({"ok": True})
 
+    WSGIRequestHandler.protocol_version = "HTTP/1.1"
     server = make_server("0.0.0.0", port, flask_app, threaded=True)
     srv_thread = threading.Thread(target=server.serve_forever, name="LanBridgeHTTP", daemon=True)
     srv_thread.start()
