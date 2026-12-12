@@ -26,3 +26,18 @@ def get_data_dir() -> str:
     if env_dir:
         return env_dir
     return os.path.join(get_app_dir(), "data")
+
+
+def get_default_save_dir() -> str:
+    env_dir = os.environ.get("LANBRIDGE_SAVE_DIR", "").strip()
+    if env_dir:
+        return env_dir
+    home = os.path.expanduser("~")
+    if home and os.path.isdir(home):
+        candidate = os.path.join(home, "Downloads", "LanBridge")
+        try:
+            os.makedirs(candidate, exist_ok=True)
+            return candidate
+        except OSError:
+            pass
+    return os.path.join(get_data_dir(), "files")

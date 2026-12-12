@@ -74,16 +74,22 @@ class ResumableUploadManager:
             uploaded = self._scan_uploaded_chunks(
                 existing["upload_id"], ex_total_chunks, ex_chunk_size, total_size
             )
-            self.db.touch_upload_session(existing["upload_id"])
-            return {
-                "upload_id": existing["upload_id"],
-                "filename": existing["filename"],
-                "total_size": total_size,
-                "chunk_size": ex_chunk_size,
-                "total_chunks": ex_total_chunks,
-                "uploaded_chunks": uploaded,
-                "resumed": len(uploaded) > 0,
-            }
+            # If chunk_size changed (e.g. upgrading from legacy 2MB/4MB chunks to 512KB mobile chunks)
+            # and less than 8MB was saved so far, reset cleanly to the new smaller chunk_size
+            if ex_chunk_size != chunk_size and (len(uploaded) * ex_chunk_size) <= 8 * 1024 * 1024:
+                shutil.rmtree(sdir, ignore_errors=True)
+                self.db.delete_upload_session(existing["upload_id"])
+            else:
+                self.db.touch_upload_session(existing["upload_id"])
+                return {
+                    "upload_id": existing["upload_id"],
+                    "filename": existing["filename"],
+                    "total_size": total_size,
+                    "chunk_size": ex_chunk_size,
+                    "total_chunks": ex_total_chunks,
+                    "uploaded_chunks": uploaded,
+                    "resumed": len(uploaded) > 0,
+                }
 
         upload_id = uuid.uuid4().hex
         os.makedirs(self._session_dir(upload_id), exist_ok=True)
@@ -105,6 +111,20 @@ class ResumableUploadManager:
             "total_chunks": total_chunks,
             "uploaded_chunks": [],
             "resumed": False,
+        }
+
+    def get_upload_status(self, upload_id: str):
+        session = self.db.get_upload_session(upload_id)
+        if not session:
+            return None
+        uploaded = self._scan_uploaded_chunks(
+            upload_id, session["total_chunks"], session["chunk_size"], session["total_size"]
+        )
+        return {
+            "upload_id": upload_id,
+            "uploaded_chunks": uploaded,
+            "total_chunks": session["total_chunks"],
+            "chunk_size": session["chunk_size"],
         }
 
     def save_chunk_bytes(self, upload_id: str, index: int, data: bytes) -> Tuple[bool, str]:
@@ -165,6 +185,22 @@ class ResumableUploadManager:
                     pass
             return False, f"写入分片失败: {e}"
 
+    @staticmethod
+    def _pick_unique_dest_path(dest_dir: str, clean_name: str) -> Tuple[str, str]:
+        """Return (final_filename, full_path) inside dest_dir without overwriting existing files."""
+        os.makedirs(dest_dir, exist_ok=True)
+        candidate = os.path.join(dest_dir, clean_name)
+        if not os.path.exists(candidate):
+            return clean_name, candidate
+        stem, ext = os.path.splitext(clean_name)
+        idx = 1
+        while True:
+            alt_name = f"{stem} ({idx}){ext}"
+            alt_path = os.path.join(dest_dir, alt_name)
+            if not os.path.exists(alt_path):
+                return alt_name, alt_path
+            idx += 1
+
     def complete_upload(self, upload_id: str) -> Tuple[bool, Any]:
         session = self.db.get_upload_session(upload_id)
         if not session:
@@ -181,9 +217,9 @@ class ResumableUploadManager:
 
         file_id = uuid.uuid4().hex[:12]
         clean_name = sanitize_filename(session["filename"])
-        stored_name = f"{file_id}_{clean_name}"
-        target_path = os.path.join(self.db.files_dir, stored_name)
-        tmp_merge_path = target_path + ".merging"
+        save_dir = self.db.get_save_dir()
+        final_name, target_path = self._pick_unique_dest_path(save_dir, clean_name)
+        tmp_merge_path = os.path.join(self.db.tmp_dir, f"merge_{upload_id}.part")
 
         try:
             actual_size = 0
@@ -197,14 +233,15 @@ class ResumableUploadManager:
                                 break
                             out.write(buf)
                             actual_size += len(buf)
-            os.replace(tmp_merge_path, target_path)
+            # Use shutil.move so cross-drive destinations (e.g. E:\ temp -> C:\ or D:\ save_dir) work seamlessly
+            shutil.move(tmp_merge_path, target_path)
         except Exception as e:
             if os.path.exists(tmp_merge_path):
                 try:
                     os.remove(tmp_merge_path)
                 except OSError:
                     pass
-            return False, f"合并文件失败: {e}"
+            return False, f"合并保存文件失败: {e}"
 
         # Cleanup temp chunks and session row
         shutil.rmtree(self._session_dir(upload_id), ignore_errors=True)
@@ -212,11 +249,12 @@ class ResumableUploadManager:
 
         record = self.db.add_shared_file(
             file_id=file_id,
-            original_name=clean_name,
-            stored_name=stored_name,
+            original_name=final_name,
+            stored_name=final_name,
             size=actual_size,
             mime_type=session["mime_type"],
             source=session["source"],
+            file_path=target_path,
         )
         return True, record
 

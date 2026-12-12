@@ -2,10 +2,10 @@
   "use strict";
 
   const IS_MOBILE = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || "");
-  const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB per chunk (smooth & responsive on Wi-Fi/iOS)
-  const MAX_CONCURRENCY = IS_MOBILE ? 1 : 2;
-  const CHUNK_TIMEOUT_MS = 30000;
-  const CHUNK_STALL_MS = 15000;
+  // 512 KB chunks on mobile avoid iOS Safari / TUN proxy large-body response hangs; 1 MB on desktop
+  const CHUNK_SIZE = IS_MOBILE ? 512 * 1024 : 1024 * 1024;
+  const MAX_CONCURRENCY = IS_MOBILE ? 2 : 3;
+  const CHUNK_TIMEOUT_MS = 10000;
 
   const state = {
     info: null,
@@ -486,6 +486,7 @@
       this.resumed = false;
       this.resumedBytes = 0;
       this.errorMsg = "";
+      this.stageText = "";
       this.controllers = new Set();
       this.speedSamples = []; // { t, bytes }
       this.lastRenderedBytes = 0;
@@ -590,7 +591,7 @@
         state.pendingUploads = state.pendingUploads.filter((p) => p.upload_id !== this.uploadId);
         renderPendingUploads();
         renderActiveUploads();
-        toast(`传输完成：${this.file.name}`);
+        toast(`已自动保存到电脑接收目录：${completed.file.original_name || this.file.name}`);
 
         setTimeout(() => {
           state.activeTasks.delete(this.key);
@@ -626,114 +627,89 @@
       await Promise.all(workers);
     }
 
+    async _checkChunkSavedOnServer(chunkIdx) {
+      if (!this.uploadId) return false;
+      try {
+        const st = await apiJson(`/api/uploads/${this.uploadId}/status`);
+        if (st && Array.isArray(st.uploaded_chunks) && st.uploaded_chunks.includes(chunkIdx)) {
+          return true;
+        }
+      } catch (_) {}
+      return false;
+    }
+
     async _uploadSingleChunkWithRetry(chunkIdx) {
       const maxRetries = 4;
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         if (this.status !== "uploading") return;
         try {
-          await this._uploadChunkXHR(chunkIdx);
+          await this._uploadChunkFetch(chunkIdx, attempt);
           this.uploadedSet.add(chunkIdx);
           this.inFlightBytes.delete(chunkIdx);
+          this.stageText = "";
           this.recordSample();
           renderActiveUploads();
           return;
         } catch (err) {
           this.inFlightBytes.delete(chunkIdx);
           if (this.status !== "uploading") return;
+
+          // Double-insurance: if the server already saved the chunk (e.g. response packet lost over Wi-Fi/proxy), count it as done!
+          if (await this._checkChunkSavedOnServer(chunkIdx)) {
+            this.uploadedSet.add(chunkIdx);
+            this.stageText = "";
+            this.recordSample();
+            renderActiveUploads();
+            return;
+          }
+
           if (attempt === maxRetries) throw err;
-          await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+          this.stageText = `分片 #${chunkIdx + 1} 重试中 (${attempt + 1}/${maxRetries})...`;
+          renderActiveUploads();
+          await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
         }
       }
     }
 
-    async _uploadChunkXHR(chunkIdx) {
+    async _uploadChunkFetch(chunkIdx, attempt = 0) {
       const start = chunkIdx * this.chunkSize;
       const end = Math.min(this.file.size, start + this.chunkSize);
-      // Read slice into ArrayBuffer first to avoid iOS Safari WebKit File.slice XHR stalls
-      const arrayBuf = await readBlobAsArrayBuffer(this.file.slice(start, end));
+      const expectedBytes = Math.max(0, end - start);
+      const sliceBlob = this.file.slice(start, end);
+
       if (this.status !== "uploading") {
         throw new Error("已暂停");
       }
 
-      return new Promise((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        let settled = false;
-        let lastProgressAt = Date.now();
+      // Send as standard multipart/form-data (FormData) — natively streamed by iOS Safari & proxies without heap copies
+      const fd = new FormData();
+      fd.append("chunk", sliceBlob, `chunk_${chunkIdx}.bin`);
 
-        const stallTimer = setInterval(() => {
-          if (Date.now() - lastProgressAt > CHUNK_STALL_MS) {
-            clearInterval(stallTimer);
-            try {
-              xhr.abort();
-            } catch (_) {}
-            if (!settled) {
-              settled = true;
-              this.controllers.delete(abortHandle);
-              reject(new Error(`分片 #${chunkIdx + 1} 传输超时，正在重试`));
-            }
-          }
-        }, 3000);
+      const ac = new AbortController();
+      const abortHandle = () => ac.abort();
+      this.controllers.add(abortHandle);
+      const timer = setTimeout(() => ac.abort(), CHUNK_TIMEOUT_MS);
 
-        const cleanup = () => {
-          clearInterval(stallTimer);
-          this.controllers.delete(abortHandle);
-        };
-
-        const abortHandle = () => {
-          clearInterval(stallTimer);
-          try {
-            xhr.abort();
-          } catch (_) {}
-        };
-        this.controllers.add(abortHandle);
-
-        xhr.open("POST", `/api/uploads/${this.uploadId}/chunk/${chunkIdx}`, true);
-        xhr.timeout = CHUNK_TIMEOUT_MS;
-        xhr.setRequestHeader("Content-Type", "application/octet-stream");
-
-        xhr.upload.onprogress = (ev) => {
-          lastProgressAt = Date.now();
-          if (ev.lengthComputable && this.status === "uploading") {
-            this.inFlightBytes.set(chunkIdx, ev.loaded);
-            this.recordSample();
-            throttledRenderUploads();
-          }
-        };
-
-        xhr.onload = () => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          if (xhr.status >= 200 && xhr.status < 300) {
-            resolve();
-          } else {
-            reject(new Error(`分片 #${chunkIdx + 1} 上传失败 (${xhr.status})`));
-          }
-        };
-
-        xhr.ontimeout = () => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          reject(new Error(`分片 #${chunkIdx + 1} 上传超时`));
-        };
-
-        xhr.onerror = () => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          reject(new Error("网络连接异常"));
-        };
-
-        xhr.onabort = () => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          reject(new Error("已暂停"));
-        };
-
-        xhr.send(arrayBuf);
-      });
+      try {
+        const res = await fetch(`/api/uploads/${this.uploadId}/chunk/${chunkIdx}`, {
+          method: "POST",
+          body: fd,
+          signal: ac.signal,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || `分片 #${chunkIdx + 1} 上传失败 (${res.status})`);
+        }
+      } catch (err) {
+        if (ac.signal.aborted) {
+          if (this.status !== "uploading") throw new Error("已暂停");
+          throw new Error(`分片 #${chunkIdx + 1} 响应超时`);
+        }
+        throw err;
+      } finally {
+        clearTimeout(timer);
+        this.controllers.delete(abortHandle);
+      }
     }
 
     pause() {
@@ -865,7 +841,7 @@
               <div class="upload-stats">
                 ${pct}% · ${formatBytes(t.completedBytes)} / ${formatBytes(t.file.size)} · ${t.uploadedSet.size}/${t.totalChunks} 片${
                   t.status === "uploading" && speed > 0 ? ` · ${formatBytes(speed)}/s · 剩 ${eta}` : ""
-                }
+                }${t.stageText ? ` · ${escapeHtml(t.stageText)}` : ""}
               </div>
               <div class="upload-controls">
                 ${ctrlBtn}

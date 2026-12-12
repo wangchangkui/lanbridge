@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import signal
+import subprocess
 import sys
 import threading
 import traceback
@@ -30,9 +31,10 @@ else:
 
 try:
     import tkinter as tk
-    from tkinter import messagebox
+    from tkinter import filedialog, messagebox
 except Exception:
     tk = None
+    filedialog = None
     messagebox = None
 
 from flask import jsonify
@@ -40,7 +42,7 @@ from werkzeug.serving import make_server
 
 from app import create_app, find_available_port
 from net_utils import get_lan_addresses
-from paths import get_app_dir, get_resource_dir, is_frozen
+from paths import get_app_dir, get_default_save_dir, get_resource_dir, is_frozen
 from tray import WindowsSystemTray, ensure_tray_icon_file
 
 DEFAULT_PORT = int(os.environ.get("LANBRIDGE_PORT", "8787"))
@@ -204,7 +206,7 @@ class LanBridgeLauncherApp:
                 pass
 
         self._build_ui()
-        self._center_window(530, 520)
+        self._center_window(540, 610)
 
         if start_silent and self._is_win:
             self.root.withdraw()
@@ -367,6 +369,74 @@ class LanBridgeLauncherApp:
             side="left"
         )
 
+        # Auto-Save Directory Card
+        current_save_dir = self.db.get_save_dir() if self.db else get_default_save_dir()
+        save_card = tk.Frame(
+            container,
+            bg="#FFFFFF",
+            highlightbackground="#E2E8F0",
+            highlightthickness=1,
+            padx=16,
+            pady=12,
+        )
+        save_card.pack(fill="x", pady=(0, 12))
+
+        tk.Label(
+            save_card,
+            text="文件接收保存目录（网页上传后自动存入此文件夹，无需二次下载）",
+            font=font_label,
+            bg="#FFFFFF",
+            fg="#0F172A",
+            anchor="w",
+        ).pack(fill="x", pady=(0, 8))
+
+        save_row = tk.Frame(save_card, bg="#FFFFFF")
+        save_row.pack(fill="x")
+
+        self.save_dir_var = tk.StringVar(value=current_save_dir)
+        self.save_dir_entry = tk.Entry(
+            save_row,
+            textvariable=self.save_dir_var,
+            font=(mono_font, 10),
+            bg="#EDF1F7",
+            fg="#0F172A",
+            relief="flat",
+            bd=6,
+            readonlybackground="#EDF1F7",
+        )
+        self.save_dir_entry.configure(state="readonly")
+        self.save_dir_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        tk.Button(
+            save_row,
+            text="更改目录",
+            font=(ui_font, 9, "bold"),
+            bg="#EFF6FF",
+            fg="#2563EB",
+            activebackground="#DBEAFE",
+            activeforeground="#1D4ED8",
+            relief="flat",
+            padx=10,
+            pady=5,
+            cursor="hand2",
+            command=self.choose_save_dir,
+        ).pack(side="left", padx=(0, 6))
+
+        tk.Button(
+            save_row,
+            text="打开目录",
+            font=(ui_font, 9),
+            bg="#F8FAFC",
+            fg="#0F172A",
+            activebackground="#E2E8F0",
+            relief="solid",
+            bd=1,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            command=self.open_save_dir,
+        ).pack(side="right")
+
         # Sync & Startup Settings Card
         current_settings = (
             self.db.get_settings()
@@ -512,6 +582,41 @@ class LanBridgeLauncherApp:
             )
         except Exception:
             pass
+
+    def choose_save_dir(self):
+        if filedialog is None:
+            return
+        current = self.save_dir_var.get() or get_default_save_dir()
+        chosen = filedialog.askdirectory(
+            parent=self.root,
+            initialdir=current if os.path.isdir(current) else os.path.expanduser("~"),
+            title="选择上传文件的自动保存目录",
+        )
+        if not chosen:
+            return
+        try:
+            if self.db:
+                saved = self.db.set_save_dir(chosen)
+                self.save_dir_var.set(saved)
+                if self.bus:
+                    self.bus.publish("settings_updated", self.db.get_settings())
+        except Exception as e:
+            if messagebox is not None:
+                messagebox.showerror("更改目录失败", f"无法设置该保存目录：\n{e}")
+
+    def open_save_dir(self):
+        target = self.save_dir_var.get() or get_default_save_dir()
+        try:
+            os.makedirs(target, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(target)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", target])
+            else:
+                subprocess.Popen(["xdg-open", target])
+        except Exception as e:
+            if messagebox is not None:
+                messagebox.showerror("打开目录失败", f"无法打开该目录：\n{e}")
 
     def toggle_watcher(self):
         if self.db:

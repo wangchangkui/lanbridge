@@ -5,6 +5,8 @@ import time
 import hashlib
 from typing import Optional, List, Dict, Any
 
+from paths import get_default_save_dir
+
 MAX_CLIPBOARD_ITEMS = 100
 
 
@@ -83,24 +85,62 @@ class Database:
                 );
                 """
             )
+            # Safe schema migration: add file_path column to shared_files if missing
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(shared_files)").fetchall()}
+            if "file_path" not in cols:
+                conn.execute("ALTER TABLE shared_files ADD COLUMN file_path TEXT NOT NULL DEFAULT ''")
+
             # Default settings
+            default_save_dir = get_default_save_dir()
+            try:
+                os.makedirs(default_save_dir, exist_ok=True)
+            except OSError:
+                default_save_dir = self.files_dir
             conn.execute(
                 "INSERT OR IGNORE INTO settings(key, value) VALUES ('auto_sync_to_windows', '1')"
             )
             conn.execute(
                 "INSERT OR IGNORE INTO settings(key, value) VALUES ('watcher_enabled', '1')"
             )
+            conn.execute(
+                "INSERT OR IGNORE INTO settings(key, value) VALUES ('save_dir', ?)",
+                (default_save_dir,),
+            )
             conn.commit()
 
     # ---------------- Settings ----------------
+
+    def get_save_dir(self) -> str:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'save_dir'").fetchone()
+            target = (row["value"] if row and row["value"] else "").strip() or get_default_save_dir()
+        try:
+            os.makedirs(target, exist_ok=True)
+            return target
+        except OSError:
+            os.makedirs(self.files_dir, exist_ok=True)
+            return self.files_dir
+
+    def set_save_dir(self, new_dir: str) -> str:
+        cleaned = os.path.abspath(new_dir.strip())
+        os.makedirs(cleaned, exist_ok=True)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES ('save_dir', ?)",
+                (cleaned,),
+            )
+            conn.commit()
+        return cleaned
 
     def get_settings(self) -> Dict[str, Any]:
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT key, value FROM settings").fetchall()
             raw = {r["key"]: r["value"] for r in rows}
+            save_dir = (raw.get("save_dir") or "").strip() or get_default_save_dir()
             return {
                 "auto_sync_to_windows": raw.get("auto_sync_to_windows", "1") == "1",
                 "watcher_enabled": raw.get("watcher_enabled", "1") == "1",
+                "save_dir": save_dir,
             }
 
     def set_setting(self, key: str, value: bool) -> Dict[str, Any]:
@@ -299,17 +339,30 @@ class Database:
 
     # ---------------- Shared Files ----------------
 
+    def resolve_file_path(self, row_or_dict) -> str:
+        fp = (row_or_dict["file_path"] if "file_path" in row_or_dict.keys() else "") or ""
+        if fp:
+            return fp
+        return os.path.join(self.files_dir, row_or_dict["stored_name"])
+
     def add_shared_file(
-        self, file_id: str, original_name: str, stored_name: str, size: int, mime_type: str, source: str = "web"
+        self,
+        file_id: str,
+        original_name: str,
+        stored_name: str,
+        size: int,
+        mime_type: str,
+        source: str = "web",
+        file_path: str = "",
     ) -> Dict[str, Any]:
         now = time.time()
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO shared_files (id, original_name, stored_name, size, mime_type, source, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO shared_files (id, original_name, stored_name, file_path, size, mime_type, source, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (file_id, original_name, stored_name, size, mime_type, source, now),
+                (file_id, original_name, stored_name, file_path, size, mime_type, source, now),
             )
             conn.commit()
             row = conn.execute("SELECT * FROM shared_files WHERE id = ?", (file_id,)).fetchone()
@@ -317,6 +370,7 @@ class Database:
 
     def _row_to_file(self, row: sqlite3.Row) -> Dict[str, Any]:
         d = dict(row)
+        d["file_path"] = self.resolve_file_path(row)
         d["download_url"] = f"/api/files/{d['id']}/download"
         return d
 
@@ -326,7 +380,7 @@ class Database:
             # Filter out any missing files cleanly
             result = []
             for r in rows:
-                full_path = os.path.join(self.files_dir, r["stored_name"])
+                full_path = self.resolve_file_path(r)
                 if os.path.exists(full_path):
                     result.append(self._row_to_file(r))
             return result
@@ -338,12 +392,12 @@ class Database:
 
     def delete_shared_file(self, file_id: str) -> bool:
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT stored_name FROM shared_files WHERE id = ?", (file_id,)).fetchone()
+            row = conn.execute("SELECT * FROM shared_files WHERE id = ?", (file_id,)).fetchone()
             if not row:
                 return False
             conn.execute("DELETE FROM shared_files WHERE id = ?", (file_id,))
             conn.commit()
-            path = os.path.join(self.files_dir, row["stored_name"])
+            path = self.resolve_file_path(row)
             if os.path.exists(path):
                 try:
                     os.remove(path)

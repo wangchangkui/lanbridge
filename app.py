@@ -107,6 +107,14 @@ def create_app(port: int = 8787, start_watcher: bool = True):
     app.extensions["uploader"] = uploader
     app.extensions["watcher"] = watcher
 
+    @app.after_request
+    def add_no_cache_headers(resp):
+        if request.path == "/" or request.path.startswith("/static/"):
+            resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            resp.headers["Pragma"] = "no-cache"
+            resp.headers["Expires"] = "0"
+        return resp
+
     # ---------------- Pages ----------------
 
     @app.route("/")
@@ -149,6 +157,11 @@ def create_app(port: int = 8787, start_watcher: bool = True):
         for key in ("auto_sync_to_windows", "watcher_enabled"):
             if key in data:
                 db.set_setting(key, bool(data[key]))
+        if "save_dir" in data and isinstance(data["save_dir"], str) and data["save_dir"].strip():
+            try:
+                db.set_save_dir(data["save_dir"])
+            except Exception as e:
+                return jsonify({"error": f"设置保存目录失败: {e}"}), 400
         settings = db.get_settings()
         bus.publish("settings_updated", settings)
         return jsonify(settings)
@@ -328,9 +341,19 @@ def create_app(port: int = 8787, start_watcher: bool = True):
         )
         return jsonify(result)
 
+    @app.route("/api/uploads/<upload_id>/status", methods=["GET"])
+    def api_upload_status(upload_id: str):
+        st = uploader.get_upload_status(upload_id)
+        if st is None:
+            return jsonify({"error": "上传会话不存在"}), 404
+        return jsonify(st)
+
     @app.route("/api/uploads/<upload_id>/chunk/<int:index>", methods=["PUT", "POST"])
     def api_upload_chunk(upload_id: str, index: int):
-        data = request.get_data(cache=False)
+        if "chunk" in request.files:
+            data = request.files["chunk"].read()
+        else:
+            data = request.get_data(cache=False)
         ok, info = uploader.save_chunk_bytes(upload_id, index, data)
         if not ok:
             return jsonify({"error": info}), 400
@@ -354,7 +377,7 @@ def create_app(port: int = 8787, start_watcher: bool = True):
         rec = db.get_shared_file(file_id)
         if not rec:
             return jsonify({"error": "文件不存在"}), 404
-        full_path = os.path.join(db.files_dir, rec["stored_name"])
+        full_path = rec.get("file_path") or os.path.join(db.files_dir, rec["stored_name"])
         if not os.path.isfile(full_path):
             return jsonify({"error": "文件已从磁盘移除"}), 404
 
@@ -435,7 +458,7 @@ def create_app(port: int = 8787, start_watcher: bool = True):
                     rec = db.get_shared_file(str(fid))
                     if not rec:
                         continue
-                    fpath = os.path.join(db.files_dir, rec["stored_name"])
+                    fpath = rec.get("file_path") or os.path.join(db.files_dir, rec["stored_name"])
                     if not os.path.isfile(fpath):
                         continue
                     arcname = rec["original_name"]
