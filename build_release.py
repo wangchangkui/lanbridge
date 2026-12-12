@@ -3,10 +3,12 @@ import hashlib
 import io
 import os
 import platform
+import plistlib
 import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import zipfile
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -18,6 +20,15 @@ def sha256_file(path: str) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def normalize_arch() -> str:
+    raw = (platform.machine() or "x86_64").lower()
+    if raw in ("aarch64", "arm64"):
+        return "arm64"
+    if raw in ("x86_64", "amd64"):
+        return "x86_64"
+    return raw
 
 
 def build_windows(version: str, release_dir: str, dist_dir: str):
@@ -64,8 +75,8 @@ def build_windows(version: str, release_dir: str, dist_dir: str):
         "   在 Mac / iPhone / 其他设备浏览器打开该地址即可同步剪贴板与传输大文件。\r\n"
         "3. 关闭主窗口会自动隐藏到右下角系统托盘继续在后台运行；\r\n"
         "   右键托盘图标可选择「打开」或「退出」。\r\n"
-        "4. 如 Mac 首次无法访问，请右键「放行防火墙8787端口」脚本选择以管理员身份运行。\r\n"
-        "5. 剪贴板数据与上传文件保存在同级 data\\ 目录下，纯本地局域网运行，不经过任何云端。\r\n"
+        "4. 上传的文件默认自动保存在本机 Downloads\\LanBridge 目录（可在面板随时更改目录）。\r\n"
+        "5. 如其他设备首次无法访问，请右键「放行防火墙8787端口」脚本选择以管理员身份运行。\r\n"
     )
 
     fw_script = os.path.join(ROOT_DIR, "放行防火墙8787端口(如Mac连不上请右键管理员运行).bat")
@@ -82,17 +93,174 @@ def build_windows(version: str, release_dir: str, dist_dir: str):
     return zip_path, zip_name
 
 
-def normalize_linux_arch() -> str:
-    raw = (platform.machine() or "x86_64").lower()
-    if raw in ("aarch64", "arm64"):
-        return "arm64"
-    if raw in ("x86_64", "amd64"):
-        return "x86_64"
-    return raw
+def _generate_macos_icns(build_dir: str) -> str:
+    """Render high-resolution 1024px iconset using Pillow and compile to .icns via iconutil."""
+    from PIL import Image, ImageDraw
+
+    base_size = 1024
+    img = Image.new("RGBA", (base_size, base_size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    # macOS Big Sur / Sequoia squircle-proportioned dark tile (#0F172A)
+    pad = 96
+    draw.rounded_rectangle(
+        [pad, pad, base_size - pad, base_size - pad],
+        radius=190,
+        fill=(15, 23, 42, 255),
+    )
+
+    # Crisp dual-link motif (Signal Blue + Pure White)
+    draw.rounded_rectangle(
+        [230, 384, 624, 640],
+        radius=128,
+        outline=(59, 130, 246, 255),
+        width=76,
+    )
+    draw.rounded_rectangle(
+        [400, 384, 794, 640],
+        radius=128,
+        outline=(255, 255, 255, 255),
+        width=76,
+    )
+
+    iconset_dir = os.path.join(build_dir, "LanBridge.iconset")
+    os.makedirs(iconset_dir, exist_ok=True)
+
+    specs = [
+        ("icon_16x16.png", 16),
+        ("icon_16x16@2x.png", 32),
+        ("icon_32x32.png", 32),
+        ("icon_32x32@2x.png", 64),
+        ("icon_128x128.png", 128),
+        ("icon_128x128@2x.png", 256),
+        ("icon_256x256.png", 256),
+        ("icon_256x256@2x.png", 512),
+        ("icon_512x512.png", 512),
+        ("icon_512x512@2x.png", 1024),
+    ]
+    for fname, px in specs:
+        resized = img.resize((px, px), Image.Resampling.LANCZOS)
+        resized.save(os.path.join(iconset_dir, fname), format="PNG")
+
+    icns_path = os.path.join(build_dir, "LanBridge.icns")
+    subprocess.check_call(["iconutil", "-c", "icns", iconset_dir, "-o", icns_path])
+    return icns_path
+
+
+def build_macos(version: str, release_dir: str, dist_dir: str, build_dir: str):
+    arch = normalize_arch()
+    os.makedirs(build_dir, exist_ok=True)
+    icns_path = _generate_macos_icns(build_dir)
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        "--onedir",
+        "--windowed",
+        "--name",
+        "LanBridge",
+        "--icon",
+        icns_path,
+        "--osx-bundle-identifier",
+        "com.lanbridge.app",
+        "--add-data",
+        f"{os.path.join(ROOT_DIR, 'templates')}{os.pathsep}templates",
+        "--add-data",
+        f"{os.path.join(ROOT_DIR, 'static')}{os.pathsep}static",
+        os.path.join(ROOT_DIR, "launcher.py"),
+    ]
+    print(f"Running PyInstaller (macOS {arch}):", " ".join(cmd))
+    subprocess.check_call(cmd, cwd=ROOT_DIR)
+
+    app_bundle = os.path.join(dist_dir, "LanBridge.app")
+    if not os.path.isdir(app_bundle):
+        raise RuntimeError(f"Expected macOS app bundle not found: {app_bundle}")
+
+    # Polish Info.plist for Retina displays & clean bundle version
+    info_plist_path = os.path.join(app_bundle, "Contents", "Info.plist")
+    if os.path.isfile(info_plist_path):
+        with open(info_plist_path, "rb") as f:
+            plist_data = plistlib.load(f)
+        clean_ver = version.lstrip("v") or "1.4.0"
+        plist_data["CFBundleDisplayName"] = "LanBridge"
+        plist_data["CFBundleName"] = "LanBridge"
+        plist_data["CFBundleShortVersionString"] = clean_ver
+        plist_data["CFBundleVersion"] = clean_ver
+        plist_data["NSHighResolutionCapable"] = True
+        with open(info_plist_path, "wb") as f:
+            plistlib.dump(plist_data, f)
+
+    # Ad-hoc sign the .app bundle (required on Apple Silicon arm64)
+    subprocess.check_call(["codesign", "--force", "--deep", "--sign", "-", app_bundle])
+
+    # Stage DMG folder with LanBridge.app + /Applications drag-drop symlink + README
+    dmg_stage = os.path.join(build_dir, "dmg_stage")
+    shutil.rmtree(dmg_stage, ignore_errors=True)
+    os.makedirs(dmg_stage, exist_ok=True)
+
+    # MUST preserve symlinks inside .app bundle so Framework layout & codesign stay valid!
+    shutil.copytree(app_bundle, os.path.join(dmg_stage, "LanBridge.app"), symlinks=True)
+    os.symlink("/Applications", os.path.join(dmg_stage, "Applications"))
+
+    mac_readme = (
+        f"LanBridge {version} (macOS {arch})\n"
+        "==========================================\n\n"
+        "1. 安装方式：将 LanBridge.app 拖入右侧 Applications（应用程序）文件夹即可。\n\n"
+        "2. 首次打开提示「无法验证开发者 / 已损坏」的放行方法：\n"
+        "   由于本开源项目未购买苹果 $99/年商业公证证书，首次打开如遇拦截，\n"
+        "   打开「终端 (Terminal)」执行以下一行命令即可永久放行：\n\n"
+        "   xattr -cr /Applications/LanBridge.app\n\n"
+        "3. 使用说明：\n"
+        "   - 打开后会自动监听 Mac 的 Cmd+C 剪贴板（文字 + 截图），并提供局域网 Web 地址。\n"
+        "   - 上传的文件默认自动保存在 ~/Downloads/LanBridge（可在面板随时更改目录）。\n"
+        "   - 点击左上角红色关闭按钮会隐藏窗口并在后台继续运行；点击程序坞 (Dock) 图标可重新唤出。\n"
+    )
+    with open(os.path.join(dmg_stage, "首次打开说明.txt"), "w", encoding="utf-8") as f:
+        f.write(mac_readme)
+
+    license_file = os.path.join(ROOT_DIR, "LICENSE")
+    if os.path.isfile(license_file):
+        shutil.copy2(license_file, os.path.join(dmg_stage, "LICENSE"))
+
+    dmg_name = f"LanBridge-{version}-macos-{arch}.dmg"
+    dmg_path = os.path.join(release_dir, dmg_name)
+    if os.path.exists(dmg_path):
+        os.remove(dmg_path)
+
+    # Retry hdiutil up to 3 times in case Spotlight briefly locks dmg_stage on macOS CI
+    last_err = None
+    for attempt in range(3):
+        try:
+            subprocess.check_call(
+                [
+                    "hdiutil",
+                    "create",
+                    "-volname",
+                    f"LanBridge {version}",
+                    "-srcfolder",
+                    dmg_stage,
+                    "-ov",
+                    "-format",
+                    "UDZO",
+                    dmg_path,
+                ]
+            )
+            last_err = None
+            break
+        except subprocess.CalledProcessError as e:
+            last_err = e
+            time.sleep(2)
+    if last_err is not None:
+        raise last_err
+
+    return dmg_path, dmg_name
 
 
 def build_linux(version: str, release_dir: str, dist_dir: str):
-    arch = normalize_linux_arch()
+    arch = normalize_arch()
     cmd = [
         sys.executable,
         "-m",
@@ -108,7 +276,7 @@ def build_linux(version: str, release_dir: str, dist_dir: str):
         f"{os.path.join(ROOT_DIR, 'static')}{os.pathsep}static",
         os.path.join(ROOT_DIR, "launcher.py"),
     ]
-    print("Running PyInstaller (Linux):", " ".join(cmd))
+    print(f"Running PyInstaller (Linux {arch}):", " ".join(cmd))
     subprocess.check_call(cmd, cwd=ROOT_DIR)
 
     bin_path = os.path.join(dist_dir, "LanBridge")
@@ -189,8 +357,10 @@ echo "Check status with: systemctl --user status lanbridge.service"
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Build standalone Windows/Linux release for LanBridge")
-    parser.add_argument("--version", default="v1.1.0", help="Release version tag, e.g. v1.1.0")
+    parser = argparse.ArgumentParser(
+        description="Build standalone Windows / macOS (.dmg) / Linux release for LanBridge"
+    )
+    parser.add_argument("--version", default="v1.4.0", help="Release version tag, e.g. v1.4.0")
     args = parser.parse_args()
     version = args.version.strip()
 
@@ -204,9 +374,12 @@ def main():
     if sys.platform == "win32":
         pkg_path, pkg_name = build_windows(version, release_dir, dist_dir)
         sums_name = "SHA256SUMS-win64.txt"
+    elif sys.platform == "darwin":
+        pkg_path, pkg_name = build_macos(version, release_dir, dist_dir, build_dir)
+        sums_name = f"SHA256SUMS-macos-{normalize_arch()}.txt"
     elif sys.platform.startswith("linux"):
         pkg_path, pkg_name = build_linux(version, release_dir, dist_dir)
-        sums_name = f"SHA256SUMS-linux-{normalize_linux_arch()}.txt"
+        sums_name = f"SHA256SUMS-linux-{normalize_arch()}.txt"
     else:
         raise RuntimeError(f"Unsupported build platform: {sys.platform}")
 

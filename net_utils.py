@@ -11,18 +11,19 @@ def _score_ip(ip: str, adapter_name: str = "") -> int:
     name = adapter_name.lower()
     score = 0
 
-    # Strongly penalize common virtual/tunnel adapters on Windows & Linux
+    # Strongly penalize common virtual/tunnel adapters on Windows, Linux & macOS
     virtual_keywords = [
         "vethernet", "wsl", "hyper-v", "virtualbox", "vmware", "docker",
         "loopback", "tailscale", "zerotier", "clash", "mihomo", "sing-box", "singbox",
         "tun", "tap", "vpn", "bluetooth", "npcap", "hamachi", "radmin",
-        "veth", "virbr", "br-", "cni", "flannel", "wg", "podman", "lxc"
+        "veth", "virbr", "br-", "cni", "flannel", "wg", "podman", "lxc",
+        "utun", "awdl", "llw", "gif", "stf", "anpi", "bridge"
     ]
     if any(k in name for k in virtual_keywords):
         score -= 100
 
-    # Prefer physical Wi-Fi / Ethernet names (Windows + Linux systemd predictable names)
-    if any(k in name for k in ["wi-fi", "wifi", "wlan", "wlp", "无线", "ethernet", "以太网", "eth", "enp", "eno", "ens"]):
+    # Prefer physical Wi-Fi / Ethernet names (Windows + Linux + macOS en0/en1)
+    if any(k in name for k in ["wi-fi", "wifi", "wlan", "wlp", "无线", "ethernet", "以太网", "eth", "enp", "eno", "ens"]) or re.match(r"^en\d+$", name):
         score += 50
 
     try:
@@ -103,12 +104,43 @@ def _get_linux_ips() -> List[Dict[str, str]]:
         return []
 
 
+def parse_macos_ifconfig_output(text: str) -> List[Dict[str, str]]:
+    """Parse macOS `ifconfig` output into adapter/IPv4 pairs."""
+    results = []
+    current_iface = ""
+    for raw_line in text.splitlines():
+        if not raw_line:
+            continue
+        if not raw_line.startswith(("\t", " ")):
+            m_iface = re.match(r"^([a-zA-Z0-9_.-]+):", raw_line)
+            if m_iface:
+                current_iface = m_iface.group(1)
+            continue
+        m_ip = re.search(r"\binet\s+(\d{1,3}(?:\.\d{1,3}){3})\b", raw_line)
+        if m_ip and current_iface:
+            ip = m_ip.group(1)
+            if not ip.startswith("127.") and not ip.startswith("169.254."):
+                results.append({"ip": ip, "adapter": current_iface})
+    return results
+
+
+def _get_macos_ips() -> List[Dict[str, str]]:
+    try:
+        out = subprocess.check_output(["ifconfig"], stderr=subprocess.DEVNULL)
+        return parse_macos_ifconfig_output(out.decode("utf-8", errors="replace"))
+    except Exception:
+        return []
+
+
 def get_lan_addresses() -> List[Dict[str, str]]:
     """Return sorted list of candidate LAN IPv4 addresses, best first."""
     candidates: Dict[str, str] = {}
 
     if sys.platform == "win32":
         for item in _get_windows_ipconfig_ips():
+            candidates[item["ip"]] = item["adapter"]
+    elif sys.platform == "darwin":
+        for item in _get_macos_ips():
             candidates[item["ip"]] = item["adapter"]
     else:
         for item in _get_linux_ips():

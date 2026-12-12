@@ -1,16 +1,17 @@
 # LanBridge
 
-轻量级、纯本地局域网运行的 **Windows / Linux ↔ macOS / 移动端跨端剪贴板同步与大文件断点续传工作台**。
+轻量级、纯本地局域网运行的 **Windows / macOS / Linux ↔ 移动端跨端剪贴板同步与大文件断点续传工作台**。
 
-在 Windows 或 Linux（含桌面版 / 无桌面服务器 / NAS / Docker）上启动一个轻量服务端，**Mac / iPhone / 其他设备无需安装任何客户端**，打开浏览器输入局域网地址即可实时共享剪贴板（文字 + 截图）并高速互传 GB 级大文件。
+在 Windows、macOS 或 Linux（含桌面版 / 无桌面服务器 / NAS / Docker）上启动一个轻量服务端，**其他设备无需安装任何客户端**，打开浏览器输入局域网地址即可实时共享剪贴板（文字 + 截图）并高速互传 GB 级大文件。
 
 ---
 
 ## 核心特性
 
 ### 1. 双向剪贴板实时同步（保留近 100 条）
-* **Windows & Linux 自动监听**：
+* **Windows / macOS / Linux 全平台自动监听**：
   * **Windows**：原生监听 `Ctrl+C`，支持纯文本、截图（PixPin、Snipaste、`Win+Shift+S`、微信/QQ、Chrome 复制图片）以及资源管理器单张图片文件。
+  * **macOS**：基于原生 `NSPasteboard.changeCount()`（及 `pbpaste` 回退）监听 `Cmd+C`，支持文字与 PNG/TIFF 截图双向同步。
   * **Linux 桌面**：自动识别 **Wayland**（`wl-clipboard`）与 **X11**（`xclip` / `xsel`），支持文字与 PNG 截图双向同步。
   * **Linux 无桌面服务器 / Docker**：自动回落为纯网页剪贴板同步 + 大文件传输服务。
 * **Mac / 浏览器反向粘贴**：在网页中直接 `Cmd+V` 粘贴文字或截图即可发送，开启自动写回后自动写入宿主机系统剪贴板，直接 `Ctrl+V` 即可粘贴。
@@ -40,7 +41,17 @@
 2. 双击 `LanBridge.exe` 即可启动（无需安装 Python），在 Mac / 手机浏览器打开窗口显示的局域网地址即可。
 3. 如同一局域网下的 Mac 首次无法访问，请右键管理员运行压缩包内的 `放行防火墙8787端口` 脚本。
 
-### 方式二：Linux 免安装版（支持 `x86_64` 与 `ARM64 / aarch64`）
+### 方式二：macOS 安装镜像（支持 M 系列 `arm64` 与 Intel `x86_64`）
+1. 前往 [Releases](../../releases) 根据芯片下载对应 `.dmg` 镜像并双击打开：
+   * Apple Silicon（M1 / M2 / M3 / M4）：`LanBridge-vX.Y.Z-macos-arm64.dmg`
+   * Intel 芯片 Mac：`LanBridge-vX.Y.Z-macos-x86_64.dmg`
+2. 将 `LanBridge.app` 拖入右侧 `Applications`（应用程序）文件夹。
+3. **首次打开放行提示**：由于开源项目未购买苹果商业公证证书，首次启动如提示“无法验证开发者 / 已损坏”，在终端执行一行命令即可放行：
+   ```bash
+   xattr -cr /Applications/LanBridge.app
+   ```
+
+### 方式三：Linux 免安装版（支持 `x86_64` 与 `ARM64 / aarch64`）
 1. 前往 [Releases](../../releases) 根据架构下载对应压缩包并解压：
    * x86_64（普通 PC / 云服务器）：`LanBridge-vX.Y.Z-linux-x86_64.tar.gz`
    * ARM64（树莓派 4/5、香橙派、ARM NAS、ARM 云服务器、Apple Silicon Linux 虚拟机）：`LanBridge-vX.Y.Z-linux-arm64.tar.gz`
@@ -59,7 +70,7 @@
    bash ./install-systemd.sh
    ```
 
-### 方式三：Docker 运行（适合 Linux 服务器 / NAS）
+### 方式四：Docker 运行（适合 Linux 服务器 / NAS）
 ```bash
 docker build -t lanbridge .
 docker run -d --name lanbridge --restart unless-stopped \
@@ -68,7 +79,7 @@ docker run -d --name lanbridge --restart unless-stopped \
   lanbridge
 ```
 
-### 方式四：从源码运行（Python 3.10+）
+### 方式五：从源码运行（Python 3.10+）
 ```bash
 git clone https://github.com/wangchangkui/lanbridge.git
 cd lanbridge
@@ -90,9 +101,10 @@ pip install -r requirements-build.txt
 python build_release.py --version v1.1.0
 ```
 
-* 在 Windows 上运行会生成 `release/LanBridge-v1.2.0-win64.zip`
-* 在 Linux 上运行会按当前架构生成 `release/LanBridge-v1.2.0-linux-x86_64.tar.gz` 或 `release/LanBridge-v1.2.0-linux-arm64.tar.gz`
-* 推送 `v*` Tag 时，GitHub Actions（[`.github/workflows/release.yml`](./.github/workflows/release.yml)）会自动并行构建 **Windows x64 + Linux x86_64 + Linux ARM64 三平台产物**并发布到 GitHub Releases。
+* 在 Windows 上运行会生成 `release/LanBridge-v1.4.0-win64.zip`
+* 在 macOS 上运行会按当前芯片生成 `release/LanBridge-v1.4.0-macos-arm64.dmg` 或 `release/LanBridge-v1.4.0-macos-x86_64.dmg`
+* 在 Linux 上运行会按当前架构生成 `release/LanBridge-v1.4.0-linux-x86_64.tar.gz` 或 `release/LanBridge-v1.4.0-linux-arm64.tar.gz`
+* 推送 `v*` Tag 时，GitHub Actions（[`.github/workflows/release.yml`](./.github/workflows/release.yml)）会自动并行构建 **Windows x64 + macOS ARM64 + macOS Intel + Linux x86_64 + Linux ARM64 五平台产物**并统一发布到 GitHub Releases。
 
 ---
 

@@ -26,6 +26,28 @@ else:
     ImageGrab = None
     user32 = None
 
+if sys.platform == "darwin":
+    try:
+        from AppKit import (
+            NSPasteboard,
+            NSPasteboardTypePNG,
+            NSPasteboardTypeString,
+            NSPasteboardTypeTIFF,
+        )
+        from Foundation import NSData
+    except Exception:
+        NSPasteboard = None
+        NSPasteboardTypePNG = None
+        NSPasteboardTypeString = None
+        NSPasteboardTypeTIFF = None
+        NSData = None
+else:
+    NSPasteboard = None
+    NSPasteboardTypePNG = None
+    NSPasteboardTypeString = None
+    NSPasteboardTypeTIFF = None
+    NSData = None
+
 IMAGE_FILE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
 MAX_IMAGE_FILE_BYTES = 25 * 1024 * 1024  # 25 MB
 
@@ -602,10 +624,219 @@ class WindowsClipboardWatcher:
         return None, (0, 0), ""
 
 
+class MacClipboardWatcher:
+    """
+    Native macOS clipboard watcher powered by NSPasteboard.changeCount() (zero-CPU counter)
+    with fallback to built-in pbpaste/pbcopy. Captures both UTF-8 text and PNG/TIFF screenshots,
+    and supports loop-free bidirectional write-back.
+    """
+
+    def __init__(self, db: Database, on_new_item: Callable[[dict], None]):
+        self.db = db
+        self.on_new_item = on_new_item
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._clip_lock = threading.RLock()
+        self._last_change_count: int = -1
+        self._last_hash: Optional[str] = None
+        self._ignored_hash: Optional[str] = None
+        self._ignored_until: float = 0.0
+        if NSPasteboard is not None:
+            self.backend_name = "nspasteboard"
+        elif shutil.which("pbpaste") and shutil.which("pbcopy"):
+            self.backend_name = "pbpaste"
+        else:
+            self.backend_name = "none"
+
+    def start(self):
+        if self.backend_name == "none":
+            return
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._seed_initial_state()
+        self._thread = threading.Thread(
+            target=self._run, name="MacClipboardWatcher", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self):
+        self._stop_event.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+    def _seed_initial_state(self):
+        if self.backend_name == "nspasteboard" and NSPasteboard is not None:
+            try:
+                self._last_change_count = int(NSPasteboard.generalPasteboard().changeCount())
+            except Exception:
+                self._last_change_count = -1
+        kind, payload = self._read_current_payload()
+        if kind == "text" and isinstance(payload, str):
+            self._last_hash = self.db.hash_text(payload)
+        elif kind == "image" and isinstance(payload, bytes):
+            self._last_hash = self.db.hash_bytes(payload)
+
+    def _is_ignored(self, content_hash: str) -> bool:
+        if self._ignored_hash == content_hash and time.time() < self._ignored_until:
+            self._ignored_hash = None
+            return True
+        return False
+
+    def write_text(self, text: str) -> bool:
+        if self.backend_name == "none":
+            return False
+        content_hash = self.db.hash_text(text)
+        with self._clip_lock:
+            self._ignored_hash = content_hash
+            self._ignored_until = time.time() + 3.0
+            self._last_hash = content_hash
+            if self.backend_name == "nspasteboard" and NSPasteboard is not None:
+                try:
+                    pb = NSPasteboard.generalPasteboard()
+                    pb.clearContents()
+                    ok = bool(pb.setString_forType_(text, NSPasteboardTypeString))
+                    self._last_change_count = int(pb.changeCount())
+                    return ok
+                except Exception:
+                    pass
+            try:
+                subprocess.run(["pbcopy"], input=text.encode("utf-8"), timeout=2, check=True)
+                return True
+            except Exception:
+                return False
+
+    def write_image_file(self, image_path: str) -> bool:
+        if not os.path.isfile(image_path):
+            return False
+        try:
+            with open(image_path, "rb") as f:
+                raw_png = f.read()
+        except Exception:
+            return False
+        img_hash = self.db.hash_bytes(raw_png)
+        with self._clip_lock:
+            self._ignored_hash = img_hash
+            self._ignored_until = time.time() + 3.0
+            self._last_hash = img_hash
+            if self.backend_name == "nspasteboard" and NSPasteboard is not None and NSData is not None:
+                try:
+                    pb = NSPasteboard.generalPasteboard()
+                    pb.clearContents()
+                    ns_data = NSData.dataWithBytes_length_(raw_png, len(raw_png))
+                    ok = bool(pb.setData_forType_(ns_data, NSPasteboardTypePNG))
+                    self._last_change_count = int(pb.changeCount())
+                    return ok
+                except Exception:
+                    return False
+        return False
+
+    def _run(self):
+        while not self._stop_event.is_set():
+            try:
+                settings = self.db.get_settings()
+                if settings.get("watcher_enabled", True):
+                    if self.backend_name == "nspasteboard" and NSPasteboard is not None:
+                        cnt = int(NSPasteboard.generalPasteboard().changeCount())
+                        if cnt != self._last_change_count:
+                            self._last_change_count = cnt
+                            time.sleep(0.06)
+                            self._poll_once()
+                    else:
+                        self._poll_once()
+            except Exception:
+                pass
+            time.sleep(0.28)
+
+    def _poll_once(self):
+        with self._clip_lock:
+            kind, payload = self._read_current_payload()
+            if kind == "text" and isinstance(payload, str) and payload != "":
+                h = self.db.hash_text(payload)
+                if h == self._last_hash or self._is_ignored(h):
+                    return
+                self._last_hash = h
+                item = self.db.add_clipboard_item(
+                    content_type="text",
+                    content=payload,
+                    content_hash=h,
+                    source="windows",
+                    source_label="Mac",
+                )
+                self.on_new_item(item)
+            elif kind == "image" and isinstance(payload, bytes) and len(payload) > 16:
+                h = self.db.hash_bytes(payload)
+                if h == self._last_hash or self._is_ignored(h):
+                    return
+                self._last_hash = h
+                try:
+                    with Image.open(io.BytesIO(payload)) as im:
+                        w, ht = im.size
+                except Exception:
+                    return
+                filename = f"clip_{int(time.time())}_{uuid.uuid4().hex[:8]}.png"
+                full_path = os.path.join(self.db.clip_img_dir, filename)
+                with open(full_path, "wb") as f:
+                    f.write(payload)
+                item = self.db.add_clipboard_item(
+                    content_type="image",
+                    content=f"截图 {w}×{ht}",
+                    content_hash=h,
+                    source="windows",
+                    source_label="Mac",
+                    image_filename=filename,
+                    image_width=w,
+                    image_height=ht,
+                )
+                self.on_new_item(item)
+
+    def _read_current_payload(self) -> Tuple[Optional[str], Optional[object]]:
+        if self.backend_name == "nspasteboard" and NSPasteboard is not None:
+            try:
+                pb = NSPasteboard.generalPasteboard()
+                types = list(pb.types() or [])
+                has_text = NSPasteboardTypeString in types
+
+                if not has_text:
+                    if NSPasteboardTypePNG in types:
+                        ns_data = pb.dataForType_(NSPasteboardTypePNG)
+                        if ns_data is not None and len(ns_data) > 16:
+                            return "image", bytes(ns_data)
+                    if NSPasteboardTypeTIFF in types:
+                        ns_tiff = pb.dataForType_(NSPasteboardTypeTIFF)
+                        if ns_tiff is not None and len(ns_tiff) > 16:
+                            with Image.open(io.BytesIO(bytes(ns_tiff))) as im:
+                                conv = im.convert("RGBA" if "A" in im.mode else "RGB")
+                                out = io.BytesIO()
+                                conv.save(out, format="PNG", optimize=True)
+                                return "image", out.getvalue()
+
+                if has_text:
+                    s = pb.stringForType_(NSPasteboardTypeString)
+                    if s:
+                        return "text", str(s)
+            except Exception:
+                pass
+            return None, None
+
+        if self.backend_name == "pbpaste":
+            try:
+                res = subprocess.run(["pbpaste"], capture_output=True, timeout=1.2)
+                if res.returncode == 0 and res.stdout:
+                    return "text", res.stdout.decode("utf-8", errors="replace")
+            except Exception:
+                pass
+        return None, None
+
+
 def create_clipboard_watcher(db: Database, on_new_item: Callable[[dict], None]):
-    """Factory that returns the right clipboard watcher for Windows, Linux desktop, or headless Linux."""
+    """Factory that returns the right clipboard watcher for Windows, macOS, Linux desktop, or headless."""
     if sys.platform == "win32" and win32clipboard is not None:
         return WindowsClipboardWatcher(db=db, on_new_item=on_new_item)
+    if sys.platform == "darwin":
+        watcher = MacClipboardWatcher(db=db, on_new_item=on_new_item)
+        if watcher.backend_name != "none":
+            return watcher
     if sys.platform.startswith("linux"):
         watcher = LinuxClipboardWatcher(db=db, on_new_item=on_new_item)
         if watcher.backend_name != "none":

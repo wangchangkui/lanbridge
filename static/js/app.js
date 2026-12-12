@@ -240,12 +240,23 @@
     return data;
   }
 
+  function hostShortName() {
+    const p = (state.info && state.info.platform) || "win32";
+    if (p === "darwin") return "Mac";
+    if (p.startsWith("linux")) return "Linux";
+    return "Win";
+  }
+
   async function loadInfo() {
     try {
       const info = await apiJson("/api/info");
       state.info = info;
       state.activeUrl = info.primary_url;
       el.lanUrlText.textContent = info.primary_url;
+      const hostFilterBtn = document.querySelector('.filter-pill[data-filter="windows"]');
+      if (hostFilterBtn) {
+        hostFilterBtn.textContent = info.platform === "darwin" ? "Mac 本机" : info.platform && info.platform.startsWith("linux") ? "Linux 本机" : "Windows";
+      }
     } catch (err) {
       showAlert(`无法获取服务信息：${err.message}`);
     }
@@ -363,8 +374,8 @@
               </div>
               <div class="clip-actions">
                 ${copyBtnHtml}
-                <button type="button" class="action-btn" data-action="sync-win" data-id="${item.id}" title="将此条直接写入 Windows 系统剪贴板">
-                  <span>写回 Win</span>
+                <button type="button" class="action-btn" data-action="sync-win" data-id="${item.id}" title="将此条直接写入服务端系统剪贴板">
+                  <span>写回 ${hostShortName()}</span>
                 </button>
                 <button type="button" class="action-btn ${item.pinned ? "pinned" : ""}" data-action="pin" data-id="${item.id}" aria-label="${item.pinned ? "取消置顶" : "置顶"}" title="${item.pinned ? "取消置顶" : "置顶"}">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="${item.pinned ? "currentColor" : "none"}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

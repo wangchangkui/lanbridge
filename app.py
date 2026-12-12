@@ -551,8 +551,8 @@ def main():
     for a in addrs[:4]:
         print(f"  局域网访问   :  http://{a['ip']}:{port}   ({a['adapter']})")
     print("-" * 62)
-    if backend_name in ("win32", "wayland", "xclip", "xsel"):
-        print(f"  本机剪贴板监听: 已运行 ({backend_name}, 按 Ctrl+C 自动同步，保留近 100 条)")
+    if backend_name in ("win32", "nspasteboard", "pbpaste", "wayland", "xclip", "xsel"):
+        print(f"  本机剪贴板监听: 已运行 ({backend_name}, 自动同步保留近 100 条)")
     else:
         print("  本机剪贴板监听: 无桌面环境/未安装 wl-clipboard 或 xclip（纯网页同步模式）")
     print("  按 Ctrl+C 停止服务")

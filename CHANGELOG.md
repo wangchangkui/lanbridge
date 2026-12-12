@@ -2,6 +2,16 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v1.4.0] - 2026-12-12
+
+### Added
+- **原生 macOS `.dmg` 安装包（同时支持 Apple Silicon M 系列 `arm64` 与 Intel `x86_64`）**：
+  - 新增 `MacClipboardWatcher`：基于 macOS 原生 `NSPasteboard.changeCount()`（与 `pbpaste`/`pbcopy` 回退）支持 `Cmd+C` 文本及 PNG/TIFF 截图双向同步。
+  - 新增 macOS `ifconfig` 物理网卡识别（优先 `en0`/`en1`，自动过滤 `utun`/`awdl`/`bridge` 虚拟网卡）。
+  - 适配 macOS 标准数据路径（`~/Library/Application Support/LanBridge`）、`LaunchAgents` 开机静默自启以及 Dock 图标点击重新唤出与退出回调。
+  - `build_release.py` 自动生成高清 Retina `.icns` 图标、打包 `LanBridge.app`、执行 Ad-hoc 签名并压制标准拖拽安装 `.dmg`。
+  - GitHub Actions 新增 `macos-15`（`arm64`）与 `macos-15-intel`（`x86_64`）双架构构建与实跑冒烟测试，自动发布五大平台安装包。
+
 ## [v1.3.0] - 2026-12-12
 
 ### Added

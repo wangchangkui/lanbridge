@@ -3,6 +3,7 @@ import ctypes
 import json
 import logging
 import os
+import plistlib
 import signal
 import subprocess
 import sys
@@ -71,6 +72,18 @@ def _linux_desktop_entry_path() -> str:
     return os.path.join(cfg, "autostart", "lanbridge.desktop")
 
 
+def _macos_launch_agent_path() -> str:
+    return os.path.join(
+        os.path.expanduser("~"), "Library", "LaunchAgents", "com.lanbridge.app.plist"
+    )
+
+
+def _macos_program_args() -> list:
+    if is_frozen():
+        return [os.path.abspath(sys.executable), "--silent"]
+    return [os.path.abspath(sys.executable), os.path.abspath(__file__), "--silent"]
+
+
 def is_autostart_enabled() -> bool:
     if sys.platform == "win32" and winreg is not None:
         try:
@@ -81,6 +94,8 @@ def is_autostart_enabled() -> bool:
             return False
         except Exception:
             return False
+    if sys.platform == "darwin":
+        return os.path.isfile(_macos_launch_agent_path())
     if sys.platform.startswith("linux"):
         return os.path.isfile(_linux_desktop_entry_path())
     return False
@@ -97,6 +112,26 @@ def set_autostart(enabled: bool) -> bool:
                         winreg.DeleteValue(key, RUN_REG_NAME)
                     except FileNotFoundError:
                         pass
+            return True
+        except Exception:
+            return False
+
+    if sys.platform == "darwin":
+        plist_path = _macos_launch_agent_path()
+        try:
+            if enabled:
+                os.makedirs(os.path.dirname(plist_path), exist_ok=True)
+                plist_data = {
+                    "Label": "com.lanbridge.app",
+                    "ProgramArguments": _macos_program_args(),
+                    "RunAtLoad": True,
+                    "KeepAlive": False,
+                }
+                with open(plist_path, "wb") as f:
+                    plistlib.dump(plist_data, f)
+            else:
+                if os.path.exists(plist_path):
+                    os.remove(plist_path)
             return True
         except Exception:
             return False
@@ -174,7 +209,7 @@ def try_wake_existing_instance(port: int) -> bool:
 
 
 def _has_gui_display() -> bool:
-    if sys.platform == "win32":
+    if sys.platform in ("win32", "darwin"):
         return True
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
@@ -192,6 +227,7 @@ class LanBridgeLauncherApp:
         self._closing = False
         self._shown_tray_hint = start_silent
         self._is_win = sys.platform == "win32"
+        self._is_mac = sys.platform == "darwin"
 
         ico = ensure_tray_icon_file(ICON_PATH)
 
@@ -208,12 +244,11 @@ class LanBridgeLauncherApp:
         self._build_ui()
         self._center_window(540, 610)
 
-        if start_silent and self._is_win:
+        if start_silent and (self._is_win or self._is_mac):
             self.root.withdraw()
         else:
             self._bring_to_front()
 
-        # On Windows, closing hides to system tray; on Linux GUI, closing exits cleanly
         if self._is_win:
             self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
             self.tray = WindowsSystemTray(
@@ -223,6 +258,16 @@ class LanBridgeLauncherApp:
                 on_exit=self.schedule_exit,
             )
             self.tray.start()
+        elif self._is_mac:
+            self.tray = None
+            # macOS standard behavior: closing window hides it while keeping app alive in Dock;
+            # clicking Dock icon reopens window, and Dock -> Quit (or Cmd+Q) stops server cleanly.
+            self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
+            try:
+                self.root.createcommand("::tk::mac::ReopenApplication", self.schedule_show)
+                self.root.createcommand("::tk::mac::Quit", self.schedule_exit)
+            except Exception:
+                pass
         else:
             self.tray = None
             self.root.protocol("WM_DELETE_WINDOW", self.quit_app)
@@ -250,9 +295,18 @@ class LanBridgeLauncherApp:
             self.root.after(350, lambda: self.root.attributes("-topmost", False))
 
     def _build_ui(self):
-        ui_font = "Microsoft YaHei UI" if self._is_win else "Sans"
-        mono_font = "Consolas" if self._is_win else "Monospace"
-        os_label = "Windows" if self._is_win else "Linux"
+        if self._is_win:
+            ui_font, mono_font, os_label, copy_key, paste_key = (
+                "Microsoft YaHei UI", "Consolas", "Windows", "Ctrl+C", "Ctrl+V"
+            )
+        elif self._is_mac:
+            ui_font, mono_font, os_label, copy_key, paste_key = (
+                "PingFang SC", "Menlo", "Mac", "Cmd+C", "Cmd+V"
+            )
+        else:
+            ui_font, mono_font, os_label, copy_key, paste_key = (
+                "Sans", "Monospace", "Linux", "Ctrl+C", "Ctrl+V"
+            )
 
         font_title = (ui_font, 15, "bold")
         font_body = (ui_font, 10)
@@ -279,7 +333,7 @@ class LanBridgeLauncherApp:
 
         tk.Label(
             container,
-            text=f"{os_label} Ctrl+C 剪贴板监听已开启（保留近 100 条），支持大文件断点续传。",
+            text=f"{os_label} {copy_key} 剪贴板监听已开启（保留近 100 条），支持大文件断点续传。",
             font=font_small,
             bg="#F4F6F9",
             fg="#475569",
@@ -465,7 +519,7 @@ class LanBridgeLauncherApp:
         self.watcher_var = tk.BooleanVar(value=bool(current_settings.get("watcher_enabled", True)))
         tk.Checkbutton(
             settings_card,
-            text=f"监听 {os_label} Ctrl+C（复制文字或截图自动同步到网页）",
+            text=f"监听 {os_label} {copy_key}（复制文字或截图自动同步到网页）",
             variable=self.watcher_var,
             command=self.toggle_watcher,
             font=(ui_font, 9),
@@ -480,7 +534,7 @@ class LanBridgeLauncherApp:
         self.auto_sync_var = tk.BooleanVar(value=bool(current_settings.get("auto_sync_to_windows", True)))
         tk.Checkbutton(
             settings_card,
-            text=f"自动写入 {os_label} 剪贴板（Mac/网页发送内容直接 Ctrl+V 粘贴）",
+            text=f"自动写入 {os_label} 剪贴板（其他设备发送内容直接 {paste_key} 粘贴）",
             variable=self.auto_sync_var,
             command=self.toggle_auto_sync,
             font=(ui_font, 9),
@@ -495,7 +549,7 @@ class LanBridgeLauncherApp:
         self.autostart_var = tk.BooleanVar(value=is_autostart_enabled())
         tk.Checkbutton(
             settings_card,
-            text="开机自动启动（Windows 静默驻留托盘 / Linux XDG 自启）",
+            text="开机自动静默启动（Windows 托盘 / macOS LaunchAgent / Linux XDG）",
             variable=self.autostart_var,
             command=self.toggle_autostart,
             font=(ui_font, 9),
@@ -507,11 +561,12 @@ class LanBridgeLauncherApp:
             anchor="w",
         ).pack(fill="x", pady=2)
 
-        tip_text = (
-            "关闭此窗口会自动隐藏到右下角托盘继续运行；右键托盘图标可「打开」或「退出」。"
-            if self._is_win
-            else "提示：点击「最小化」可在后台持续运行；命令行运行可加 --cli 参数。"
-        )
+        if self._is_win:
+            tip_text = "关闭此窗口会自动隐藏到右下角托盘继续运行；右键托盘图标可「打开」或「退出」。"
+        elif self._is_mac:
+            tip_text = "关闭此窗口会在后台继续运行；点击程序坞（Dock）图标可重新唤出，右键图标选退出可关闭。"
+        else:
+            tip_text = "提示：点击「最小化」可在后台持续运行；命令行运行可加 --cli 参数。"
         tk.Label(
             container,
             text=tip_text,
@@ -554,6 +609,34 @@ class LanBridgeLauncherApp:
                 cursor="hand2",
                 command=self.hide_to_tray,
             ).pack(side="left")
+        elif self._is_mac:
+            tk.Button(
+                btn_row,
+                text="隐藏到后台",
+                font=(ui_font, 10),
+                bg="#FFFFFF",
+                fg="#0F172A",
+                activebackground="#E2E8F0",
+                relief="solid",
+                bd=1,
+                padx=14,
+                pady=7,
+                cursor="hand2",
+                command=self.hide_to_tray,
+            ).pack(side="left", padx=(0, 8))
+            tk.Button(
+                btn_row,
+                text="退出服务",
+                font=(ui_font, 10),
+                bg="#FEF2F2",
+                fg="#DC2626",
+                activebackground="#FEE2E2",
+                relief="flat",
+                padx=12,
+                pady=8,
+                cursor="hand2",
+                command=self.quit_app,
+            ).pack(side="right")
         else:
             tk.Button(
                 btn_row,
@@ -702,7 +785,7 @@ def run_cli_mode(port: int, lan_urls: list, server, watcher):
     for u in lan_urls[:4]:
         print(f"  局域网访问   :  {u['url']}   ({u['adapter']})")
     print("-" * 62)
-    if backend in ("win32", "wayland", "xclip", "xsel"):
+    if backend in ("win32", "nspasteboard", "pbpaste", "wayland", "xclip", "xsel"):
         print(f"  剪贴板监听   :  已开启 ({backend})")
     else:
         print("  剪贴板监听   :  无桌面环境（纯网页剪贴板同步 + 文件传输模式）")

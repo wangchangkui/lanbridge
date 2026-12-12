@@ -15,8 +15,16 @@ def get_resource_dir() -> str:
 
 
 def get_app_dir() -> str:
-    """Writable directory next to the executable (or source root) for persistent data."""
+    """Writable application directory for logs and persistent state."""
     if is_frozen():
+        # On macOS, /Applications/LanBridge.app (or a mounted .dmg) may be read-only;
+        # use ~/Library/Application Support/LanBridge instead.
+        if sys.platform == "darwin":
+            support_dir = os.path.join(
+                os.path.expanduser("~"), "Library", "Application Support", "LanBridge"
+            )
+            os.makedirs(support_dir, exist_ok=True)
+            return support_dir
         return os.path.dirname(os.path.abspath(sys.executable))
     return os.path.dirname(os.path.abspath(__file__))
 
