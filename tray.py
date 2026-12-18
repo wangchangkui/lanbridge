@@ -75,6 +75,19 @@ class WindowsSystemTray:
         self._thread.start()
         self._ready.wait(timeout=3.0)
 
+    def update_tooltip(self, tooltip: str):
+        self.tooltip = tooltip
+        if not self._hwnd or not self._hicon or win32gui is None:
+            return
+        try:
+            flags = win32gui.NIF_ICON | win32gui.NIF_TIP
+            win32gui.Shell_NotifyIcon(
+                win32gui.NIM_MODIFY,
+                (self._hwnd, 0, flags, WM_TRAYICON, self._hicon, self.tooltip[:120]),
+            )
+        except Exception:
+            pass
+
     def show_balloon(self, title: str, message: str):
         if not self._hwnd or not self._hicon:
             return

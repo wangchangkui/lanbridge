@@ -9,6 +9,7 @@ from typing import Optional, List, Dict, Any
 from paths import get_default_save_dir
 
 MAX_CLIPBOARD_ITEMS = 100
+DEFAULT_SERVER_PORT = 8787
 
 
 class Database:
@@ -159,12 +160,45 @@ class Database:
             conn.commit()
         return cleaned
 
+    def get_server_port(self, default: int = DEFAULT_SERVER_PORT) -> int:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'server_port'").fetchone()
+            raw = (row["value"] if row and row["value"] else "").strip()
+        try:
+            val = int(raw)
+            if 1024 <= val <= 65535:
+                return val
+        except (TypeError, ValueError):
+            pass
+        return default
+
+    def set_server_port(self, new_port: int) -> int:
+        try:
+            val = int(str(new_port).strip())
+        except (TypeError, ValueError):
+            raise ValueError("请输入有效的数字端口号（1024 ~ 65535）")
+        if not (1024 <= val <= 65535):
+            raise ValueError("端口号需在 1024 ~ 65535 之间")
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES ('server_port', ?)",
+                (str(val),),
+            )
+            conn.commit()
+        return val
+
     def get_settings(self) -> Dict[str, Any]:
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT key, value FROM settings").fetchall()
             raw = {r["key"]: r["value"] for r in rows}
             save_dir = (raw.get("save_dir") or "").strip() or get_default_save_dir()
             pin_val = (raw.get("remote_pin") or "").strip()
+            try:
+                srv_port = int((raw.get("server_port") or "").strip())
+                if not (1024 <= srv_port <= 65535):
+                    srv_port = DEFAULT_SERVER_PORT
+            except (TypeError, ValueError):
+                srv_port = DEFAULT_SERVER_PORT
             return {
                 "auto_sync_to_windows": raw.get("auto_sync_to_windows", "1") == "1",
                 "watcher_enabled": raw.get("watcher_enabled", "1") == "1",
@@ -172,6 +206,7 @@ class Database:
                 "remote_control_enabled": raw.get("remote_control_enabled", "1") == "1",
                 "remote_pin_required": bool(pin_val),
                 "save_dir": save_dir,
+                "server_port": srv_port,
             }
 
     def set_setting(self, key: str, value: bool) -> Dict[str, Any]:

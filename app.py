@@ -67,6 +67,21 @@ class EventBus:
             for q in dead:
                 self._clients.discard(q)
 
+    def close_all(self):
+        """Wake and close all active SSE streams immediately before server shutdown or port change."""
+        with self._lock:
+            clients = list(self._clients)
+            self._clients.clear()
+        for q in clients:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(None)
+                except Exception:
+                    pass
+
 
 def detect_client_label(user_agent: str) -> str:
     ua = (user_agent or "").lower()
@@ -254,14 +269,21 @@ def create_app(port: int = 8787, start_watcher: bool = True):
         q = bus.subscribe()
 
         def gen():
+            idle_ticks = 0
             try:
                 yield "event: connected\ndata: {\"ok\": true}\n\n"
                 while True:
                     try:
-                        msg = q.get(timeout=10)
+                        msg = q.get(timeout=2.0)
+                        if msg is None:
+                            break
+                        idle_ticks = 0
                         yield msg
                     except queue.Empty:
-                        yield "event: ping\ndata: {\"ok\": true}\n\n"
+                        idle_ticks += 1
+                        if idle_ticks >= 5:
+                            idle_ticks = 0
+                            yield "event: ping\ndata: {\"ok\": true}\n\n"
             finally:
                 bus.unsubscribe(q)
 

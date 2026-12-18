@@ -39,7 +39,7 @@
 </p>
 
 ### 2. 极简桌面主控面板 & 渐进式偏好设置
-> 采用双视图无干扰设计：主界面仅保留核心局域网地址、接收目录快捷入口与浏览器启动按钮；系统监听、自动写回、`Ctrl+1` 热键与开机静默自启统一收纳至「设置」面板，关闭窗口自动隐藏驻留右下角托盘。
+> 采用双视图无干扰设计：主界面集成**服务运行总开关**（与运行状态实时联动，一键暂停/恢复服务而无需退出后台）、局域网与 Tailscale 外网地址、远控 PIN 码及接收目录快捷入口；「设置」面板支持**自定义监听端口免重启热切换**、远控开关、系统剪贴板监听、`Ctrl+1` 热键与开机静默自启，关闭窗口自动驻留系统托盘。
 
 <p align="center">
   <img src="./docs/images/showcase-desktop.png" alt="LanBridge Desktop Launcher & Settings" width="100%" />
@@ -67,11 +67,11 @@
 
 | 操作系统 | 芯片架构 | 发布包文件名 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **Windows 10 / 11** | `x86_64` (64 位) | `LanBridge-v1.7.0-win64.zip` | 单文件绿色免安装版，内置 **Rust 60 FPS WebRTC 远控内核**、系统托盘、`Ctrl+1` 截图标注、长截图与本地 OCR |
-| **macOS (Apple Silicon)** | `arm64` (M1 / M2 / M3 / M4) | `LanBridge-v1.7.0-macos-arm64.dmg` | 原生 Apple Silicon `.dmg` 镜像，拖入 `Applications` 即可使用 |
-| **macOS (Intel)** | `x86_64` | `LanBridge-v1.7.0-macos-x86_64.dmg` | 原生 Intel Mac `.dmg` 安装镜像 |
-| **Linux (桌面 / 服务器)** | `x86_64` (`amd64`) | `LanBridge-v1.7.0-linux-x86_64.tar.gz` | 独立单文件二进制，含桌面 GUI、`--cli` 无头模式与 `install-systemd.sh` |
-| **Linux (ARM64)** | `arm64` (`aarch64`) | `LanBridge-v1.7.0-linux-arm64.tar.gz` | 原生适配树莓派 4/5、香橙派、ARM NAS、ARM 云服务器与虚拟机 |
+| **Windows 10 / 11** | `x86_64` (64 位) | `LanBridge-v1.8.0-win64.zip` | 单文件绿色免安装版，内置 **Rust 60 FPS WebRTC 远控内核**、系统托盘、`Ctrl+1` 截图标注、长截图与本地 OCR |
+| **macOS (Apple Silicon)** | `arm64` (M1 / M2 / M3 / M4) | `LanBridge-v1.8.0-macos-arm64.dmg` | 原生 Apple Silicon `.dmg` 镜像，拖入 `Applications` 即可使用 |
+| **macOS (Intel)** | `x86_64` | `LanBridge-v1.8.0-macos-x86_64.dmg` | 原生 Intel Mac `.dmg` 安装镜像 |
+| **Linux (桌面 / 服务器)** | `x86_64` (`amd64`) | `LanBridge-v1.8.0-linux-x86_64.tar.gz` | 独立单文件二进制，含桌面 GUI、`--cli` 无头模式与 `install-systemd.sh` |
+| **Linux (ARM64)** | `arm64` (`aarch64`) | `LanBridge-v1.8.0-linux-arm64.tar.gz` | 原生适配树莓派 4/5、香橙派、ARM NAS、ARM 云服务器与虚拟机 |
 
 ---
 
@@ -170,12 +170,12 @@ flowchart LR
 ## 快速开始
 
 ### 方式一：Windows 免安装版（开箱即用）
-1. 下载 [`LanBridge-v1.7.0-win64.zip`](https://github.com/wangchangkui/lanbridge/releases/latest) 并解压。
+1. 下载 [`LanBridge-v1.8.0-win64.zip`](https://github.com/wangchangkui/lanbridge/releases/latest) 并解压。
 2. 双击 `LanBridge.exe` 启动，主面板即显示局域网访问地址（如 `http://192.168.x.x:8787`）、外网 Tailscale 地址与远控 PIN 码；在 Mac / iPad / 手机浏览器打开即可同步剪贴板、传大文件或开启 **60 FPS WebRTC 远程桌面**；随时按下 **`Ctrl+1`** 即可截图标注、滚轮长截图或 OCR 识字。
 3. 如局域网内其他设备首次无法连入，右键压缩包内的 `放行防火墙8787端口` 脚本选择「以管理员身份运行」即可一键放行 `TCP 8787` 与 `UDP 18788`。
 
 ### 方式二：macOS 安装镜像（Apple Silicon `arm64` / Intel `x86_64`）
-1. 根据芯片架构下载 [`LanBridge-v1.7.0-macos-arm64.dmg`](https://github.com/wangchangkui/lanbridge/releases/latest)（M1–M4）或 [`LanBridge-v1.7.0-macos-x86_64.dmg`](https://github.com/wangchangkui/lanbridge/releases/latest)（Intel）。
+1. 根据芯片架构下载 [`LanBridge-v1.8.0-macos-arm64.dmg`](https://github.com/wangchangkui/lanbridge/releases/latest)（M1–M4）或 [`LanBridge-v1.8.0-macos-x86_64.dmg`](https://github.com/wangchangkui/lanbridge/releases/latest)（Intel）。
 2. 双击挂载后将 `LanBridge.app` 拖入 `Applications`（应用程序）文件夹。
 3. **首次打开放行提示**：因开源项目未使用苹果付费商业公证证书，首次启动如提示“无法验证开发者 / 已损坏”，在终端执行一行命令即可永久放行：
    ```bash
@@ -185,7 +185,7 @@ flowchart LR
 ### 方式三：Linux 独立二进制（`x86_64` / `ARM64`）
 1. 下载对应架构压缩包并解压运行：
    ```bash
-   tar -xzf LanBridge-v1.7.0-linux-x86_64.tar.gz   # 树莓派 / ARM 服务器请使用 linux-arm64
+   tar -xzf LanBridge-v1.8.0-linux-x86_64.tar.gz   # 树莓派 / ARM 服务器请使用 linux-arm64
    cd LanBridge
    chmod +x ./LanBridge
    ./LanBridge --cli          # 无桌面服务器 / SSH 终端模式
@@ -230,13 +230,13 @@ python launcher.py --cli --port 8787
 
 ```bash
 pip install -r requirements-build.txt
-python build_release.py --version v1.7.0
+python build_release.py --version v1.8.0
 ```
 
-* **Windows** 产出：`release/LanBridge-v1.7.0-win64.zip`（自动编译并内嵌 `rust-rtc` 60 FPS WebRTC 引擎）
-* **macOS** 产出：`release/LanBridge-v1.7.0-macos-arm64.dmg` / `release/LanBridge-v1.7.0-macos-x86_64.dmg`
-* **Linux** 产出：`release/LanBridge-v1.7.0-linux-x86_64.tar.gz` / `release/LanBridge-v1.7.0-linux-arm64.tar.gz`
-* 向 GitHub 推送 `v*` 标签（如 `git push origin v1.7.0`）时，GitHub Actions（[`.github/workflows/release.yml`](./.github/workflows/release.yml)）将自动并行构建 **五大平台安装包 + `SHA256SUMS.txt`** 并执行实跑冒烟测试后发布至 GitHub Releases。
+* **Windows** 产出：`release/LanBridge-v1.8.0-win64.zip`（自动编译并内嵌 `rust-rtc` 60 FPS WebRTC 引擎）
+* **macOS** 产出：`release/LanBridge-v1.8.0-macos-arm64.dmg` / `release/LanBridge-v1.8.0-macos-x86_64.dmg`
+* **Linux** 产出：`release/LanBridge-v1.8.0-linux-x86_64.tar.gz` / `release/LanBridge-v1.8.0-linux-arm64.tar.gz`
+* 向 GitHub 推送 `v*` 标签（如 `git push origin v1.8.0`）时，GitHub Actions（[`.github/workflows/release.yml`](./.github/workflows/release.yml)）将自动并行构建 **五大平台安装包 + `SHA256SUMS.txt`** 并执行实跑冒烟测试后发布至 GitHub Releases。
 
 ---
 

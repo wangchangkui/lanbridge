@@ -10,6 +10,7 @@ import queue
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -51,8 +52,9 @@ from PIL import Image, ImageDraw, ImageTk
 from werkzeug.serving import make_server
 
 from app import create_app, find_available_port, make_lanbridge_request_handler
+from db import Database
 from net_utils import get_lan_addresses, get_tailscale_info, launch_tailscale_client
-from paths import get_app_dir, get_default_save_dir, get_resource_dir, is_frozen
+from paths import get_app_dir, get_data_dir, get_default_save_dir, get_resource_dir, is_frozen
 from screenshot_tool import GlobalHotkeyManager, ScreenshotOverlay
 from tray import WindowsSystemTray, ensure_tray_icon_file
 
@@ -244,11 +246,51 @@ def _render_brand_badge(size: int = 28) -> Image.Image:
     return im.resize((size, size), Image.Resampling.LANCZOS)
 
 
-def _render_pill_switch(on: bool, width: int = 38, height: int = 22) -> Image.Image:
+def _hex_to_rgba(hex_color: str) -> tuple:
+    h = (hex_color or "#FFFFFF").lstrip("#")
+    if len(h) == 6:
+        try:
+            return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), 255)
+        except ValueError:
+            pass
+    return (255, 255, 255, 255)
+
+
+def _is_tcp_port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("0.0.0.0", int(port)))
+            return True
+        except OSError:
+            return False
+
+
+def _start_werkzeug_server(flask_app, port: int):
+    flask_app.config["SERVER_PORT"] = int(port)
+    srv = make_server(
+        "0.0.0.0",
+        int(port),
+        flask_app,
+        threaded=True,
+        request_handler=make_lanbridge_request_handler(flask_app),
+    )
+    srv.daemon_threads = True
+    srv.block_on_close = False
+    t = threading.Thread(
+        target=srv.serve_forever,
+        kwargs={"poll_interval": 0.08},
+        name=f"LanBridgeHTTP-{port}",
+        daemon=True,
+    )
+    t.start()
+    return srv
+
+
+def _render_pill_switch(on: bool, width: int = 38, height: int = 22, bg_hex: str = "#FFFFFF") -> Image.Image:
     """Render 4x supersampled anti-aliased iOS/macOS style pill toggle switch."""
     ss = 4
     w, h = width * ss, height * ss
-    im = Image.new("RGBA", (w, h), (255, 255, 255, 255))
+    im = Image.new("RGBA", (w, h), _hex_to_rgba(bg_hex))
     d = ImageDraw.Draw(im)
     track_color = (37, 99, 235, 255) if on else (203, 213, 225, 255)
     d.rounded_rectangle([0, 0, w - 1, h - 1], radius=h // 2, fill=track_color)
@@ -269,13 +311,15 @@ class PillToggle(tk.Label):
         super().__init__(parent, bg=bg, bd=0, cursor="hand2")
         self.variable = variable
         self.command = command
+        self._bg_hex = bg
         self._refresh_image()
         self.bind("<Button-1>", self._on_click)
 
     def _get_photo(self, state: bool) -> ImageTk.PhotoImage:
-        if state not in PillToggle._img_cache:
-            PillToggle._img_cache[state] = ImageTk.PhotoImage(_render_pill_switch(state))
-        return PillToggle._img_cache[state]
+        key = (state, self._bg_hex)
+        if key not in PillToggle._img_cache:
+            PillToggle._img_cache[key] = ImageTk.PhotoImage(_render_pill_switch(state, bg_hex=self._bg_hex))
+        return PillToggle._img_cache[key]
 
     def _refresh_image(self):
         photo = self._get_photo(bool(self.variable.get()))
@@ -290,6 +334,68 @@ class PillToggle(tk.Label):
 
     def sync(self):
         self._refresh_image()
+
+
+class SolidPrimaryButton(tk.Label):
+    """
+    Cross-platform solid primary CTA button that renders true #2563EB blue fill + #FFFFFF text
+    on Windows, Linux, AND macOS Cocoa/Aqua (where native tk.Button ignores bg colors).
+    """
+
+    def __init__(
+        self,
+        parent,
+        text: str,
+        font,
+        command: Callable[[], None],
+        bg: str = "#2563EB",
+        hover_bg: str = "#1D4ED8",
+        fg: str = "#FFFFFF",
+        disabled_bg: str = "#CBD5E1",
+        disabled_fg: str = "#64748B",
+        pady: int = 9,
+    ):
+        super().__init__(
+            parent,
+            text=text,
+            font=font,
+            bg=bg,
+            fg=fg,
+            pady=pady,
+            cursor="hand2",
+            anchor="center",
+        )
+        self._command = command
+        self._bg = bg
+        self._hover_bg = hover_bg
+        self._fg = fg
+        self._disabled_bg = disabled_bg
+        self._disabled_fg = disabled_fg
+        self._enabled = True
+        self.bind("<Button-1>", self._on_click)
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+
+    def set_enabled(self, enabled: bool, text: Optional[str] = None):
+        self._enabled = bool(enabled)
+        if text is not None:
+            self.configure(text=text)
+        if self._enabled:
+            self.configure(bg=self._bg, fg=self._fg, cursor="hand2")
+        else:
+            self.configure(bg=self._disabled_bg, fg=self._disabled_fg, cursor="arrow")
+
+    def _on_enter(self, _event=None):
+        if self._enabled:
+            self.configure(bg=self._hover_bg)
+
+    def _on_leave(self, _event=None):
+        if self._enabled:
+            self.configure(bg=self._bg)
+
+    def _on_click(self, _event=None):
+        if self._enabled and self._command:
+            self._command()
 
 
 class LanBridgeLauncherApp:
@@ -307,6 +413,7 @@ class LanBridgeLauncherApp:
         lan_urls: list,
         server,
         watcher,
+        flask_app=None,
         db=None,
         bus=None,
         remote_mgr=None,
@@ -319,9 +426,12 @@ class LanBridgeLauncherApp:
         self.local_url = f"http://127.0.0.1:{port}"
         self.server = server
         self.watcher = watcher
+        self.flask_app = flask_app
         self.db = db
         self.bus = bus
         self.remote_mgr = remote_mgr
+        self._svc_lock = threading.Lock()
+        self._svc_transitioning = False
         self._closing = False
         self._shown_tray_hint = start_silent
         self._is_win = sys.platform == "win32"
@@ -330,6 +440,7 @@ class LanBridgeLauncherApp:
         self._active_screenshot: Optional[ScreenshotOverlay] = None
         self._ts_info = get_tailscale_info(self.port)
         self._ts_queue: "queue.Queue[dict]" = queue.Queue()
+        self._ui_cb_queue: "queue.Queue[Callable[[], None]]" = queue.Queue()
         self._ts_guide_win: Optional[tk.Toplevel] = None
         self.hotkey_mgr = GlobalHotkeyManager(on_trigger=self.schedule_screenshot)
 
@@ -448,12 +559,14 @@ class LanBridgeLauncherApp:
         current_pin = self.db.get_remote_pin() if self.db else ""
         self.save_dir_var = tk.StringVar(value=current_save_dir)
         self.remote_pin_var = tk.StringVar(value=current_pin)
+        self.port_var = tk.StringVar(value=str(self.port))
+        self.service_running_var = tk.BooleanVar(value=True)
         self.foot_note_var = tk.StringVar(value="")
 
         # -------------------- VIEW 1: MAIN VIEW --------------------
         self.main_frame = tk.Frame(self.root, bg="#F4F6F9", padx=22, pady=18)
 
-        # Top Bar: Brand + Live Status + Settings Trigger
+        # Top Bar: Brand + Live Status + Service Master Switch + Settings Trigger
         top_bar = tk.Frame(self.main_frame, bg="#F4F6F9")
         top_bar.pack(fill="x", pady=(0, 16))
 
@@ -470,7 +583,7 @@ class LanBridgeLauncherApp:
             fg="#0F172A",
         ).pack(side="left", padx=(0, 10))
 
-        tk.Label(
+        self.status_badge_lbl = tk.Label(
             brand_left,
             text=" ● 运行中 ",
             font=(ui_font, 8, "bold"),
@@ -478,7 +591,16 @@ class LanBridgeLauncherApp:
             fg="#15803D",
             padx=6,
             pady=2,
-        ).pack(side="left")
+        )
+        self.status_badge_lbl.pack(side="left")
+
+        self.service_switch = PillToggle(
+            brand_left,
+            variable=self.service_running_var,
+            command=self.toggle_service_running,
+            bg="#F4F6F9",
+        )
+        self.service_switch.pack(side="left", padx=(8, 0))
 
         settings_btn = tk.Button(
             top_bar,
@@ -720,22 +842,15 @@ class LanBridgeLauncherApp:
             command=self.open_save_dir,
         ).pack(side="right")
 
-        # Primary Full-Width CTA (no redundant screenshot/hide buttons!)
-        open_web_btn = tk.Button(
+        # Primary Full-Width CTA (cross-platform solid fill so macOS Aqua renders true blue + white!)
+        self.open_web_btn = SolidPrimaryButton(
             self.main_frame,
             text="在浏览器打开",
             font=(ui_font, 10, "bold"),
-            bg="#2563EB",
-            fg="#FFFFFF",
-            activebackground="#1D4ED8",
-            activeforeground="#FFFFFF",
-            relief="flat",
-            bd=0,
             pady=9,
-            cursor="hand2",
             command=self.open_browser,
         )
-        open_web_btn.pack(fill="x", pady=(0, 10))
+        self.open_web_btn.pack(fill="x", pady=(0, 10))
 
         tk.Label(
             self.main_frame,
@@ -842,6 +957,84 @@ class LanBridgeLauncherApp:
             cursor="hand2",
             command=self.open_save_dir,
         ).pack(side="right")
+
+        # Settings Section 1a: Server Listening Port Card (placed right below Save Directory per Issue #1)
+        port_card = tk.Frame(
+            self.settings_frame,
+            bg="#FFFFFF",
+            highlightbackground="#E2E8F0",
+            highlightthickness=1,
+            padx=16,
+            pady=12,
+        )
+        port_card.pack(fill="x", pady=(0, 12))
+
+        port_hdr = tk.Frame(port_card, bg="#FFFFFF")
+        port_hdr.pack(fill="x", pady=(0, 8))
+
+        tk.Label(
+            port_hdr,
+            text="服务监听端口",
+            font=(ui_font, 9, "bold"),
+            bg="#FFFFFF",
+            fg="#64748B",
+        ).pack(side="left")
+
+        tk.Label(
+            port_hdr,
+            text="范围 1024 ~ 65535（默认 8787）",
+            font=(ui_font, 8),
+            bg="#FFFFFF",
+            fg="#94A3B8",
+        ).pack(side="right")
+
+        port_row = tk.Frame(port_card, bg="#FFFFFF")
+        port_row.pack(fill="x")
+
+        self.port_entry = tk.Entry(
+            port_row,
+            textvariable=self.port_var,
+            font=(mono_font, 10, "bold"),
+            bg="#F4F6F9",
+            fg="#0F172A",
+            insertbackground="#2563EB",
+            relief="flat",
+            bd=5,
+        )
+        self.port_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.port_entry.bind("<Return>", lambda _e: self.apply_server_port())
+
+        tk.Button(
+            port_row,
+            text="默认",
+            font=(ui_font, 9, "bold"),
+            bg="#E8EDF5",
+            fg="#334155",
+            activebackground="#DCE3EE",
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            command=self.reset_default_port,
+        ).pack(side="left", padx=(0, 6))
+
+        self.apply_port_btn = tk.Button(
+            port_row,
+            text="应用",
+            font=(ui_font, 9, "bold"),
+            bg="#EFF6FF",
+            fg="#2563EB",
+            activebackground="#DBEAFE",
+            activeforeground="#1D4ED8",
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=4,
+            cursor="hand2",
+            command=self.apply_server_port,
+        )
+        self.apply_port_btn.pack(side="right")
 
         # Settings Section 1b: Unified Web Remote Control Toggle + PIN Card
         remote_card = tk.Frame(
@@ -1080,12 +1273,21 @@ class LanBridgeLauncherApp:
             return
         try:
             while True:
+                cb = self._ui_cb_queue.get_nowait()
+                try:
+                    cb()
+                except Exception:
+                    pass
+        except queue.Empty:
+            pass
+        try:
+            while True:
                 info = self._ts_queue.get_nowait()
                 self._ts_info = info
                 self._refresh_tailscale_ui()
         except queue.Empty:
             pass
-        self.root.after(400, self._poll_tailscale_queue)
+        self.root.after(60, self._poll_tailscale_queue)
 
     def _refresh_tailscale_ui(self):
         st = self._ts_info.get("state", "not_installed")
@@ -1401,6 +1603,205 @@ class LanBridgeLauncherApp:
 
         threading.Thread(target=_install_job, name="TailscaleWingetInstall", daemon=True).start()
 
+    # ==================== Service Start/Stop & Port Hot-Switch ====================
+
+    def _update_urls_for_port(self, new_port: int):
+        self.port = int(new_port)
+        self.port_var.set(str(self.port))
+        addrs = get_lan_addresses()
+        self.lan_urls = [
+            {"ip": a["ip"], "adapter": a["adapter"], "url": f"http://{a['ip']}:{self.port}"}
+            for a in addrs
+        ]
+        self.primary_url = self.lan_urls[0]["url"] if self.lan_urls else f"http://127.0.0.1:{self.port}"
+        self.adapter_name = self.lan_urls[0].get("adapter", "") if self.lan_urls else ""
+        self.local_url = f"http://127.0.0.1:{self.port}"
+
+        self.lan_entry.configure(state="normal")
+        self.lan_entry.delete(0, "end")
+        self.lan_entry.insert(0, self.primary_url)
+        self.lan_entry.configure(state="readonly")
+
+        self._ts_info = get_tailscale_info(self.port, force_refresh=True)
+        self._refresh_tailscale_ui()
+        self._refresh_service_ui_state()
+
+    def _refresh_service_ui_state(self):
+        running = bool(self.service_running_var.get())
+        if running:
+            self.status_badge_lbl.configure(text=" ● 运行中 ", bg="#DCFCE7", fg="#15803D")
+            self.lan_entry.configure(fg="#0F172A")
+            self.open_web_btn.set_enabled(True, "在浏览器打开")
+            if getattr(self, "tray", None):
+                self.tray.update_tooltip(f"LanBridge ({self.primary_url})")
+        else:
+            self.status_badge_lbl.configure(text=" ○ 已停止 ", bg="#E2E8F0", fg="#64748B")
+            self.lan_entry.configure(fg="#94A3B8")
+            self.open_web_btn.set_enabled(False, "服务已暂停（开启上方开关即可恢复）")
+            if getattr(self, "tray", None):
+                self.tray.update_tooltip("LanBridge (已暂停)")
+
+    def _stop_http_service_sync(self):
+        with self._svc_lock:
+            srv = self.server
+            self.server = None
+            if self.bus is not None:
+                try:
+                    self.bus.close_all()
+                except Exception:
+                    pass
+            if self.remote_mgr is not None:
+                try:
+                    self.remote_mgr.sidecar.stop()
+                except Exception:
+                    pass
+            if self.watcher is not None:
+                try:
+                    self.watcher.stop()
+                except Exception:
+                    pass
+            if srv is not None:
+                try:
+                    srv.shutdown()
+                except Exception:
+                    pass
+                try:
+                    srv.server_close()
+                except Exception:
+                    pass
+
+    def _start_http_service_sync(self, port: int) -> tuple:
+        with self._svc_lock:
+            if self.server is not None:
+                return True, ""
+            if self.flask_app is None:
+                return False, "内部应用实例未初始化"
+            try:
+                self.server = _start_werkzeug_server(self.flask_app, int(port))
+            except OSError as e:
+                self.server = None
+                return False, f"端口 {port} 启动失败（可能已被其他程序占用）：\n{e}"
+            if self.watcher is not None:
+                cur_s = self.db.get_settings() if self.db else {"watcher_enabled": True}
+                if cur_s.get("watcher_enabled", True):
+                    try:
+                        self.watcher.start()
+                    except Exception:
+                        pass
+            return True, ""
+
+    def toggle_service_running(self):
+        if self._svc_transitioning:
+            self.service_running_var.set(self.server is not None)
+            self.service_switch.sync()
+            return
+
+        desired = bool(self.service_running_var.get())
+        self._svc_transitioning = True
+
+        def _job():
+            err_msg = ""
+            if desired:
+                ok, err_msg = self._start_http_service_sync(self.port)
+                final_state = ok
+            else:
+                self._stop_http_service_sync()
+                final_state = False
+
+            def _finish():
+                self._svc_transitioning = False
+                self.service_running_var.set(final_state)
+                self.service_switch.sync()
+                self._refresh_service_ui_state()
+                if err_msg and messagebox is not None:
+                    messagebox.showwarning("服务启动失败", err_msg)
+
+            self._ui_cb_queue.put(_finish)
+
+        threading.Thread(target=_job, name="LanBridgeServiceToggle", daemon=True).start()
+
+    def reset_default_port(self):
+        self.port_var.set("8787")
+        self.apply_server_port()
+
+    def apply_server_port(self):
+        if self._svc_transitioning:
+            return
+        raw_str = (self.port_var.get() or "").strip()
+        try:
+            new_port = int(raw_str)
+            if not (1024 <= new_port <= 65535):
+                raise ValueError()
+        except ValueError:
+            if messagebox is not None:
+                messagebox.showwarning("端口格式无效", "请输入 1024 ~ 65535 之间的整数端口号。")
+            self.port_var.set(str(self.port))
+            return
+
+        if new_port == self.port:
+            if self.db:
+                self.db.set_server_port(new_port)
+            self._flash_port_saved("已保存")
+            return
+
+        if not _is_tcp_port_free(new_port):
+            if messagebox is not None:
+                messagebox.showwarning(
+                    "端口已被占用",
+                    f"端口 {new_port} 当前已被本机其他程序占用，请尝试其他端口号（如 8788、9000）。",
+                )
+            return
+
+        if self.db:
+            self.db.set_server_port(new_port)
+
+        was_running = bool(self.service_running_var.get()) and (self.server is not None)
+        if not was_running:
+            self._update_urls_for_port(new_port)
+            self._flash_port_saved("已生效")
+            return
+
+        old_port = self.port
+        self._svc_transitioning = True
+        self.apply_port_btn.configure(text="切换中...", state="disabled")
+
+        def _rebind_job():
+            self._stop_http_service_sync()
+            ok, err_msg = self._start_http_service_sync(new_port)
+            active_port = new_port
+            if not ok:
+                # Roll back to previous working port if unexpected bind failure occurred
+                if self.db:
+                    self.db.set_server_port(old_port)
+                rb_ok, _ = self._start_http_service_sync(old_port)
+                active_port = old_port
+                running_now = rb_ok
+            else:
+                running_now = True
+
+            def _done():
+                self._svc_transitioning = False
+                self.apply_port_btn.configure(state="normal")
+                self.service_running_var.set(running_now)
+                self.service_switch.sync()
+                self._update_urls_for_port(active_port)
+                if ok:
+                    self._flash_port_saved("已生效")
+                elif err_msg and messagebox is not None:
+                    self.apply_port_btn.configure(text="应用", bg="#EFF6FF", fg="#2563EB")
+                    messagebox.showwarning("切换端口失败", err_msg)
+
+            self._ui_cb_queue.put(_done)
+
+        threading.Thread(target=_rebind_job, name="LanBridgePortRebind", daemon=True).start()
+
+    def _flash_port_saved(self, label: str = "已生效"):
+        self.apply_port_btn.configure(text=label, bg="#DCFCE7", fg="#15803D")
+        self.root.after(
+            1600,
+            lambda: self.apply_port_btn.configure(text="应用", bg="#EFF6FF", fg="#2563EB"),
+        )
+
     # ==================== Actions ====================
 
     def copy_lan_url(self):
@@ -1659,6 +2060,8 @@ class LanBridgeLauncherApp:
                 messagebox.showerror("设置失败", "写入开机自启配置失败，请检查权限后重试。")
 
     def open_browser(self):
+        if not bool(self.service_running_var.get()) or self.server is None:
+            return
         webbrowser.open(self.local_url)
 
     def hide_to_tray(self):
@@ -1699,18 +2102,7 @@ class LanBridgeLauncherApp:
         except Exception:
             pass
         try:
-            if self.watcher:
-                self.watcher.stop()
-        except Exception:
-            pass
-        try:
-            if self.remote_mgr is not None:
-                self.remote_mgr.sidecar.stop()
-        except Exception:
-            pass
-        try:
-            if self.server:
-                threading.Thread(target=self.server.shutdown, daemon=True).start()
+            self._stop_http_service_sync()
         except Exception:
             pass
         try:
@@ -1769,15 +2161,25 @@ def main():
     parser = argparse.ArgumentParser(description="LanBridge - 局域网剪贴板与大文件断点续传")
     parser.add_argument("--silent", action="store_true", help="静默启动到托盘（Windows/macOS）")
     parser.add_argument("--cli", action="store_true", help="以纯命令行/后台服务模式启动（不弹窗）")
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="监听端口（默认 8787）")
+    parser.add_argument("--port", type=int, default=None, help="监听端口（未指定时读取设置中的保存端口，默认 8787）")
     args, _ = parser.parse_known_args()
 
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
-    if not args.cli and try_wake_existing_instance(args.port):
+    if args.port is not None:
+        preferred_port = int(args.port)
+    elif os.environ.get("LANBRIDGE_PORT", "").strip():
+        preferred_port = int(os.environ["LANBRIDGE_PORT"].strip())
+    else:
+        try:
+            preferred_port = Database(get_data_dir()).get_server_port(DEFAULT_PORT)
+        except Exception:
+            preferred_port = DEFAULT_PORT
+
+    if not args.cli and try_wake_existing_instance(preferred_port):
         return
 
-    port = find_available_port(args.port)
+    port = find_available_port(preferred_port)
     flask_app = create_app(port=port, start_watcher=True)
     watcher = flask_app.extensions.get("watcher")
     db = flask_app.extensions.get("db")
@@ -1793,15 +2195,7 @@ def main():
             ui.schedule_show()
         return jsonify({"ok": True})
 
-    server = make_server(
-        "0.0.0.0",
-        port,
-        flask_app,
-        threaded=True,
-        request_handler=make_lanbridge_request_handler(flask_app),
-    )
-    srv_thread = threading.Thread(target=server.serve_forever, name="LanBridgeHTTP", daemon=True)
-    srv_thread.start()
+    server = _start_werkzeug_server(flask_app, port)
 
     addrs = get_lan_addresses()
     lan_urls = [
@@ -1819,6 +2213,7 @@ def main():
         lan_urls=lan_urls,
         server=server,
         watcher=watcher,
+        flask_app=flask_app,
         db=db,
         bus=bus,
         remote_mgr=remote_mgr,
