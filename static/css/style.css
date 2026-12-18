@@ -95,6 +95,10 @@ button:disabled {
   border: 0;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 /* ==================== Top Utility Bar ==================== */
 .topbar {
   position: sticky;
@@ -332,10 +336,15 @@ button:disabled {
 .segmented {
   display: grid;
   grid-template-columns: 1fr 1fr;
+  gap: 4px;
   padding: 4px;
   border-radius: var(--radius-md);
   background: var(--bg-well);
   border: 1px solid var(--border-subtle);
+}
+
+.segmented.segmented-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .seg-btn {
@@ -1312,6 +1321,69 @@ button:disabled {
   color: var(--ink-tertiary);
 }
 
+/* Tailscale WAN P2P Section inside QR Modal */
+.ts-modal-section {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.ts-section-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.ts-section-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink-secondary);
+}
+
+.ts-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  font-size: 11.5px;
+  font-weight: 700;
+  background: var(--bg-well);
+  color: var(--ink-secondary);
+}
+
+.ts-badge.ok {
+  background: var(--color-emerald-soft);
+  color: var(--color-emerald);
+}
+
+.ts-badge.warn {
+  background: var(--color-amber-soft);
+  color: #B45309;
+}
+
+.ts-guide-card {
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-hover);
+}
+
+.ts-guide-desc {
+  margin: 0 0 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.ts-guide-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .lightbox-stage {
   position: relative;
   flex: 1;
@@ -1385,14 +1457,703 @@ button:disabled {
   to { opacity: 1; transform: translateY(0); }
 }
 
+/* ==================== Desktop Mode Switcher & Remote Desktop Stage ==================== */
+.desktop-mode-nav {
+  display: flex;
+  align-items: center;
+}
+
+.mode-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  background: var(--bg-well);
+  border: 1px solid var(--border-subtle);
+}
+
+.mode-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 7px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  transition: background-color var(--transition-fast), color var(--transition-fast), box-shadow var(--transition-fast);
+  white-space: nowrap;
+}
+
+.mode-pill:hover {
+  color: var(--ink-primary);
+}
+
+.mode-pill.active {
+  background: var(--bg-surface);
+  color: var(--color-primary);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.remote-section {
+  --stage-bg: #090D16;
+  --stage-surface: #111827;
+  --stage-well: #1E293B;
+  --stage-hover: #283548;
+  --stage-border: #334155;
+  --stage-ink: #F8FAFC;
+  --stage-ink-muted: #94A3B8;
+  --stage-accent: #2563EB;
+  --stage-accent-hover: #1D4ED8;
+  --stage-live: #10B981;
+
+  max-width: 1480px;
+  margin: 0 auto;
+  padding: 16px 24px 24px;
+}
+
+/* 1. Remote PIN / Connect Gate */
+.remote-gate-wrap {
+  min-height: calc(100dvh - 120px);
+  border-radius: var(--radius-lg);
+  background: radial-gradient(circle at 80% 15%, rgba(37, 99, 235, 0.16), transparent 45%), var(--stage-bg);
+  border: 1px solid var(--stage-border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+}
+
+.remote-gate-card {
+  width: 100%;
+  max-width: 416px;
+  background: var(--stage-surface);
+  border: 1px solid var(--stage-border);
+  border-radius: 16px;
+  padding: 28px 26px 24px;
+  color: var(--stage-ink);
+  box-shadow: 0 24px 48px rgba(0, 0, 0, 0.42);
+  text-align: center;
+}
+
+.remote-gate-icon {
+  width: 52px;
+  height: 52px;
+  margin: 0 auto 14px;
+  border-radius: 14px;
+  background: rgba(37, 99, 235, 0.16);
+  border: 1px solid rgba(59, 130, 246, 0.35);
+  color: #60A5FA;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.remote-gate-title {
+  margin: 0 0 6px;
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--stage-ink);
+}
+
+.remote-gate-sub {
+  margin: 0 0 20px;
+  font-size: 13.5px;
+  color: var(--stage-ink-muted);
+}
+
+.remote-pin-field {
+  text-align: left;
+  margin-bottom: 16px;
+}
+
+.remote-pin-label {
+  display: block;
+  margin-bottom: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #CBD5E1;
+}
+
+.remote-pin-input {
+  width: 100%;
+  height: 46px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid var(--stage-border);
+  background: var(--stage-bg);
+  color: var(--stage-ink);
+  font-family: var(--font-mono);
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-align: center;
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.remote-pin-input::placeholder {
+  font-family: var(--font-sans);
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: normal;
+  color: #64748B;
+}
+
+.remote-pin-input:focus {
+  outline: none;
+  border-color: #3B82F6;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25);
+}
+
+.remote-auth-error {
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: rgba(220, 38, 38, 0.16);
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  color: #FCA5A5;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+}
+
+.remote-connect-btn {
+  width: 100%;
+  min-height: 46px;
+  padding: 10px 18px;
+  border-radius: 10px;
+  background: var(--stage-accent);
+  color: #FFFFFF;
+  font-size: 15px;
+  font-weight: 700;
+  transition: background-color var(--transition-fast);
+}
+
+.remote-connect-btn:hover:not(:disabled) {
+  background: var(--stage-accent-hover);
+}
+
+.remote-gate-tips {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(51, 65, 85, 0.6);
+  font-size: 12px;
+  color: var(--stage-ink-muted);
+}
+
+/* 2. Live Interactive Stage */
+.remote-stage-wrap {
+  height: calc(100dvh - 106px);
+  min-height: 500px;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background: var(--stage-bg);
+  border: 1px solid var(--stage-border);
+  display: flex;
+  flex-direction: column;
+  color: var(--stage-ink);
+}
+
+.remote-topbar {
+  background: var(--stage-surface);
+  border-bottom: 1px solid var(--stage-border);
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.remote-topbar-left,
+.remote-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.remote-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.32);
+  color: #6EE7B7;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.remote-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--stage-live);
+  flex-shrink: 0;
+}
+
+.remote-seg-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--stage-bg);
+  border: 1px solid var(--stage-border);
+}
+
+.r-pill {
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--stage-ink-muted);
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+  white-space: nowrap;
+}
+
+.r-pill:hover {
+  color: var(--stage-ink);
+}
+
+.r-pill.active {
+  background: var(--stage-accent);
+  color: #FFFFFF;
+}
+
+.r-ctrl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 11px;
+  border-radius: 8px;
+  background: var(--stage-well);
+  border: 1px solid var(--stage-border);
+  color: #E2E8F0;
+  font-size: 12.5px;
+  font-weight: 600;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  white-space: nowrap;
+}
+
+.r-ctrl-btn:hover {
+  background: var(--stage-hover);
+  color: #FFFFFF;
+}
+
+.r-ctrl-btn.active {
+  background: rgba(37, 99, 235, 0.25);
+  border-color: #3B82F6;
+  color: #93C5FD;
+}
+
+.r-ctrl-btn.danger {
+  color: #FCA5A5;
+}
+
+.r-ctrl-btn.danger:hover {
+  background: rgba(220, 38, 38, 0.22);
+  border-color: rgba(248, 113, 113, 0.45);
+  color: #FECACA;
+}
+
+/* Collapsible System Shortcuts Strip */
+.remote-shortcuts-bar {
+  background: #0D1321;
+  border-bottom: 1px solid var(--stage-border);
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.r-hotkey-chip {
+  flex-shrink: 0;
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background: var(--stage-well);
+  border: 1px solid var(--stage-border);
+  color: #E2E8F0;
+  font-size: 12.5px;
+  font-weight: 600;
+  transition: background-color var(--transition-fast);
+  white-space: nowrap;
+}
+
+.r-hotkey-chip:hover,
+.r-hotkey-chip:active {
+  background: var(--stage-hover);
+  color: #FFFFFF;
+}
+
+.r-hotkey-chip.warn {
+  color: #FCD34D;
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+/* Interactive Canvas Viewport */
+.remote-viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--stage-bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+  overscroll-behavior: contain;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  outline: none;
+}
+
+.remote-canvas-wrap {
+  position: relative;
+  transform-origin: center center;
+  will-change: transform;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55);
+}
+
+.remote-video,
+.remote-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: default;
+}
+
+.remote-video {
+  object-fit: fill;
+  background: #000000;
+  pointer-events: none;
+}
+
+.remote-video[hidden],
+.remote-canvas[hidden] {
+  display: none !important;
+}
+
+.virtual-cursor {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 24px;
+  height: 24px;
+  transform: translate(-3px, -2px);
+  pointer-events: none;
+  z-index: 5;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.55));
+}
+
+.touch-ripple {
+  position: absolute;
+  width: 34px;
+  height: 34px;
+  margin-left: -17px;
+  margin-top: -17px;
+  border-radius: 50%;
+  border: 2.5px solid #60A5FA;
+  background: rgba(59, 130, 246, 0.22);
+  pointer-events: none;
+  opacity: 0;
+  z-index: 4;
+}
+
+.touch-ripple.is-right {
+  border-color: #F59E0B;
+  background: rgba(245, 158, 11, 0.24);
+}
+
+.touch-ripple.animate {
+  animation: tap-ring 260ms ease-out forwards;
+}
+
+@keyframes tap-ring {
+  0% { opacity: 0.95; transform: scale(0.45); }
+  100% { opacity: 0; transform: scale(1.35); }
+}
+
+/* Floating Exit Fullscreen Pill & Non-Drag Zoom Controls */
+.remote-exit-immersive {
+  position: absolute;
+  top: max(12px, env(safe-area-inset-top));
+  right: max(12px, env(safe-area-inset-right));
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 38px;
+  padding: 0 14px;
+  border-radius: var(--radius-pill);
+  background: rgba(15, 23, 42, 0.86);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  color: #F8FAFC;
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
+}
+
+.remote-zoom-pill {
+  position: absolute;
+  bottom: 12px;
+  right: max(12px, env(safe-area-inset-right));
+  z-index: 10;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  background: rgba(17, 24, 39, 0.88);
+  border: 1px solid var(--stage-border);
+}
+
+.rz-btn {
+  min-width: 34px;
+  min-height: 34px;
+  border-radius: 50%;
+  color: #E2E8F0;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.rz-btn:hover,
+.rz-btn:active {
+  background: var(--stage-well);
+}
+
+.rz-reset {
+  min-height: 34px;
+  padding: 0 8px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: #93C5FD;
+}
+
+/* Text & Special Keys Input Drawer */
+.remote-key-drawer {
+  background: var(--stage-surface);
+  border-top: 1px solid var(--stage-border);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rk-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rk-text-input {
+  flex: 1;
+  min-width: 0;
+  height: 42px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--stage-border);
+  background: var(--stage-bg);
+  color: var(--stage-ink);
+  font-size: 16px; /* >=16px prevents iOS Safari automatic page zoom on focus */
+}
+
+.rk-text-input:focus {
+  outline: none;
+  border-color: #3B82F6;
+}
+
+.rk-send-btn {
+  min-height: 42px;
+  padding: 0 13px;
+  border-radius: 8px;
+  background: var(--stage-well);
+  border: 1px solid var(--stage-border);
+  color: #E2E8F0;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.rk-send-btn.primary {
+  background: var(--stage-accent);
+  border-color: var(--stage-accent);
+  color: #FFFFFF;
+}
+
+.rk-close-btn {
+  min-width: 42px;
+  min-height: 42px;
+  border-radius: 8px;
+  background: var(--stage-well);
+  border: 1px solid var(--stage-border);
+  color: var(--stage-ink-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rk-keys-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  padding-bottom: 2px;
+}
+
+.rk-key {
+  flex-shrink: 0;
+  min-width: 48px;
+  min-height: 40px;
+  padding: 0 11px;
+  border-radius: 8px;
+  background: var(--stage-well);
+  border: 1px solid var(--stage-border);
+  color: #F1F5F9;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.rk-key:active {
+  background: var(--stage-accent);
+  color: #FFFFFF;
+}
+
+/* Mobile / iPad Tactile Bottom Dock (>= 44px touch targets + 8px spacing + safe-area) */
+.remote-touch-dock {
+  display: none;
+  background: var(--stage-surface);
+  border-top: 1px solid var(--stage-border);
+  padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
+  gap: 8px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+
+.dock-btn {
+  min-height: 44px;
+  padding: 0 6px;
+  border-radius: 9px;
+  background: var(--stage-well);
+  border: 1px solid var(--stage-border);
+  color: #E2E8F0;
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.dock-btn:active {
+  background: var(--stage-hover);
+}
+
+.dock-btn.active {
+  background: var(--stage-accent);
+  border-color: #60A5FA;
+  color: #FFFFFF;
+}
+
+.dock-btn.accent {
+  background: rgba(37, 99, 235, 0.22);
+  border-color: rgba(59, 130, 246, 0.45);
+  color: #93C5FD;
+}
+
+/* Show tactile dock on any touch screen (iPad Pro / iPad Air / iPhone / Android) */
+@media (pointer: coarse), (max-width: 1024px) {
+  .remote-touch-dock {
+    display: grid;
+  }
+}
+
+/* Immersive Fullscreen Mode (works on Desktop, iPad, and iPhone Safari 100dvh!) */
+body.remote-immersive {
+  overflow: hidden;
+}
+
+body.remote-immersive .topbar,
+body.remote-immersive .mobile-tabs,
+body.remote-immersive .alert-bar {
+  display: none !important;
+}
+
+body.remote-immersive .remote-section {
+  max-width: none;
+  padding: 0;
+  margin: 0;
+}
+
+body.remote-immersive .remote-stage-wrap {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  width: 100vw;
+  height: 100dvh;
+  border-radius: 0;
+  border: none;
+}
+
+body.remote-immersive .remote-topbar {
+  display: none;
+}
+
 /* ==================== Responsive ==================== */
 @media (max-width: 1024px) {
   .topbar-inner {
     padding: 10px 16px;
   }
 
+  .desktop-mode-nav {
+    display: none;
+  }
+
   .mobile-tabs {
     display: block;
+  }
+
+  .remote-section {
+    padding: 12px 14px 20px;
+  }
+
+  .remote-stage-wrap {
+    height: calc(100dvh - 168px);
+    min-height: 380px;
+  }
+
+  .r-pill {
+    min-height: 36px;
+    padding: 0 11px;
+  }
+
+  .r-ctrl-btn {
+    min-height: 40px;
+  }
+
+  .r-hotkey-chip {
+    min-height: 42px;
   }
 
   .workbench {
@@ -1438,6 +2199,35 @@ button:disabled {
 
   .action-btn, .btn, .filter-pill {
     min-height: 40px;
+  }
+
+  .remote-section {
+    padding: 8px 10px 10px;
+  }
+
+  .remote-stage-wrap {
+    height: calc(100dvh - 188px);
+    min-height: 350px;
+  }
+
+  .remote-topbar {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+
+  .r-ctrl-btn span {
+    display: none;
+  }
+
+  .r-ctrl-btn {
+    min-width: 42px;
+    min-height: 42px;
+    padding: 0 10px;
+  }
+
+  .remote-touch-dock {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
   }
 
   .toast-stack {

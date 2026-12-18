@@ -2,9 +2,9 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>LanBridge · 局域网剪贴板与文件传输</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=9">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>LanBridge · 局域网剪贴板、传文件与远程桌面</title>
+  <link rel="stylesheet" href="/static/css/style.css?v=13">
 </head>
 <body>
   <!-- Top Utility Bar -->
@@ -21,8 +21,31 @@
           <span>LanBridge</span>
         </div>
         <span class="brand-divider" aria-hidden="true"></span>
-        <span class="brand-tagline">局域网剪贴板与文件传输</span>
+        <span class="brand-tagline">局域网剪贴板 · 传文件 · 远程桌面</span>
       </div>
+
+      <!-- Desktop Mode Switcher (Workbench vs Remote Desktop Stage) -->
+      <nav class="desktop-mode-nav" aria-label="工作模式切换">
+        <div class="mode-pills" role="tablist">
+          <button id="modeWorkbenchBtn" type="button" class="mode-pill active" role="tab" aria-selected="true" aria-controls="workbenchMain">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="7" height="9" rx="1"/>
+              <rect x="14" y="3" width="7" height="5" rx="1"/>
+              <rect x="14" y="12" width="7" height="9" rx="1"/>
+              <rect x="3" y="16" width="7" height="5" rx="1"/>
+            </svg>
+            <span>剪贴板与传文件</span>
+          </button>
+          <button id="modeRemoteBtn" type="button" class="mode-pill" role="tab" aria-selected="false" aria-controls="remoteSection">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="3" width="20" height="14" rx="2"/>
+              <line x1="8" y1="21" x2="16" y2="21"/>
+              <line x1="12" y1="17" x2="12" y2="21"/>
+            </svg>
+            <span>远程桌面</span>
+          </button>
+        </div>
+      </nav>
 
       <div class="topbar-actions">
         <div id="liveStatus" class="live-status" role="status" aria-live="polite">
@@ -45,14 +68,14 @@
             </svg>
             <span>复制</span>
           </button>
-          <button id="openQrBtn" type="button" class="lan-btn" aria-label="显示扫码连接和全部地址" title="扫码与更多地址">
+          <button id="openQrBtn" type="button" class="lan-btn" aria-label="显示扫码连接和外网Tailscale地址" title="扫码与外网直连地址">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <rect x="3" y="3" width="7" height="7" rx="1"/>
               <rect x="14" y="3" width="7" height="7" rx="1"/>
               <rect x="3" y="14" width="7" height="7" rx="1"/>
               <path d="M14 14h3v3h-3zM20 14v3h-3M14 20h6"/>
             </svg>
-            <span>扫码</span>
+            <span>扫码 / 外网</span>
           </button>
         </div>
       </div>
@@ -74,22 +97,30 @@
     </div>
   </div>
 
-  <!-- Mobile / Tablet Segmented Tab Switcher -->
+  <!-- Mobile / Tablet 3-Way Segmented Tab Switcher -->
   <nav class="mobile-tabs" aria-label="功能切换">
-    <div class="segmented" role="tablist">
+    <div class="segmented segmented-3" role="tablist">
       <button id="tabClipboard" type="button" class="seg-btn active" role="tab" aria-selected="true" aria-controls="clipboardPane">
         <span>剪贴板</span>
         <span id="mobileClipCount" class="count-pill">0</span>
       </button>
       <button id="tabFiles" type="button" class="seg-btn" role="tab" aria-selected="false" aria-controls="filesPane">
-        <span>文件传输</span>
+        <span>传文件</span>
         <span id="mobileFileCount" class="count-pill">0</span>
+      </button>
+      <button id="tabRemote" type="button" class="seg-btn" role="tab" aria-selected="false" aria-controls="remoteSection">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2" y="3" width="20" height="14" rx="2"/>
+          <line x1="8" y1="21" x2="16" y2="21"/>
+          <line x1="12" y1="17" x2="12" y2="21"/>
+        </svg>
+        <span>远程桌面</span>
       </button>
     </div>
   </nav>
 
   <!-- Main 2-Column Precision Workbench -->
-  <main class="workbench">
+  <main id="workbenchMain" class="workbench">
     <!-- Left Pane: Clipboard Sync -->
     <section id="clipboardPane" class="pane" aria-labelledby="clipboardHeading">
       <div class="pane-header">
@@ -245,11 +276,214 @@
     </section>
   </main>
 
-  <!-- QR & LAN URL Modal -->
+  <!-- Remote Desktop Studio Stage (Desktop + iPad + iPhone Optimized) -->
+  <section id="remoteSection" class="remote-section" hidden aria-label="远程桌面控制舞台">
+    <!-- 1. Security PIN / Connect Gate Card -->
+    <div id="remoteGate" class="remote-gate-wrap">
+      <form id="remoteAuthForm" class="remote-gate-card">
+        <div class="remote-gate-icon" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="3" width="20" height="14" rx="2"/>
+            <line x1="8" y1="21" x2="16" y2="21"/>
+            <line x1="12" y1="17" x2="12" y2="21"/>
+          </svg>
+        </div>
+        <h2 id="remoteHostTitle" class="remote-gate-title">局域网远程桌面</h2>
+        <p id="remoteHostMeta" class="remote-gate-sub">正在检测宿主机显示器与远控状态...</p>
+
+        <div id="remotePinGroup" class="remote-pin-field" hidden>
+          <label for="remotePinInput" class="remote-pin-label">访问 PIN 码（见电脑端 LanBridge 面板底部或偏好设置）</label>
+          <input
+            id="remotePinInput"
+            type="password"
+            inputmode="numeric"
+            autocomplete="current-password"
+            class="remote-pin-input"
+            placeholder="输入远控 PIN 码"
+          >
+        </div>
+
+        <div id="remoteAuthError" class="remote-auth-error" role="alert" hidden></div>
+
+        <button id="remoteConnectBtn" type="submit" class="remote-connect-btn">立即连接远程桌面</button>
+
+        <div class="remote-gate-tips">
+          <span>iPhone / iPad 支持虚拟触控板、双指缩放滚轮与中文软键盘直输</span>
+        </div>
+      </form>
+    </div>
+
+    <!-- 2. Live Interactive Remote Desktop Stage -->
+    <div id="remoteStageWrap" class="remote-stage-wrap" hidden>
+      <!-- Top Control & Telemetry Strip -->
+      <div class="remote-topbar">
+        <div class="remote-topbar-left">
+          <div class="remote-live-pill" role="status" aria-live="off">
+            <span class="remote-live-dot" aria-hidden="true"></span>
+            <span id="remoteFpsBadge">实时就绪</span>
+          </div>
+          <div id="remoteMonitorGroup" class="remote-seg-group" role="group" aria-label="显示器切换" hidden></div>
+        </div>
+
+        <div class="remote-topbar-right">
+          <div class="remote-seg-group" role="group" aria-label="画质档位">
+            <button type="button" class="r-pill" data-remote-quality="smooth" aria-pressed="false">流畅</button>
+            <button type="button" class="r-pill active" data-remote-quality="hd" aria-pressed="true">高清</button>
+            <button type="button" class="r-pill" data-remote-quality="original" aria-pressed="false">原画</button>
+          </div>
+
+          <div class="remote-seg-group" role="group" aria-label="触控指针模式">
+            <button id="remoteModeDirectBtn" type="button" class="r-pill" title="手指点哪里就点哪里" aria-pressed="false">直点</button>
+            <button id="remoteModeTrackpadBtn" type="button" class="r-pill" title="滑动手指移动虚拟光标，精准点击细小按钮" aria-pressed="true">触控板</button>
+          </div>
+
+          <button id="remoteShortcutsToggleBtn" type="button" class="r-ctrl-btn" aria-expanded="false" aria-controls="remoteShortcutsBar" title="展开系统快捷键栏">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+            </svg>
+            <span>快捷指令</span>
+          </button>
+
+          <button id="remoteKeyboardToggleBtn" type="button" class="r-ctrl-btn" aria-expanded="false" aria-controls="remoteKeyDrawer" title="打开文字与功能键输入栏">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="4" width="20" height="16" rx="2"/>
+              <path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"/>
+            </svg>
+            <span>键盘</span>
+          </button>
+
+          <button id="remoteFullscreenBtn" type="button" class="r-ctrl-btn" aria-pressed="false" title="进入沉浸全屏模式">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="15 3 21 3 21 9"/>
+              <polyline points="9 21 3 21 3 15"/>
+              <line x1="21" y1="3" x2="14" y2="10"/>
+              <line x1="3" y1="21" x2="10" y2="14"/>
+            </svg>
+            <span>全屏</span>
+          </button>
+
+          <button id="remoteDisconnectBtn" type="button" class="r-ctrl-btn danger" title="断开远程连接">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
+              <line x1="12" y1="2" x2="12" y2="12"/>
+            </svg>
+            <span>断开</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Collapsible System Shortcut Strip -->
+      <div id="remoteShortcutsBar" class="remote-shortcuts-bar" hidden role="toolbar" aria-label="远端系统快捷键">
+        <button type="button" class="r-hotkey-chip" data-remote-hotkey="win">Win 开始</button>
+        <button type="button" class="r-hotkey-chip" data-remote-hotkey="alt_tab">切换窗口 (Alt+Tab)</button>
+        <button type="button" class="r-hotkey-chip" data-remote-hotkey="win_d">显示桌面 (Win+D)</button>
+        <button type="button" class="r-hotkey-chip" data-remote-hotkey="task_mgr">任务管理器</button>
+        <button type="button" class="r-hotkey-chip" data-remote-hotkey="ctrl_c">复制 (Ctrl+C)</button>
+        <button type="button" class="r-hotkey-chip" data-remote-hotkey="ctrl_v">粘贴 (Ctrl+V)</button>
+        <button type="button" class="r-hotkey-chip" data-remote-hotkey="ctrl_z">撤销 (Ctrl+Z)</button>
+        <button type="button" class="r-hotkey-chip" data-remote-hotkey="ctrl_a">全选 (Ctrl+A)</button>
+        <button type="button" class="r-hotkey-chip" data-remote-hotkey="alt_f4">关闭窗口 (Alt+F4)</button>
+        <button type="button" class="r-hotkey-chip warn" data-remote-hotkey="lock">锁定电脑 (Win+L)</button>
+      </div>
+
+      <!-- Main Screen Canvas Viewport -->
+      <div id="remoteViewport" class="remote-viewport" tabindex="0" aria-label="远程电脑实时画面">
+        <div id="remoteCanvasWrap" class="remote-canvas-wrap">
+          <video id="remoteVideo" class="remote-video" playsinline webkit-playsinline autoplay muted hidden></video>
+          <canvas id="remoteCanvas" class="remote-canvas"></canvas>
+          <!-- Virtual Trackpad Pointer (visible in Trackpad Mode) -->
+          <div id="virtualCursor" class="virtual-cursor" hidden aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+              <path d="M4 2L19 11.5L11.5 13.5L15 21L12 22.2L8.5 14.7L4 19V2Z" fill="#0F172A" stroke="#FFFFFF" stroke-width="2" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <!-- Tap Feedback Ring -->
+          <div id="touchRipple" class="touch-ripple" aria-hidden="true"></div>
+        </div>
+
+        <!-- Floating Exit Fullscreen Pill (for iPhone/iPad Immersive Mode) -->
+        <button id="remoteExitImmersiveBtn" type="button" class="remote-exit-immersive" hidden aria-label="退出全屏">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="4 14 10 14 10 20"/>
+            <polyline points="20 10 14 10 14 4"/>
+            <line x1="14" y1="10" x2="21" y2="3"/>
+            <line x1="3" y1="21" x2="10" y2="14"/>
+          </svg>
+          <span>退出全屏</span>
+        </button>
+
+        <!-- Accessible Non-Drag Zoom Controls -->
+        <div id="remoteZoomPill" class="remote-zoom-pill" hidden role="group" aria-label="画面缩放">
+          <button id="remoteZoomOutBtn" type="button" class="rz-btn" aria-label="缩小画面">-</button>
+          <button id="remoteZoomResetBtn" type="button" class="rz-reset" title="重置为 100%">100%</button>
+          <button id="remoteZoomInBtn" type="button" class="rz-btn" aria-label="放大画面">+</button>
+        </div>
+      </div>
+
+      <!-- Slide-Up Text & Special Key Input Drawer (Chinese IME & Mobile Soft Keyboard Friendly) -->
+      <div id="remoteKeyDrawer" class="remote-key-drawer" hidden>
+        <div class="rk-input-row">
+          <label for="remoteTextInput" class="sr-only">输入发送到远程电脑的文字</label>
+          <input
+            id="remoteTextInput"
+            type="text"
+            class="rk-text-input"
+            placeholder="输入中文、密码或命令发送到电脑..."
+          >
+          <button id="remoteSendTextBtn" type="button" class="rk-send-btn primary">直输文字</button>
+          <button id="remotePasteTextBtn" type="button" class="rk-send-btn" title="写入电脑剪贴板并触发 Ctrl+V">粘贴</button>
+          <button id="remoteCloseKeyDrawerBtn" type="button" class="rk-close-btn" aria-label="收起键盘输入栏">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9"/>
+            </svg>
+          </button>
+        </div>
+        <div class="rk-keys-row" role="group" aria-label="常用特殊按键">
+          <button type="button" class="rk-key" data-remote-key="Escape">Esc</button>
+          <button type="button" class="rk-key" data-remote-key="Tab">Tab</button>
+          <button type="button" class="rk-key" data-remote-key="Backspace">退格 ⌫</button>
+          <button type="button" class="rk-key" data-remote-key="Enter">回车 ↵</button>
+          <button type="button" class="rk-key" data-remote-key=" ">空格</button>
+          <button type="button" class="rk-key" data-remote-key="ArrowLeft">←</button>
+          <button type="button" class="rk-key" data-remote-key="ArrowUp">↑</button>
+          <button type="button" class="rk-key" data-remote-key="ArrowDown">↓</button>
+          <button type="button" class="rk-key" data-remote-key="ArrowRight">→</button>
+        </div>
+      </div>
+
+      <!-- Bottom Tactile Touch Dock (iPhone & iPad Thumb Ergonomics >= 44pt targets) -->
+      <div id="remoteTouchDock" class="remote-touch-dock" role="toolbar" aria-label="触屏操控底座">
+        <button id="dockLeftClickBtn" type="button" class="dock-btn">
+          <span>左键</span>
+        </button>
+        <button id="dockRightClickBtn" type="button" class="dock-btn" aria-pressed="false">
+          <span>右键</span>
+        </button>
+        <button id="dockDragLockBtn" type="button" class="dock-btn" aria-pressed="false">
+          <span>按住拖拽</span>
+        </button>
+        <button id="dockWheelUpBtn" type="button" class="dock-btn" aria-label="鼠标滚轮向上">
+          <span>滚轮 ▲</span>
+        </button>
+        <button id="dockWheelDownBtn" type="button" class="dock-btn" aria-label="鼠标滚轮向下">
+          <span>滚轮 ▼</span>
+        </button>
+        <button id="dockKeyboardBtn" type="button" class="dock-btn accent" aria-label="打开键盘输入">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="4" width="20" height="16" rx="2"/>
+            <path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"/>
+          </svg>
+          <span>输入</span>
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <!-- QR, LAN & Tailscale WAN P2P Modal -->
   <div id="qrModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="qrModalTitle">
     <div class="modal-panel">
       <div class="modal-header">
-        <h3 id="qrModalTitle" class="modal-title">局域网访问地址</h3>
+        <h3 id="qrModalTitle" class="modal-title">扫码与外网直连地址</h3>
         <button id="closeQrModalBtn" type="button" class="icon-btn" aria-label="关闭弹窗">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <line x1="18" y1="6" x2="6" y2="18"/>
@@ -259,9 +493,10 @@
       </div>
       <div id="qrBox" class="qr-box"></div>
       <p style="margin:0 0 12px;font-size:13px;color:var(--ink-secondary);text-align:center;">
-        在 Mac 或手机浏览器输入下方地址，或直接扫码打开
+        点击下方地址可切换二维码并复制（支持局域网与 Tailscale 外网 P2P）
       </p>
       <div id="urlOptionsList" class="url-list"></div>
+      <div id="tailscaleModalBox" class="ts-modal-section"></div>
     </div>
   </div>
 
@@ -312,7 +547,8 @@
   <!-- Auto-dismissing Confirmation Toasts -->
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
-  <script src="/static/js/qrcode.js?v=9"></script>
-  <script src="/static/js/app.js?v=9"></script>
+  <script src="/static/js/qrcode.js?v=14"></script>
+  <script src="/static/js/app.js?v=14"></script>
+  <script src="/static/js/remote.js?v=14"></script>
 </body>
 </html>

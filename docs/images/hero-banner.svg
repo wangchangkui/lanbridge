@@ -32,11 +32,11 @@
 
   <!-- Title & Version Pill -->
   <text x="174" y="116" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif" font-size="44" font-weight="800" letter-spacing="-0.8">LanBridge</text>
-  <rect x="404" y="87" width="128" height="30" rx="15" fill="#1E3A8A" stroke="#3B82F6" stroke-width="1"/>
-  <text x="468" y="107" fill="#93C5FD" font-family="Consolas, 'SF Mono', monospace" font-size="13" font-weight="700" text-anchor="middle">100% Pure LAN</text>
+  <rect x="404" y="87" width="178" height="30" rx="15" fill="#1E3A8A" stroke="#3B82F6" stroke-width="1"/>
+  <text x="493" y="107" fill="#93C5FD" font-family="Consolas, 'SF Mono', monospace" font-size="13" font-weight="700" text-anchor="middle">LAN &amp; Tailscale P2P</text>
 
   <!-- Subtitle -->
-  <text x="174" y="146" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif" font-size="18" font-weight="500">跨平台局域网剪贴板实时同步  ·  Ctrl+1 截图 / 滚轮长截图 / 本地 OCR  ·  GB 级大文件断点续传</text>
+  <text x="174" y="146" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif" font-size="17" font-weight="500">双向剪贴板同步  ·  60FPS WebRTC 网页远程桌面  ·  Ctrl+1 截图 / 长截图 / OCR  ·  大文件断点续传</text>
 
   <!-- Feature Pills Row -->
   <g transform="translate(76, 196)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif" font-size="13.5" font-weight="600">
@@ -58,7 +58,7 @@
 
     <rect x="824" y="0" width="298" height="38" rx="10" fill="#1E293B" stroke="#334155"/>
     <circle cx="844" cy="19" r="4.5" fill="#F59E0B"/>
-    <text x="858" y="24" fill="#E2E8F0">Win · macOS (M/Intel) · Linux (x64/ARM)</text>
+    <text x="858" y="24" fill="#E2E8F0">60FPS WebRTC 网页远控 (iPad/iPhone)</text>
   </g>
 
   <!-- Right Decorative Topology Graphic -->

@@ -1,0 +1,1368 @@
+from __future__ import annotations
+
+import atexit
+import base64
+import ctypes
+import hashlib
+import hmac
+import io
+import json
+import os
+import secrets
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import zlib
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from PIL import Image, ImageChops, ImageDraw, ImageGrab
+from paths import get_resource_dir
+
+# =============================================================================
+# Platform Bindings (Windows Win32 GDI + SendInput / macOS Quartz / Linux)
+# =============================================================================
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+else:
+    wintypes = None
+    user32 = None
+    gdi32 = None
+
+SRCCOPY = 0x00CC0020
+COLORONCOLOR = 3
+HALFTONE = 4
+DI_NORMAL = 0x0003
+CURSOR_SHOWING = 0x00000001
+
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+
+INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_MIDDLEDOWN = 0x0020
+MOUSEEVENTF_MIDDLEUP = 0x0040
+MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_HWHEEL = 0x01000
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+MOUSEEVENTF_ABSOLUTE = 0x8000
+
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+
+WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+FRAME_MAGIC = 0x4B  # 'K'
+FRAME_TYPE_JPEG = 0x01
+FRAME_TYPE_DIRTY_JPEG = 0x02
+_DIRTY_DIFF_LUT = [0] * 7 + [255] * 249
+
+QUALITY_PRESETS: Dict[str, Dict[str, int]] = {
+    "original": {"max_width": 2560, "jpeg_quality": 85, "default_fps": 30},
+    "hd": {"max_width": 1600, "jpeg_quality": 72, "default_fps": 35},
+    "smooth": {"max_width": 1280, "jpeg_quality": 58, "default_fps": 42},
+}
+
+# Standard Browser KeyboardEvent.key / code -> Win32 Virtual-Key mapping
+WIN_VK_MAP: Dict[str, int] = {
+    "backspace": 0x08,
+    "tab": 0x09,
+    "enter": 0x0D,
+    "return": 0x0D,
+    "shift": 0x10,
+    "control": 0x11,
+    "ctrl": 0x11,
+    "alt": 0x12,
+    "pause": 0x13,
+    "capslock": 0x14,
+    "escape": 0x1B,
+    "esc": 0x1B,
+    " ": 0x20,
+    "space": 0x20,
+    "pageup": 0x21,
+    "pagedown": 0x22,
+    "end": 0x23,
+    "home": 0x24,
+    "arrowleft": 0x25,
+    "left": 0x25,
+    "arrowup": 0x26,
+    "up": 0x26,
+    "arrowright": 0x27,
+    "right": 0x27,
+    "arrowdown": 0x28,
+    "down": 0x28,
+    "printscreen": 0x2C,
+    "insert": 0x2D,
+    "delete": 0x2E,
+    "del": 0x2E,
+    "meta": 0x5B,
+    "win": 0x5B,
+    "os": 0x5B,
+    "contextmenu": 0x5D,
+    ";": 0xBA,
+    "=": 0xBB,
+    ",": 0xBC,
+    "-": 0xBD,
+    ".": 0xBE,
+    "/": 0xBF,
+    "`": 0xC0,
+    "[": 0xDB,
+    "\\": 0xDC,
+    "]": 0xDD,
+    "'": 0xDE,
+}
+for _i in range(10):
+    WIN_VK_MAP[str(_i)] = 0x30 + _i
+for _c in range(26):
+    WIN_VK_MAP[chr(ord("a") + _c)] = 0x41 + _c
+for _f in range(1, 13):
+    WIN_VK_MAP[f"f{_f}"] = 0x70 + (_f - 1)
+
+EXTENDED_VKS = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0x5D}
+
+
+if sys.platform == "win32":
+    ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", ctypes.c_uint32),
+            ("biWidth", ctypes.c_int32),
+            ("biHeight", ctypes.c_int32),
+            ("biPlanes", ctypes.c_uint16),
+            ("biBitCount", ctypes.c_uint16),
+            ("biCompression", ctypes.c_uint32),
+            ("biSizeImage", ctypes.c_uint32),
+            ("biXPelsPerMeter", ctypes.c_int32),
+            ("biYPelsPerMeter", ctypes.c_int32),
+            ("biClrUsed", ctypes.c_uint32),
+            ("biClrImportant", ctypes.c_uint32),
+        ]
+
+    class CURSORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("flags", wintypes.DWORD),
+            ("hCursor", wintypes.HANDLE),
+            ("ptScreenPos", wintypes.POINT),
+        ]
+
+    class ICONINFO(ctypes.Structure):
+        _fields_ = [
+            ("fIcon", wintypes.BOOL),
+            ("xHotspot", wintypes.DWORD),
+            ("yHotspot", wintypes.DWORD),
+            ("hbmMask", wintypes.HBITMAP),
+            ("hbmColor", wintypes.HBITMAP),
+        ]
+
+    class MONITORINFOEXW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+            ("szDevice", wintypes.WCHAR * 32),
+        ]
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [
+            ("dx", wintypes.LONG),
+            ("dy", wintypes.LONG),
+            ("mouseData", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ULONG_PTR),
+        ]
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ("wVk", wintypes.WORD),
+            ("wScan", wintypes.WORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ULONG_PTR),
+        ]
+
+    class _INPUT_UNION(ctypes.Union):
+        _fields_ = [
+            ("mi", MOUSEINPUT),
+            ("ki", KEYBDINPUT),
+        ]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [
+            ("type", wintypes.DWORD),
+            ("u", _INPUT_UNION),
+        ]
+
+
+# =============================================================================
+# Monitor Enumeration & Zero-Copy Screen Capture
+# =============================================================================
+
+
+def list_host_monitors() -> List[Dict[str, Any]]:
+    """
+    Return physical displays + optional combined virtual screen when multi-monitor.
+    Each item: {"id": int, "name": str, "x": int, "y": int, "w": int, "h": int, "primary": bool}
+    """
+    if sys.platform == "win32" and user32 is not None:
+        raw_mons: List[Dict[str, Any]] = []
+
+        @ctypes.WINFUNCTYPE(
+            wintypes.BOOL,
+            wintypes.HMONITOR,
+            wintypes.HDC,
+            ctypes.POINTER(wintypes.RECT),
+            wintypes.LPARAM,
+        )
+        def _enum_proc(hmon, _hdc, _lprc, _lparam):
+            mi = MONITORINFOEXW()
+            mi.cbSize = ctypes.sizeof(MONITORINFOEXW)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                x1, y1 = int(mi.rcMonitor.left), int(mi.rcMonitor.top)
+                x2, y2 = int(mi.rcMonitor.right), int(mi.rcMonitor.bottom)
+                w, h = max(1, x2 - x1), max(1, y2 - y1)
+                is_primary = bool(mi.dwFlags & 1)
+                raw_mons.append(
+                    {
+                        "x": x1,
+                        "y": y1,
+                        "w": w,
+                        "h": h,
+                        "primary": is_primary,
+                    }
+                )
+            return True
+
+        try:
+            user32.EnumDisplayMonitors(None, None, _enum_proc, 0)
+        except Exception:
+            pass
+
+        if raw_mons:
+            # Sort primary monitor first, then left-to-right
+            raw_mons.sort(key=lambda m: (0 if m["primary"] else 1, m["x"], m["y"]))
+            out: List[Dict[str, Any]] = []
+            for idx, m in enumerate(raw_mons):
+                tag = "主屏" if m["primary"] else f"副屏 {idx + 1}"
+                out.append(
+                    {
+                        "id": idx,
+                        "name": f"{tag} ({m['w']}×{m['h']})",
+                        "x": m["x"],
+                        "y": m["y"],
+                        "w": m["w"],
+                        "h": m["h"],
+                        "primary": m["primary"],
+                    }
+                )
+            if len(raw_mons) > 1:
+                vx = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+                vy = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+                vw = int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+                vh = int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+                if vw > 0 and vh > 0:
+                    out.append(
+                        {
+                            "id": -1,
+                            "name": f"全部屏幕 ({vw}×{vh})",
+                            "x": vx,
+                            "y": vy,
+                            "w": vw,
+                            "h": vh,
+                            "primary": False,
+                        }
+                    )
+            return out
+
+    # Fallback for macOS / Linux desktop
+    try:
+        im = ImageGrab.grab()
+        w, h = im.size
+        return [{"id": 0, "name": f"主屏幕 ({w}×{h})", "x": 0, "y": 0, "w": w, "h": h, "primary": True}]
+    except Exception:
+        return [{"id": 0, "name": "主屏幕", "x": 0, "y": 0, "w": 1920, "h": 1080, "primary": True}]
+
+
+class _Win32DibCapturer:
+    """
+    Persistent zero-copy Win32 CreateDIBSection screen grabber + real hardware cursor compositor.
+    Avoids per-frame GDI allocations and skips JPEG encoding when screen + cursor are unchanged.
+    """
+
+    def __init__(self):
+        self._hdc_screen = 0
+        self._hdc_mem = 0
+        self._hbmp = 0
+        self._bits_ptr = ctypes.c_void_p()
+        self._buf_arr: Any = None
+        self._alloc_size = (0, 0)
+
+    def _ensure_surface(self, target_w: int, target_h: int):
+        if (
+            self._hdc_screen
+            and self._hdc_mem
+            and self._hbmp
+            and self._alloc_size == (target_w, target_h)
+        ):
+            return
+        self.close()
+        self._hdc_screen = user32.GetDC(0)
+        self._hdc_mem = gdi32.CreateCompatibleDC(self._hdc_screen)
+        gdi32.SetStretchBltMode(self._hdc_mem, COLORONCOLOR)
+
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.biWidth = target_w
+        bmi.biHeight = -target_h  # Top-down DIB
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0
+        bmi.biSizeImage = target_w * target_h * 4
+
+        self._bits_ptr = ctypes.c_void_p()
+        self._hbmp = gdi32.CreateDIBSection(
+            self._hdc_screen,
+            ctypes.byref(bmi),
+            0,
+            ctypes.byref(self._bits_ptr),
+            None,
+            0,
+        )
+        if not self._hbmp or not self._bits_ptr.value:
+            self.close()
+            raise RuntimeError("CreateDIBSection failed")
+
+        gdi32.SelectObject(self._hdc_mem, self._hbmp)
+        self._buf_arr = (ctypes.c_ubyte * (target_w * target_h * 4)).from_address(self._bits_ptr.value)
+        self._alloc_size = (target_w, target_h)
+
+    def grab_frame(
+        self,
+        src_x: int,
+        src_y: int,
+        src_w: int,
+        src_h: int,
+        target_w: int,
+        target_h: int,
+        prev_signature: Optional[Tuple[int, int, int]],
+    ) -> Tuple[Optional[Image.Image], Tuple[int, int, int]]:
+        """
+        Capture (src_x, src_y, src_w, src_h) scaled directly into (target_w, target_h).
+        Returns (pil_image_or_None_if_unchanged, new_signature).
+        """
+        self._ensure_surface(target_w, target_h)
+        if target_w == src_w and target_h == src_h:
+            ok = gdi32.BitBlt(
+                self._hdc_mem, 0, 0, target_w, target_h, self._hdc_screen, src_x, src_y, SRCCOPY
+            )
+        else:
+            ok = gdi32.StretchBlt(
+                self._hdc_mem,
+                0,
+                0,
+                target_w,
+                target_h,
+                self._hdc_screen,
+                src_x,
+                src_y,
+                src_w,
+                src_h,
+                SRCCOPY,
+            )
+        if not ok:
+            # Desktop switched (e.g. UAC / lock transition) — reset DC handle next tick
+            self.close()
+            raise RuntimeError("GDI Blt failed")
+
+        cur_x, cur_y = self._draw_cursor(src_x, src_y, src_w, src_h, target_w, target_h)
+
+        # Full contiguous SIMD C checksum (~0.6 ms, zero copy) across DIB buffer
+        stride_checksum = zlib.adler32(self._buf_arr)
+        sig = (stride_checksum, cur_x, cur_y)
+        if prev_signature is not None and sig == prev_signature:
+            return None, sig
+
+        im = Image.frombuffer("RGB", (target_w, target_h), self._buf_arr, "raw", "BGRX", 0, 1).copy()
+        return im, sig
+
+    def _draw_cursor(
+        self, src_x: int, src_y: int, src_w: int, src_h: int, target_w: int, target_h: int
+    ) -> Tuple[int, int]:
+        ci = CURSORINFO()
+        ci.cbSize = ctypes.sizeof(CURSORINFO)
+        if not user32.GetCursorInfo(ctypes.byref(ci)):
+            return (-1, -1)
+        if not (ci.flags & CURSOR_SHOWING) or not ci.hCursor:
+            return (-1, -1)
+
+        px, py = int(ci.ptScreenPos.x), int(ci.ptScreenPos.y)
+        if not (src_x <= px <= src_x + src_w and src_y <= py <= src_y + src_h):
+            return (-1, -1)
+
+        hot_x, hot_y = 0, 0
+        ii = ICONINFO()
+        if user32.GetIconInfo(ci.hCursor, ctypes.byref(ii)):
+            hot_x = int(ii.xHotspot)
+            hot_y = int(ii.yHotspot)
+            if ii.hbmMask:
+                gdi32.DeleteObject(ii.hbmMask)
+            if ii.hbmColor:
+                gdi32.DeleteObject(ii.hbmColor)
+
+        scale_x = target_w / float(max(1, src_w))
+        scale_y = target_h / float(max(1, src_h))
+        draw_x = int(round((px - src_x - hot_x) * scale_x))
+        draw_y = int(round((py - src_y - hot_y) * scale_y))
+        cur_w = max(16, int(round(32 * scale_x)))
+        cur_h = max(16, int(round(32 * scale_y)))
+        user32.DrawIconEx(self._hdc_mem, draw_x, draw_y, ci.hCursor, cur_w, cur_h, 0, 0, DI_NORMAL)
+        return (px, py)
+
+    def close(self):
+        self._buf_arr = None
+        if self._hbmp and gdi32:
+            try:
+                gdi32.DeleteObject(self._hbmp)
+            except Exception:
+                pass
+            self._hbmp = 0
+        if self._hdc_mem and gdi32:
+            try:
+                gdi32.DeleteDC(self._hdc_mem)
+            except Exception:
+                pass
+            self._hdc_mem = 0
+        if self._hdc_screen and user32:
+            try:
+                user32.ReleaseDC(0, self._hdc_screen)
+            except Exception:
+                pass
+            self._hdc_screen = 0
+        self._alloc_size = (0, 0)
+
+
+# =============================================================================
+# Cross-Platform Mouse / Keyboard / Hotkey Input Injector
+# =============================================================================
+
+
+class HostInputInjector:
+    """Hardware-level mouse, keyboard, Unicode text, and system shortcut injector."""
+
+    def __init__(self, write_clipboard_fn: Optional[Callable[[str], bool]] = None):
+        self._write_clipboard_fn = write_clipboard_fn
+        self._mac_cg = self._load_macos_quartz() if sys.platform == "darwin" else None
+
+    @staticmethod
+    def _load_macos_quartz():
+        try:
+            cg = ctypes.cdll.LoadLibrary(
+                "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+            )
+
+            class CGPoint(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+            cg.CGEventCreateMouseEvent.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                CGPoint,
+                ctypes.c_uint32,
+            ]
+            cg.CGEventCreateMouseEvent.restype = ctypes.c_void_p
+            cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+            cg.CGEventPost.restype = None
+            cg.CFRelease.argtypes = [ctypes.c_void_p]
+            cg.CFRelease.restype = None
+            return (cg, CGPoint)
+        except Exception:
+            return None
+
+    # ---------------- Mouse ----------------
+
+    def inject_mouse(self, mon: Dict[str, Any], payload: Dict[str, Any]):
+        action = str(payload.get("a") or "")
+        nx = max(0.0, min(1.0, float(payload.get("x", 0.5))))
+        ny = max(0.0, min(1.0, float(payload.get("y", 0.5))))
+        btn = str(payload.get("b") or "left")
+
+        sx = int(round(mon["x"] + nx * max(1, mon["w"] - 1)))
+        sy = int(round(mon["y"] + ny * max(1, mon["h"] - 1)))
+
+        if sys.platform == "win32" and user32 is not None:
+            self._win_mouse(action, sx, sy, btn, payload)
+        elif sys.platform == "darwin" and self._mac_cg is not None:
+            self._mac_mouse(action, sx, sy, btn)
+        elif sys.platform.startswith("linux"):
+            self._linux_mouse(action, sx, sy, btn, payload)
+
+    def _win_mouse(self, action: str, sx: int, sy: int, btn: str, payload: Dict[str, Any]):
+        vx = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+        vy = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+        vw = max(2, int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)))
+        vh = max(2, int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)))
+
+        abs_x = int(round((sx - vx) * 65535.0 / float(vw - 1)))
+        abs_y = int(round((sy - vy) * 65535.0 / float(vh - 1)))
+        base_move = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+
+        down_flag = {
+            "left": MOUSEEVENTF_LEFTDOWN,
+            "right": MOUSEEVENTF_RIGHTDOWN,
+            "middle": MOUSEEVENTF_MIDDLEDOWN,
+        }.get(btn, MOUSEEVENTF_LEFTDOWN)
+        up_flag = {
+            "left": MOUSEEVENTF_LEFTUP,
+            "right": MOUSEEVENTF_RIGHTUP,
+            "middle": MOUSEEVENTF_MIDDLEUP,
+        }.get(btn, MOUSEEVENTF_LEFTUP)
+
+        events: List[Tuple[int, int, int, int]] = []
+        if action == "move":
+            events.append((abs_x, abs_y, 0, base_move))
+        elif action == "down":
+            events.append((abs_x, abs_y, 0, base_move | down_flag))
+        elif action == "up":
+            events.append((abs_x, abs_y, 0, base_move | up_flag))
+        elif action == "click":
+            events.append((abs_x, abs_y, 0, base_move | down_flag))
+            events.append((abs_x, abs_y, 0, base_move | up_flag))
+        elif action == "dblclick":
+            events.append((abs_x, abs_y, 0, base_move | down_flag))
+            events.append((abs_x, abs_y, 0, base_move | up_flag))
+            events.append((abs_x, abs_y, 0, base_move | down_flag))
+            events.append((abs_x, abs_y, 0, base_move | up_flag))
+        elif action == "wheel":
+            dy = int(payload.get("dy", 0))
+            dx = int(payload.get("dx", 0))
+            events.append((abs_x, abs_y, 0, base_move))
+            if dy != 0:
+                events.append((0, 0, ctypes.c_ulong(dy & 0xFFFFFFFF).value, MOUSEEVENTF_WHEEL))
+            if dx != 0:
+                events.append((0, 0, ctypes.c_ulong(dx & 0xFFFFFFFF).value, MOUSEEVENTF_HWHEEL))
+
+        if not events:
+            return
+        arr = (INPUT * len(events))()
+        for idx, (mx, my, mdata, flags) in enumerate(events):
+            arr[idx].type = INPUT_MOUSE
+            arr[idx].u.mi = MOUSEINPUT(mx, my, mdata, flags, 0, 0)
+        user32.SendInput(len(events), ctypes.byref(arr), ctypes.sizeof(INPUT))
+
+    def _mac_mouse(self, action: str, sx: int, sy: int, btn: str):
+        cg, CGPoint = self._mac_cg
+        pt = CGPoint(float(sx), float(sy))
+        # kCGEventMouseMoved=5, LeftDown=1, LeftUp=2, RightDown=3, RightUp=4
+        is_right = btn == "right"
+        down_t, up_t, btn_num = (3, 4, 1) if is_right else (1, 2, 0)
+
+        def _post(ev_type: int):
+            ev = cg.CGEventCreateMouseEvent(None, ev_type, pt, btn_num)
+            if ev:
+                cg.CGEventPost(0, ev)
+                cg.CFRelease(ev)
+
+        if action == "move":
+            _post(5)
+        elif action == "down":
+            _post(down_t)
+        elif action == "up":
+            _post(up_t)
+        elif action == "click":
+            _post(down_t)
+            _post(up_t)
+        elif action == "dblclick":
+            _post(down_t)
+            _post(up_t)
+            _post(down_t)
+            _post(up_t)
+
+    def _linux_mouse(self, action: str, sx: int, sy: int, btn: str, payload: Dict[str, Any]):
+        btn_code = {"left": "1", "middle": "2", "right": "3"}.get(btn, "1")
+        try:
+            if action == "move":
+                subprocess.Popen(["xdotool", "mousemove", str(sx), str(sy)])
+            elif action == "click":
+                subprocess.Popen(["xdotool", "mousemove", str(sx), str(sy), "click", btn_code])
+            elif action == "dblclick":
+                subprocess.Popen(
+                    ["xdotool", "mousemove", str(sx), str(sy), "click", "--repeat", "2", btn_code]
+                )
+            elif action == "down":
+                subprocess.Popen(["xdotool", "mousemove", str(sx), str(sy), "mousedown", btn_code])
+            elif action == "up":
+                subprocess.Popen(["xdotool", "mousemove", str(sx), str(sy), "mouseup", btn_code])
+            elif action == "wheel":
+                dy = int(payload.get("dy", 0))
+                if dy != 0:
+                    wheel_btn = "4" if dy > 0 else "5"
+                    subprocess.Popen(["xdotool", "mousemove", str(sx), str(sy), "click", wheel_btn])
+        except Exception:
+            pass
+
+    # ---------------- Keyboard & Text & System Hotkeys ----------------
+
+    def inject_key(self, payload: Dict[str, Any]):
+        if sys.platform != "win32" or user32 is None:
+            return
+        action = str(payload.get("a") or "tap")
+        key_raw = str(payload.get("k") or "")
+        mods: List[str] = [str(m).lower() for m in (payload.get("mods") or [])]
+
+        key_lower = key_raw.lower()
+        vk = WIN_VK_MAP.get(key_lower)
+        if vk is None and len(key_raw) == 1:
+            # Single printable character without modifier -> send direct Unicode; with modifier -> VkKeyScanW
+            if not mods and action in ("tap", "down"):
+                self.inject_text(key_raw)
+                return
+            scan_res = user32.VkKeyScanW(ord(key_raw))
+            if scan_res != -1:
+                vk = scan_res & 0xFF
+
+        if vk is None:
+            return
+
+        mod_vks = []
+        for m in mods:
+            mvk = WIN_VK_MAP.get(m)
+            if mvk and mvk != vk and mvk not in mod_vks:
+                mod_vks.append(mvk)
+
+        seq: List[Tuple[int, bool]] = []
+        if action == "down":
+            seq.append((vk, False))
+        elif action == "up":
+            seq.append((vk, True))
+        else:
+            for mvk in mod_vks:
+                seq.append((mvk, False))
+            seq.append((vk, False))
+            seq.append((vk, True))
+            for mvk in reversed(mod_vks):
+                seq.append((mvk, True))
+
+        self._send_win_vk_sequence(seq)
+
+    def inject_text(self, text: str, via_clipboard_paste: bool = False):
+        if not text:
+            return
+        if via_clipboard_paste and self._write_clipboard_fn is not None:
+            try:
+                if self._write_clipboard_fn(text):
+                    time.sleep(0.04)
+                    self.inject_hotkey("ctrl_v")
+                    return
+            except Exception:
+                pass
+
+        if sys.platform != "win32" or user32 is None:
+            return
+
+        # Send UTF-16 code units via KEYEVENTF_UNICODE (supports Chinese, emoji surrogate pairs, symbols)
+        utf16_units = text.encode("utf-16-le")
+        count = len(utf16_units) // 2
+        if count <= 0:
+            return
+        arr = (INPUT * (count * 2))()
+        out_idx = 0
+        for i in range(count):
+            code_unit = struct.unpack_from("<H", utf16_units, i * 2)[0]
+            if code_unit == 0x000D:
+                continue
+            if code_unit == 0x000A:
+                # Enter key for newlines
+                arr[out_idx].type = INPUT_KEYBOARD
+                arr[out_idx].u.ki = KEYBDINPUT(0x0D, 0, 0, 0, 0)
+                out_idx += 1
+                arr[out_idx].type = INPUT_KEYBOARD
+                arr[out_idx].u.ki = KEYBDINPUT(0x0D, 0, KEYEVENTF_KEYUP, 0, 0)
+                out_idx += 1
+            else:
+                arr[out_idx].type = INPUT_KEYBOARD
+                arr[out_idx].u.ki = KEYBDINPUT(0, code_unit, KEYEVENTF_UNICODE, 0, 0)
+                out_idx += 1
+                arr[out_idx].type = INPUT_KEYBOARD
+                arr[out_idx].u.ki = KEYBDINPUT(
+                    0, code_unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0
+                )
+                out_idx += 1
+        if out_idx > 0:
+            user32.SendInput(out_idx, ctypes.byref(arr), ctypes.sizeof(INPUT))
+
+    def inject_hotkey(self, hotkey_id: str):
+        if sys.platform != "win32" or user32 is None:
+            return
+        hid = (hotkey_id or "").lower()
+        if hid == "lock":
+            try:
+                user32.LockWorkStation()
+            except Exception:
+                pass
+            return
+
+        combos: Dict[str, List[int]] = {
+            "win": [0x5B],
+            "alt_tab": [0x12, 0x09],
+            "win_d": [0x5B, 0x44],
+            "task_mgr": [0x11, 0x10, 0x1B],  # Ctrl + Shift + Esc
+            "ctrl_c": [0x11, 0x43],
+            "ctrl_v": [0x11, 0x56],
+            "ctrl_x": [0x11, 0x58],
+            "ctrl_z": [0x11, 0x5A],
+            "ctrl_a": [0x11, 0x41],
+            "alt_f4": [0x12, 0x73],
+            "esc": [0x1B],
+        }
+        vks = combos.get(hid)
+        if not vks:
+            return
+        seq: List[Tuple[int, bool]] = [(vk, False) for vk in vks] + [
+            (vk, True) for vk in reversed(vks)
+        ]
+        self._send_win_vk_sequence(seq)
+
+    def _send_win_vk_sequence(self, seq: List[Tuple[int, bool]]):
+        if not seq or user32 is None:
+            return
+        arr = (INPUT * len(seq))()
+        for idx, (vk, is_up) in enumerate(seq):
+            flags = KEYEVENTF_KEYUP if is_up else 0
+            if vk in EXTENDED_VKS:
+                flags |= KEYEVENTF_EXTENDEDKEY
+            scan = int(user32.MapVirtualKeyW(vk, 0)) & 0xFF
+            arr[idx].type = INPUT_KEYBOARD
+            arr[idx].u.ki = KEYBDINPUT(vk, scan, flags, 0, 0)
+        user32.SendInput(len(seq), ctypes.byref(arr), ctypes.sizeof(INPUT))
+
+
+# =============================================================================
+# Minimalist Zero-Dependency RFC 6455 WebSocket Transport (Same Port 8787)
+# =============================================================================
+
+
+class RawWebSocket:
+    """Thread-safe RFC 6455 server-side WebSocket wrapper over a raw TCP socket."""
+
+    def __init__(self, sock: socket.socket):
+        self.sock = sock
+        self._send_lock = threading.Lock()
+        self.closed = False
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.sock.settimeout(35.0)
+        except Exception:
+            pass
+
+    def _recv_exact(self, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("WebSocket EOF")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def recv_frame(self) -> Tuple[int, bytes]:
+        """Read and unmask next client WebSocket frame; handles Ping/Close automatically."""
+        while True:
+            hdr = self._recv_exact(2)
+            b0, b1 = hdr[0], hdr[1]
+            opcode = b0 & 0x0F
+            masked = bool(b1 & 0x80)
+            length = b1 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._recv_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._recv_exact(8))[0]
+            if length > 4 * 1024 * 1024:
+                raise ValueError("Client WebSocket frame too large")
+
+            mask_key = self._recv_exact(4) if masked else b""
+            payload = bytearray(self._recv_exact(length)) if length > 0 else bytearray()
+            if masked and payload:
+                for i in range(len(payload)):
+                    payload[i] ^= mask_key[i & 3]
+            raw = bytes(payload)
+
+            if opcode == 0x8:  # Close
+                self.close()
+                raise ConnectionError("Client closed WebSocket")
+            if opcode == 0x9:  # Ping -> Pong
+                self._send_frame(0xA, raw)
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+            return opcode, raw
+
+    def send_json(self, obj: Dict[str, Any]):
+        data = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self._send_frame(0x1, data)
+
+    def send_binary(self, payload: bytes):
+        self._send_frame(0x2, payload)
+
+    def _send_frame(self, opcode: int, payload: bytes):
+        if self.closed:
+            return
+        n = len(payload)
+        first = 0x80 | (opcode & 0x0F)
+        if n < 126:
+            header = struct.pack("!BB", first, n)
+        elif n < 65536:
+            header = struct.pack("!BBH", first, 126, n)
+        else:
+            header = struct.pack("!BBQ", first, 127, n)
+
+        with self._send_lock:
+            if self.closed:
+                return
+            try:
+                self.sock.sendall(header + payload)
+            except Exception:
+                self.closed = True
+                raise
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+# =============================================================================
+# Native Rust DXGI + H.264 + WebRTC Sidecar Supervisor
+# =============================================================================
+
+
+class RustRtcSidecar:
+    """
+    Supervises the native `lanbridge-rtc` binary (DXGI zero-copy GPU capture +
+    Media Foundation H.264 + WebRTC UDP mux) over loopback `127.0.0.1:18789`.
+    """
+
+    def __init__(self, ctrl_port: int = 18789, udp_port: int = 18788):
+        self.ctrl_port = ctrl_port
+        self.udp_port = udp_port
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        atexit.register(self.stop)
+
+    @staticmethod
+    def find_binary() -> Optional[str]:
+        exe_name = "lanbridge-rtc.exe" if sys.platform == "win32" else "lanbridge-rtc"
+        res_dir = get_resource_dir()
+        here = os.path.dirname(os.path.abspath(__file__))
+        candidates = [
+            os.path.join(res_dir, "bin", exe_name),
+            os.path.join(res_dir, exe_name),
+            os.path.join(here, "bin", exe_name),
+            os.path.join(here, "rust-rtc", "target", "release", exe_name),
+        ]
+        for p in candidates:
+            if os.path.isfile(p):
+                return p
+        return None
+
+    def is_available(self) -> bool:
+        return self.find_binary() is not None
+
+    def _health_ok(self) -> bool:
+        try:
+            with self._opener.open(
+                f"http://127.0.0.1:{self.ctrl_port}/health", timeout=0.45
+            ) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    def ensure_started(self) -> bool:
+        bin_path = self.find_binary()
+        if not bin_path:
+            return False
+        if self._health_ok():
+            return True
+
+        with self._lock:
+            if self._health_ok():
+                return True
+            if self._proc is not None and self._proc.poll() is None:
+                try:
+                    self._proc.terminate()
+                except Exception:
+                    pass
+                self._proc = None
+
+            env = os.environ.copy()
+            env["LANBRIDGE_RTC_CTRL_PORT"] = str(self.ctrl_port)
+            env["LANBRIDGE_RTC_UDP_PORT"] = str(self.udp_port)
+            try:
+                self._proc = subprocess.Popen(
+                    [bin_path],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception:
+                self._proc = None
+                return False
+
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if self._health_ok():
+                    return True
+                if self._proc.poll() is not None:
+                    break
+                time.sleep(0.06)
+            return self._health_ok()
+
+    def negotiate_offer(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not self.ensure_started():
+            raise RuntimeError("Rust WebRTC 加速内核未能启动")
+        raw = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.ctrl_port}/offer",
+            data=raw,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self._opener.open(req, timeout=5.0) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def stop(self):
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                try:
+                    self._proc.terminate()
+                    self._proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        self._proc.kill()
+                    except Exception:
+                        pass
+            self._proc = None
+
+
+# =============================================================================
+# Remote Desktop Session Manager (PIN Auth + Demand-Driven 0% Idle Capture)
+# =============================================================================
+
+
+class RemoteDesktopManager:
+    """
+    Coordinates PIN authentication, brute-force protection, and demand-driven WebSocket
+    remote control sessions. Uses 0% CPU and 0 RAM frames when no viewer is connected.
+    """
+
+    def __init__(self, db, write_clipboard_fn: Optional[Callable[[str], bool]] = None):
+        self.db = db
+        self._secret = secrets.token_bytes(32)
+        self._auth_lock = threading.Lock()
+        self._failed_attempts: Dict[str, List[float]] = {}
+        self._active_sessions = 0
+        self._sessions_lock = threading.Lock()
+        self.injector = HostInputInjector(write_clipboard_fn=write_clipboard_fn)
+        self.sidecar = RustRtcSidecar()
+
+    @property
+    def active_count(self) -> int:
+        with self._sessions_lock:
+            return self._active_sessions
+
+    def get_public_status(self) -> Dict[str, Any]:
+        settings = self.db.get_settings()
+        enabled = bool(settings.get("remote_control_enabled", True))
+        pin = str(self.db.get_remote_pin() or "")
+        rtc_ok = self.sidecar.is_available()
+        all_mons = list_host_monitors()
+        monitors = [m for m in all_mons if m["id"] >= 0] if rtc_ok else all_mons
+        return {
+            "enabled": enabled,
+            "pin_required": bool(pin),
+            "platform": sys.platform,
+            "webrtc_available": rtc_ok,
+            "engine": "rust-webrtc-h264" if rtc_ok else "ws-dirty-jpeg",
+            "monitors": monitors,
+            "active_sessions": self.active_count,
+        }
+
+    def issue_token(self, pin: str) -> str:
+        """Create an HMAC-signed token invalidated automatically whenever the host PIN changes."""
+        exp = int(time.time()) + 30 * 86400  # 30 days on trusted browser unless PIN changes
+        payload = f"{exp}"
+        key = hashlib.sha256(self._secret + f":{pin}".encode("utf-8")).digest()
+        sig = hmac.new(key, payload.encode("ascii"), hashlib.sha256).hexdigest()
+        return f"{exp}.{sig}"
+
+    def verify_token(self, token: str) -> bool:
+        settings = self.db.get_settings()
+        if not settings.get("remote_control_enabled", True):
+            return False
+        pin = str(self.db.get_remote_pin() or "")
+        if not pin:
+            return True
+        if not token or "." not in token:
+            return False
+        exp_str, sig = token.split(".", 1)
+        try:
+            exp = int(exp_str)
+        except ValueError:
+            return False
+        if exp < int(time.time()):
+            return False
+        key = hashlib.sha256(self._secret + f":{pin}".encode("utf-8")).digest()
+        expected = hmac.new(key, exp_str.encode("ascii"), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, expected)
+
+    def authenticate_pin(self, client_ip: str, candidate_pin: str) -> Tuple[bool, str, str]:
+        """Returns (ok, token_or_empty, error_message)."""
+        settings = self.db.get_settings()
+        if not settings.get("remote_control_enabled", True):
+            return False, "", "宿主机已在桌面设置中关闭网页远程控制"
+
+        now = time.time()
+        with self._auth_lock:
+            hist = [t for t in self._failed_attempts.get(client_ip, []) if now - t < 30.0]
+            if len(hist) >= 5:
+                self._failed_attempts[client_ip] = hist
+                return False, "", "PIN 尝试过于频繁，请等待 30 秒后再试"
+
+            real_pin = str(self.db.get_remote_pin() or "")
+            if not real_pin:
+                return True, self.issue_token(""), ""
+
+            cand = (candidate_pin or "").strip()
+            if hmac.compare_digest(cand.encode("utf-8"), real_pin.encode("utf-8")):
+                self._failed_attempts.pop(client_ip, None)
+                return True, self.issue_token(real_pin), ""
+
+            hist.append(now)
+            self._failed_attempts[client_ip] = hist
+            left = max(0, 5 - len(hist))
+            return False, "", f"PIN 密码错误（剩余重试次数 {left}）"
+
+    # ---------------- Live WebSocket Session ----------------
+
+    def serve_websocket(self, ws: RawWebSocket):
+        with self._sessions_lock:
+            self._active_sessions += 1
+
+        monitors = list_host_monitors()
+        session_cfg = {
+            "monitor_id": monitors[0]["id"] if monitors else 0,
+            "quality": "hd",
+            "fps": QUALITY_PRESETS["hd"]["default_fps"],
+        }
+        state_lock = threading.Lock()
+        last_sent_seq = [0]
+        last_acked_seq = [0]
+        force_keyframe = threading.Event()
+        force_keyframe.set()
+        stop_evt = threading.Event()
+
+        def _resolve_active_monitor(mons: List[Dict[str, Any]], mid: int) -> Dict[str, Any]:
+            for m in mons:
+                if m["id"] == mid:
+                    return m
+            return mons[0] if mons else {"id": 0, "name": "主屏", "x": 0, "y": 0, "w": 1920, "h": 1080}
+
+        def _compute_dirty_rect(
+            prev_im: Image.Image, curr_im: Image.Image
+        ) -> Optional[Tuple[int, int, int, int]]:
+            """
+            0.3ms pure-C downsampled dirty bounding-box detector.
+            Returns (rx, ry, rw, rh) in curr_im coordinates, or None if virtually identical.
+            """
+            w, h = curr_im.size
+            if prev_im.size != (w, h):
+                return (0, 0, w, h)
+            step = 8
+            sw_s = max(16, w // step)
+            sh_s = max(16, h // step)
+            s_prev = prev_im.resize((sw_s, sh_s), Image.Resampling.NEAREST)
+            s_curr = curr_im.resize((sw_s, sh_s), Image.Resampling.NEAREST)
+            bb = ImageChops.difference(s_prev, s_curr).convert("L").point(_DIRTY_DIFF_LUT).getbbox()
+            if not bb:
+                # Subtle sub-8px change (e.g. caret blink): check 2x coarser full-res diff bbox
+                bb_full = ImageChops.difference(prev_im, curr_im).convert("L").point(_DIRTY_DIFF_LUT).getbbox()
+                if not bb_full:
+                    return None
+                x1, y1, x2, y2 = bb_full
+            else:
+                scale_x = w / float(sw_s)
+                scale_y = h / float(sh_s)
+                x1 = int(bb[0] * scale_x)
+                y1 = int(bb[1] * scale_y)
+                x2 = int(bb[2] * scale_x + scale_x)
+                y2 = int(bb[3] * scale_y + scale_y)
+
+            pad = 16
+            rx1 = max(0, (x1 - pad) & ~1)
+            ry1 = max(0, (y1 - pad) & ~1)
+            rx2 = min(w, ((x2 + pad + 1) & ~1))
+            ry2 = min(h, ((y2 + pad + 1) & ~1))
+            rw = max(2, rx2 - rx1)
+            rh = max(2, ry2 - ry1)
+            return (rx1, ry1, rw, rh)
+
+        shared_mons_lock = threading.Lock()
+        shared_mons = [list_host_monitors()]
+
+        def _get_cached_monitors() -> List[Dict[str, Any]]:
+            with shared_mons_lock:
+                return list(shared_mons[0])
+
+        def _capture_loop():
+            win_grabber = _Win32DibCapturer() if (sys.platform == "win32" and user32 and gdi32) else None
+            prev_sig: Optional[Tuple[int, int, int]] = None
+            prev_full_im: Optional[Image.Image] = None
+            last_push_time = 0.0
+            last_keyframe_time = 0.0
+            local_mons = _get_cached_monitors()
+            last_mon_refresh = time.time()
+
+            try:
+                active_mon = _resolve_active_monitor(local_mons, session_cfg["monitor_id"])
+                ws.send_json(
+                    {
+                        "type": "hello",
+                        "monitors": local_mons,
+                        "active_monitor": active_mon["id"],
+                        "screen_w": active_mon["w"],
+                        "screen_h": active_mon["h"],
+                        "quality": session_cfg["quality"],
+                    }
+                )
+
+                while not stop_evt.is_set() and not ws.closed:
+                    if not self.db.get_settings().get("remote_control_enabled", True):
+                        ws.send_json({"type": "error", "message": "宿主机已关闭远程控制"})
+                        break
+
+                    t_loop = time.perf_counter()
+                    now = time.time()
+                    if now - last_mon_refresh > 4.0:
+                        local_mons = list_host_monitors()
+                        with shared_mons_lock:
+                            shared_mons[0] = local_mons
+                        last_mon_refresh = now
+
+                    with state_lock:
+                        q_name = session_cfg["quality"]
+                        target_fps = max(5, min(60, int(session_cfg["fps"])))
+                        mon_id = session_cfg["monitor_id"]
+                        in_flight = (last_sent_seq[0] - last_acked_seq[0]) & 0xFFFF
+
+                    preset = QUALITY_PRESETS.get(q_name, QUALITY_PRESETS["hd"])
+                    frame_interval = 1.0 / float(target_fps)
+
+                    # Windowed flow control: allow up to 6 frames in flight so high-RTT WAN/5G links keep streaming smoothly
+                    if in_flight >= 6 and (now - last_push_time) < 0.45:
+                        stop_evt.wait(0.008)
+                        continue
+
+                    active_mon = _resolve_active_monitor(local_mons, mon_id)
+                    sw, sh = max(1, active_mon["w"]), max(1, active_mon["h"])
+                    max_w = preset["max_width"]
+                    if sw > max_w:
+                        scale = max_w / float(sw)
+                        tw = max(64, int(round(sw * scale)) & ~1)
+                        th = max(64, int(round(sh * scale)) & ~1)
+                    else:
+                        tw, th = sw, sh
+
+                    need_keyframe = (
+                        force_keyframe.is_set()
+                        or prev_full_im is None
+                        or prev_full_im.size != (tw, th)
+                        or (now - last_keyframe_time >= 4.0)
+                    )
+                    if force_keyframe.is_set():
+                        force_keyframe.clear()
+                        prev_sig = None
+
+                    pil_im: Optional[Image.Image] = None
+                    try:
+                        if win_grabber is not None:
+                            pil_im, prev_sig = win_grabber.grab_frame(
+                                active_mon["x"], active_mon["y"], sw, sh, tw, th, None if need_keyframe else prev_sig
+                            )
+                        else:
+                            raw = ImageGrab.grab(
+                                bbox=(
+                                    active_mon["x"],
+                                    active_mon["y"],
+                                    active_mon["x"] + sw,
+                                    active_mon["y"] + sh,
+                                )
+                            ).convert("RGB")
+                            if (tw, th) != (sw, sh):
+                                raw = raw.resize((tw, th), Image.Resampling.BILINEAR)
+                            sig_val = zlib.adler32(raw.tobytes()[::256])
+                            new_sig = (sig_val, 0, 0)
+                            if need_keyframe or prev_sig is None or new_sig != prev_sig:
+                                pil_im = raw
+                                prev_sig = new_sig
+                    except Exception:
+                        stop_evt.wait(0.12)
+                        continue
+
+                    if pil_im is not None:
+                        ftype = FRAME_TYPE_JPEG
+                        rx, ry, rw, rh = 0, 0, tw, th
+                        encode_im = pil_im
+
+                        if not need_keyframe and prev_full_im is not None:
+                            drect = _compute_dirty_rect(prev_full_im, pil_im)
+                            if drect is None:
+                                encode_im = None
+                            else:
+                                dx, dy, dw, dh = drect
+                                # Send delta patch if dirty area < 58% of total canvas; otherwise send clean full frame
+                                if (dw * dh) < int(tw * th * 0.58):
+                                    ftype = FRAME_TYPE_DIRTY_JPEG
+                                    rx, ry, rw, rh = dx, dy, dw, dh
+                                    encode_im = pil_im.crop((rx, ry, rx + rw, ry + rh))
+
+                        if encode_im is not None:
+                            prev_full_im = pil_im
+                            if ftype == FRAME_TYPE_JPEG:
+                                last_keyframe_time = now
+
+                            buf = io.BytesIO()
+                            encode_im.save(
+                                buf,
+                                format="JPEG",
+                                quality=preset["jpeg_quality"],
+                                subsampling=1 if preset["jpeg_quality"] < 82 else 0,
+                            )
+                            jpeg_bytes = buf.getvalue()
+                            with state_lock:
+                                seq = (last_sent_seq[0] + 1) & 0xFFFF
+                                last_sent_seq[0] = seq
+                            hdr = struct.pack(
+                                "!BBHHHHHHHHH",
+                                FRAME_MAGIC,
+                                ftype,
+                                seq,
+                                min(65535, sw),
+                                min(65535, sh),
+                                min(65535, tw),
+                                min(65535, th),
+                                min(65535, rx),
+                                min(65535, ry),
+                                min(65535, rw),
+                                min(65535, rh),
+                            )
+                            ws.send_binary(hdr + jpeg_bytes)
+                            last_push_time = now
+
+                    elapsed = time.perf_counter() - t_loop
+                    rem = frame_interval - elapsed
+                    if rem > 0.002:
+                        stop_evt.wait(rem)
+            except Exception:
+                pass
+            finally:
+                stop_evt.set()
+                if win_grabber is not None:
+                    win_grabber.close()
+                ws.close()
+
+        cap_thread = threading.Thread(target=_capture_loop, name="LanBridgeRemoteStream", daemon=True)
+        cap_thread.start()
+
+        try:
+            while not stop_evt.is_set() and not ws.closed:
+                opcode, raw = ws.recv_frame()
+                if opcode != 0x1 or not raw:
+                    continue
+                try:
+                    msg = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    continue
+
+                mtype = msg.get("t")
+                if mtype == "ack":
+                    with state_lock:
+                        last_acked_seq[0] = int(msg.get("s", 0)) & 0xFFFF
+                elif mtype == "ping":
+                    ws.send_json({"type": "pong", "ts": msg.get("ts", 0)})
+                elif mtype == "keyframe":
+                    force_keyframe.set()
+                elif mtype == "mouse":
+                    mons = _get_cached_monitors()
+                    with state_lock:
+                        mid = session_cfg["monitor_id"]
+                    mon = _resolve_active_monitor(mons, mid)
+                    self.injector.inject_mouse(mon, msg)
+                elif mtype == "key":
+                    self.injector.inject_key(msg)
+                elif mtype == "text":
+                    self.injector.inject_text(
+                        str(msg.get("v") or ""),
+                        via_clipboard_paste=bool(msg.get("paste", False)),
+                    )
+                elif mtype == "hotkey":
+                    self.injector.inject_hotkey(str(msg.get("id") or ""))
+                elif mtype == "cfg":
+                    mons = list_host_monitors()
+                    with state_lock:
+                        if "monitor" in msg:
+                            session_cfg["monitor_id"] = int(msg["monitor"])
+                        if "quality" in msg and str(msg["quality"]) in QUALITY_PRESETS:
+                            q = str(msg["quality"])
+                            session_cfg["quality"] = q
+                            session_cfg["fps"] = QUALITY_PRESETS[q]["default_fps"]
+                        if "fps" in msg:
+                            session_cfg["fps"] = max(5, min(60, int(msg["fps"])))
+                        mid = session_cfg["monitor_id"]
+                        q_cur = session_cfg["quality"]
+                    force_keyframe.set()
+                    mon = _resolve_active_monitor(mons, mid)
+                    ws.send_json(
+                        {
+                            "type": "hello",
+                            "monitors": mons,
+                            "active_monitor": mon["id"],
+                            "screen_w": mon["w"],
+                            "screen_h": mon["h"],
+                            "quality": q_cur,
+                        }
+                    )
+        except Exception:
+            pass
+        finally:
+            stop_evt.set()
+            ws.close()
+            cap_thread.join(timeout=1.0)
+            with self._sessions_lock:
+                self._active_sessions = max(0, self._active_sessions - 1)
+
+
+def compute_ws_accept_key(sec_ws_key: str) -> str:
+    digest = hashlib.sha1((sec_ws_key.strip() + WS_MAGIC_GUID).encode("ascii")).digest()
+    return base64.b64encode(digest).decode("ascii")

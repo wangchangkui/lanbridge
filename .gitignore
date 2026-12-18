@@ -9,6 +9,8 @@ data/
 build/
 dist/
 release/
+bin/
+rust-rtc/target/
 *.spec
 
 # Python caches & virtual environments

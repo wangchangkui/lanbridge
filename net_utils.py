@@ -1,9 +1,14 @@
 import ipaddress
+import json
+import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
-from typing import Dict, List
+import threading
+import time
+from typing import Any, Dict, List, Optional
 
 
 def _score_ip(ip: str, adapter_name: str = "") -> int:
@@ -179,3 +184,209 @@ def get_lan_addresses() -> List[Dict[str, str]]:
         ranked = [{"ip": "127.0.0.1", "adapter": "Localhost", "score": 0}]
 
     return [{"ip": r["ip"], "adapter": r["adapter"]} for r in ranked]
+
+
+# =============================================================================
+# Cross-Platform Tailscale P2P Mesh Detection & Helper
+# =============================================================================
+
+_TAILSCALE_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+_TS_CACHE_LOCK = threading.Lock()
+_TS_CACHE_DATA: Optional[Dict[str, Any]] = None
+_TS_CACHE_TS: float = 0.0
+_TS_CACHE_TTL = 2.5
+
+
+def is_tailscale_cgnat_ip(ip: str) -> bool:
+    try:
+        return ipaddress.IPv4Address(ip) in _TAILSCALE_CGNAT_NET
+    except Exception:
+        return False
+
+
+def find_tailscale_cli() -> Optional[str]:
+    found = shutil.which("tailscale")
+    if found:
+        return found
+    candidates: List[str] = []
+    if sys.platform == "win32":
+        candidates = [
+            r"C:\Program Files\Tailscale\tailscale.exe",
+            r"C:\Program Files (x86)\Tailscale\tailscale.exe",
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Tailscale", "tailscale.exe"),
+        ]
+    elif sys.platform == "darwin":
+        candidates = [
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+            "/usr/local/bin/tailscale",
+            "/opt/homebrew/bin/tailscale",
+        ]
+    else:
+        candidates = ["/usr/bin/tailscale", "/usr/sbin/tailscale", "/usr/local/bin/tailscale"]
+
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def find_tailscale_gui() -> Optional[str]:
+    if sys.platform == "win32":
+        for p in (
+            r"C:\Program Files\Tailscale\tailscale-ipn.exe",
+            r"C:\Program Files (x86)\Tailscale\tailscale-ipn.exe",
+        ):
+            if os.path.isfile(p):
+                return p
+    elif sys.platform == "darwin":
+        if os.path.isdir("/Applications/Tailscale.app"):
+            return "/Applications/Tailscale.app"
+    return None
+
+
+def launch_tailscale_client() -> bool:
+    """Attempt to launch or wake the local Tailscale desktop client / daemon."""
+    gui = find_tailscale_gui()
+    try:
+        if sys.platform == "win32" and gui:
+            subprocess.Popen([gui], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return True
+        if sys.platform == "darwin" and gui:
+            subprocess.Popen(["open", "-a", gui])
+            return True
+        cli = find_tailscale_cli()
+        if cli and sys.platform == "win32":
+            subprocess.Popen([cli, "up"], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def _probe_tailscale_raw() -> Dict[str, Any]:
+    cli = find_tailscale_cli()
+    gui = find_tailscale_gui()
+    installed = bool(cli or gui)
+
+    # 1. Query `tailscale status --json` when CLI is available
+    if cli:
+        try:
+            raw = subprocess.check_output(
+                [cli, "status", "--json"],
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+            backend_state = str(data.get("BackendState") or "")
+            self_node = data.get("Self") or {}
+            ts_ips = data.get("TailscaleIPs") or self_node.get("TailscaleIPs") or []
+            ipv4 = ""
+            for cand in ts_ips:
+                s = str(cand).strip()
+                if "." in s:
+                    ipv4 = s
+                    break
+
+            dns_name = str(self_node.get("DNSName") or "").strip().rstrip(".")
+            host_name = str(self_node.get("HostName") or "").strip()
+            peers = data.get("Peer") or {}
+            online_peers = sum(
+                1 for p in peers.values() if isinstance(p, dict) and p.get("Online")
+            )
+
+            if backend_state == "Running" and ipv4:
+                return {
+                    "installed": True,
+                    "state": "running",
+                    "ip": ipv4,
+                    "dns_name": dns_name,
+                    "hostname": host_name,
+                    "online_peers": online_peers,
+                }
+            if backend_state in ("NeedsLogin", "NeedsMachineAuth", "NoState"):
+                return {
+                    "installed": True,
+                    "state": "needs_login",
+                    "ip": "",
+                    "dns_name": "",
+                    "hostname": host_name,
+                    "online_peers": 0,
+                }
+            if backend_state == "Stopped":
+                return {
+                    "installed": True,
+                    "state": "stopped",
+                    "ip": "",
+                    "dns_name": "",
+                    "hostname": host_name,
+                    "online_peers": 0,
+                }
+        except Exception:
+            pass
+
+    # 2. Fallback: inspect OS network interfaces (handles macOS App Store sandboxed NetworkExtension utun*)
+    os_ips: List[Dict[str, str]] = []
+    if sys.platform == "win32":
+        os_ips = _get_windows_ipconfig_ips()
+    elif sys.platform == "darwin":
+        os_ips = _get_macos_ips()
+    else:
+        os_ips = _get_linux_ips()
+
+    for item in os_ips:
+        ip = item.get("ip", "")
+        adapter = (item.get("adapter") or "").lower()
+        is_ts_iface = (
+            "tailscale" in adapter
+            or (sys.platform == "darwin" and adapter.startswith("utun") and is_tailscale_cgnat_ip(ip))
+        )
+        if is_ts_iface and is_tailscale_cgnat_ip(ip):
+            return {
+                "installed": True,
+                "state": "running",
+                "ip": ip,
+                "dns_name": "",
+                "hostname": "",
+                "online_peers": 0,
+            }
+
+    return {
+        "installed": installed,
+        "state": "stopped" if installed else "not_installed",
+        "ip": "",
+        "dns_name": "",
+        "hostname": "",
+        "online_peers": 0,
+    }
+
+
+def get_tailscale_info(port: int, force_refresh: bool = False) -> Dict[str, Any]:
+    """
+    Return cached Tailscale status enriched with ready-to-use LanBridge URLs:
+      {
+        "installed": bool,
+        "state": "running" | "needs_login" | "stopped" | "not_installed",
+        "ip": "100.x.y.z" | "",
+        "url": "http://100.x.y.z:8787" | "",
+        "magic_url": "http://host.tailxxxx.ts.net:8787" | "",
+        "dns_name": str,
+        "hostname": str,
+        "online_peers": int,
+      }
+    """
+    global _TS_CACHE_DATA, _TS_CACHE_TS
+    now = time.monotonic()
+    with _TS_CACHE_LOCK:
+        if not force_refresh and _TS_CACHE_DATA is not None and (now - _TS_CACHE_TS) < _TS_CACHE_TTL:
+            base = dict(_TS_CACHE_DATA)
+        else:
+            base = _probe_tailscale_raw()
+            _TS_CACHE_DATA = dict(base)
+            _TS_CACHE_TS = now
+
+    ip = base.get("ip") or ""
+    dns_name = base.get("dns_name") or ""
+    base["url"] = f"http://{ip}:{port}" if ip else ""
+    base["magic_url"] = f"http://{dns_name}:{port}" if dns_name else ""
+    return base

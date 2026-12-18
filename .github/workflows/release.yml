@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release version tag (e.g. v1.6.0)"
+        description: "Release version tag (e.g. v1.7.0)"
         required: true
-        default: "v1.6.0"
+        default: "v1.7.0"
 
 permissions:
   contents: write
@@ -25,6 +25,22 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust-rtc -> target"
+
+      - name: Build native Rust 60FPS WebRTC engine (lanbridge-rtc)
+        shell: pwsh
+        run: |
+          cargo build --release --manifest-path rust-rtc/Cargo.toml
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+          Copy-Item -Force rust-rtc/target/release/lanbridge-rtc.exe bin/lanbridge-rtc.exe
+          Get-Item bin/lanbridge-rtc.exe | Select-Object FullName, Length
 
       - name: Install build dependencies
         run: |
@@ -44,6 +60,37 @@ jobs:
 
       - name: Build Windows release package
         run: python build_release.py --version ${{ steps.meta.outputs.tag }}
+
+      - name: Smoke-test Windows standalone executable & bundled Rust WebRTC engine
+        shell: pwsh
+        run: |
+          $tmpData = Join-Path $env:RUNNER_TEMP "lanbridge-smoke"
+          New-Item -ItemType Directory -Force -Path $tmpData | Out-Null
+          $env:LANBRIDGE_DATA_DIR = $tmpData
+          $proc = Start-Process -FilePath "dist\LanBridge.exe" -ArgumentList "--cli","--port","18787" -PassThru -RedirectStandardOutput "$tmpData\out.log" -RedirectStandardError "$tmpData\err.log"
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 35; $i++) {
+              try {
+                $st = Invoke-RestMethod -Uri "http://127.0.0.1:18787/api/remote/status" -TimeoutSec 2
+                if ($st.webrtc_available -eq $true -and $st.engine -eq "rust-webrtc-h264") {
+                  Write-Host "Verified bundled Rust WebRTC engine: $($st | ConvertTo-Json -Compress)"
+                  $ready = $true
+                  break
+                }
+              } catch {}
+              Start-Sleep -Seconds 1
+            }
+            if (-not $ready) {
+              Write-Host "Windows smoke test failed! stdout/stderr:"
+              Get-Content "$tmpData\out.log" -ErrorAction SilentlyContinue
+              Get-Content "$tmpData\err.log" -ErrorAction SilentlyContinue
+              exit 1
+            }
+          } finally {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            Get-Process LanBridge, lanbridge-rtc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4

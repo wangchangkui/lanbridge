@@ -11,18 +11,18 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-3B82F6?style=flat-square)](./LICENSE)
 
 <p align="center">
-  <b>纯本地局域网运行的跨平台剪贴板实时同步 · 内置 <code>Ctrl+1</code> 截图标注 / 滚轮长截图 / 本地 OCR · GB 级大文件断点续传工作台</b>
+  <b>跨平台剪贴板实时同步 · 60 FPS WebRTC 网页远程桌面操控 · 内置 <code>Ctrl+1</code> 截图标注 / 滚轮长截图 / 本地 OCR · GB 级大文件断点续传</b>
   <br />
-  <sub>在一台主机启动轻量服务，<b>Mac / iPhone / iPad / Android / 其他电脑无需安装客户端</b>，浏览器扫码或输入局域网地址即可高速互通。</sub>
+  <sub>在一台主机启动轻量服务，<b>Mac / iPhone / iPad / Android / 其他电脑无需安装客户端</b>，浏览器扫码或通过 Tailscale 外网 P2P 直连即可高速互通与丝滑远控。</sub>
 </p>
 
 <p align="center">
   <a href="#安装包下载releases"><b>⬇ 下载安装包</b></a> &nbsp;·&nbsp;
   <a href="#界面与功能预览"><b>✨ 界面预览</b></a> &nbsp;·&nbsp;
   <a href="#核心能力矩阵"><b>🚀 核心特性</b></a> &nbsp;·&nbsp;
+  <a href="#网页远程桌面与外网-tailscale-直连"><b>🖥️ 60FPS 远程桌面与外网直连</b></a> &nbsp;·&nbsp;
   <a href="#ctrl1-截图长截图与-ocr-指南"><b>✂️ Ctrl+1 截图与长截图/OCR</b></a> &nbsp;·&nbsp;
-  <a href="#快速开始"><b>⚡ 快速开始</b></a> &nbsp;·&nbsp;
-  <a href="#系统架构"><b>🏗️ 系统架构</b></a>
+  <a href="#快速开始"><b>⚡ 快速开始</b></a>
 </p>
 
 </div>
@@ -67,11 +67,11 @@
 
 | 操作系统 | 芯片架构 | 发布包文件名 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **Windows 10 / 11** | `x86_64` (64 位) | `LanBridge-v1.6.0-win64.zip` | 单文件绿色免安装版，含系统托盘、`Ctrl+1` 截图标注、滚轮长截图与本地 OCR |
-| **macOS (Apple Silicon)** | `arm64` (M1 / M2 / M3 / M4) | `LanBridge-v1.6.0-macos-arm64.dmg` | 原生 Apple Silicon `.dmg` 镜像，拖入 `Applications` 即可使用 |
-| **macOS (Intel)** | `x86_64` | `LanBridge-v1.6.0-macos-x86_64.dmg` | 原生 Intel Mac `.dmg` 安装镜像 |
-| **Linux (桌面 / 服务器)** | `x86_64` (`amd64`) | `LanBridge-v1.6.0-linux-x86_64.tar.gz` | 独立单文件二进制，含桌面 GUI、`--cli` 无头模式与 `install-systemd.sh` |
-| **Linux (ARM64)** | `arm64` (`aarch64`) | `LanBridge-v1.6.0-linux-arm64.tar.gz` | 原生适配树莓派 4/5、香橙派、ARM NAS、ARM 云服务器与虚拟机 |
+| **Windows 10 / 11** | `x86_64` (64 位) | `LanBridge-v1.7.0-win64.zip` | 单文件绿色免安装版，内置 **Rust 60 FPS WebRTC 远控内核**、系统托盘、`Ctrl+1` 截图标注、长截图与本地 OCR |
+| **macOS (Apple Silicon)** | `arm64` (M1 / M2 / M3 / M4) | `LanBridge-v1.7.0-macos-arm64.dmg` | 原生 Apple Silicon `.dmg` 镜像，拖入 `Applications` 即可使用 |
+| **macOS (Intel)** | `x86_64` | `LanBridge-v1.7.0-macos-x86_64.dmg` | 原生 Intel Mac `.dmg` 安装镜像 |
+| **Linux (桌面 / 服务器)** | `x86_64` (`amd64`) | `LanBridge-v1.7.0-linux-x86_64.tar.gz` | 独立单文件二进制，含桌面 GUI、`--cli` 无头模式与 `install-systemd.sh` |
+| **Linux (ARM64)** | `arm64` (`aarch64`) | `LanBridge-v1.7.0-linux-arm64.tar.gz` | 原生适配树莓派 4/5、香橙派、ARM NAS、ARM 云服务器与虚拟机 |
 
 ---
 
@@ -79,12 +79,27 @@
 
 | 模块 | 关键技术与体验亮点 |
 | :--- | :--- |
+| **🖥️ 60 FPS WebRTC 网页远控** | 内置原生 **Rust `lanbridge-rtc` 硬件加速内核**（GPU `DXGI Desktop Duplication` + D3D11 `VideoProcessorBlt` 硬件色彩缩放 + Media Foundation 低延迟零 B 帧 `H.264` + 单端口 UDP WebRTC `:18788`），2K 屏单帧捕获+编码仅 **~3 ms**，稳定跑满 **60 FPS** 且带宽降低约 28 倍；深度适配 **iPad / iPhone**（虚拟触控板加速度指针、双指无级缩放与滚轮、中文软键盘直输、沉浸全屏与多显示器秒切），无人连接时 **0% CPU/GPU 占用**；若极端网络屏蔽 UDP 自动 4 秒无感回退至脏矩形 WebSocket 兼容流。 |
+| **🌐 Tailscale 外网 P2P 直连** | 自动探测本机 Tailscale 虚拟组网状态并在桌面面板与网页扫码窗同步展示 `100.x.y.z:8787` 外网直连二维码（未安装时支持桌面面板一键引导安装）；去除国内阻塞的 Google STUN，使外网 5G / 异地 Wi-Fi 也能通过 WireGuard 端到端加密隧道直连 60 FPS 远控与传文件。 |
 | **🔄 双向剪贴板同步** | **Windows**（原生监听 `Ctrl+C` 文字、截图、PixPin/Snipaste 延迟渲染、资源管理器单图文件）、**macOS**（`NSPasteboard` 监听 `Cmd+C` 文字与 PNG/TIFF）、**Linux**（自动适配 Wayland `wl-clipboard` 与 X11 `xclip`/`xsel`）；网页端粘贴自动防循环写回宿主机，SQLite 本地持久化近 **100 条**记录（置顶项永久保留）。 |
 | **✂️ `Ctrl+1` 截图标注** | 系统级零 CPU 占用热键；DWM 真实窗口边界快速吸附 + 4x 放大镜色值取样；2x 超采样抗锯齿矢量绘制（矩形/椭圆三种填充、流线箭头、铅笔、自动递增序号、联动马赛克、描边文字）；双击或按 `Enter` **同时写入本机剪贴板并推送至局域网网页端**。 |
 | **↕️ 滚轮实时长截图** | **完全跟随用户鼠标滚轮节奏**（不抢鼠标指针、不强制自动滚屏）；`70ms` 高频帧追踪 + 活动列自动隔离（无视左右静态侧边栏与滚动条干扰），智能识别并保留顶部固定导航与底部固定输入框（绝不重复拼接头尾）；采用 Win32 `WDA_EXCLUDEFROMCAPTURE` 使选区框与悬浮面板在系统截图中自动隐身。 |
 | **🔍 本地双引擎 OCR** | 框选任意区域一键提取中英文文本，按视觉行基线自动还原多列排版；源码环境优先调用高精度 `RapidOCR`（PaddleOCR ONNX），单文件便携版自动无缝回退至 Windows 10/11 原生 `Windows.Media.Ocr` 零依赖引擎；支持弹窗内直接编辑、导出 `.txt` 与一键复制同步多端。 |
 | **📦 大文件断点续传** | 桌面端 `1 MB × 3 并发`、移动端 `512 KB × 2 并发` 标准 `FormData` 分片流 + 服务端状态双保险核对（深度兼容 iOS Safari 大文件传输）；断网/刷新后重选同一文件自动跳过已传分片；上传完成**直接以原文件名存入本机接收目录**（免二次手动下载），支持 HTTP `Range (206)` 续传下载与多文件 `.zip` 打包下载。 |
 | **🛡️ 纯离线 & 常驻体验** | **100% 纯局域网通信**：零云端中转、零外部 CDN 依赖（内置纯本地 SVG 二维码引擎）；SSE 实时推送 + 心跳看门狗断线自愈重连；原生系统托盘驻留与跨平台开机静默自启（Windows 注册表 `--silent` / macOS `LaunchAgents` / Linux XDG & `systemd`）。 |
+
+---
+
+## 网页远程桌面与外网 Tailscale 直连
+
+1. **PIN 码安全验证与随时开关**
+   - 桌面主界面直观展示当前 **4 位远控 PIN 码**（支持一键随机刷新）；可在「设置」面板随时关闭「允许开启网页远程控制」或自定义 PIN，关闭或改密瞬间自动切断所有在连会话。
+2. **iPad / iPhone 触屏人体工学操控**
+   - **双指针模式**：支持 **「触控板」**（单指滑动驱动带速度曲线的虚拟光标，精准点按细小窗口按钮）与 **「直点」**（点哪即哪，长按触发右键）。
+   - **多指手势与拇指底座**：双指上下滑动触发平滑鼠标滚轮，双指捏合支持 `100%–400%` 画面放大平移；底部配备 `≥44pt` 大尺寸拇指操控栏（`左键`、`右键`、`按住拖拽`、`滚轮 ▲/▼`、`中文直输抽屉` 与 `Win+D / Alt+Tab / 任务管理器 / 锁屏` 快捷指令条）。
+3. **异地 / 5G 外网 P2P 直连**
+   - 电脑与手机/iPad 登录同一 [Tailscale](https://tailscale.com/download) 账号后，LanBridge 主界面会自动亮起 **`外网直连 (P2P 已连通)`** 地址，异地 4G/5G 无需公网 IP 或云服务器中转即可直接打开网页远控与传大文件。
+   - *提示：若 Windows 开启了代理工具的 TUN 虚拟网卡模式，请将 `tailscaled.exe` 与 `100.64.0.0/10` 加入代理直连白名单（Bypass），避免 P2P UDP 流量绕行海外代理。*
 
 ---
 
@@ -124,27 +139,30 @@
 flowchart LR
     subgraph Host["宿主机 (Windows / macOS / Linux)"]
         direction TB
+        RTC["Rust 60FPS WebRTC 内核 (lanbridge-rtc)\nDXGI GPU 捕获 · D3D11 NV12 · H.264 硬编 · UDP :18788"]
         HK["Ctrl+1 截图工作台\n窗口吸附 · 2x标注 · 滚轮长截图 · 本地OCR"]
         CW["系统剪贴板监听器\nWin32 / NSPasteboard / Wayland & X11"]
-        FLASK["LanBridge 本地引擎 (:8787)\nFlask Threaded + SSE 实时总线"]
+        FLASK["LanBridge 本地引擎 (:8787)\nFlask + SSE 实时总线 + PIN 鉴权 + WS 兼容流"]
         UM["分片断点续传管理器\n流式校验合并 · 原文件名直存本地目录"]
-        DB[("SQLite WAL\n近100条剪贴板 + 置顶 + 配置")]
+        DB[("SQLite WAL\n近100条剪贴板 + 置顶 + PIN 配置")]
 
         HK -->|截图 / 长截图 / OCR文本| CW
         HK -->|实时广播| FLASK
         CW <-->|双向防循环同步| FLASK
+        FLASK <-->|SDP 鉴权握手| RTC
         FLASK <--> DB
         FLASK <--> UM
     end
 
-    subgraph Clients["同一局域网任意设备 (零客户端安装)"]
+    subgraph Clients["局域网 / Tailscale 外网任意设备 (零客户端安装)"]
         direction TB
-        MAC["macOS Safari / Chrome\nCmd+V 直接发送文字或图片"]
-        IOS["iPhone / iPad Safari\n扫码秒连 · 512KB 稳定分片传大文件"]
+        MAC["macOS Safari / Chrome\nCmd+V 同步剪贴板 · 60FPS 远程桌面"]
+        IOS["iPhone / iPad Safari\n虚拟触控板远控 · 512KB 稳定分片传大文件"]
         AND["Android / 平板 / 其他电脑\n25%~600% 看图缩放 · Range 断点下载"]
     end
 
-    FLASK <==>|"纯局域网 HTTP + SSE 实时流\n(零云端 · 零外网依赖)"| Clients
+    FLASK <==>|"局域网 / Tailscale P2P\nHTTP + SSE (:8787)"| Clients
+    RTC <==>|"60FPS H.264 视频流 + 双 DataChannel\n纯 P2P UDP (:18788)"| Clients
 ```
 
 ---
@@ -152,12 +170,12 @@ flowchart LR
 ## 快速开始
 
 ### 方式一：Windows 免安装版（开箱即用）
-1. 下载 [`LanBridge-v1.6.0-win64.zip`](https://github.com/wangchangkui/lanbridge/releases/latest) 并解压。
-2. 双击 `LanBridge.exe` 启动，主面板即显示局域网访问地址（如 `http://192.168.x.x:8787`），在 Mac / 手机浏览器打开该地址即可互传剪贴板与大文件；随时按下 **`Ctrl+1`** 即可截图标注、滚轮长截图或 OCR 识字。
-3. 如局域网内其他设备首次无法连入，右键压缩包内的 `放行防火墙8787端口` 脚本选择「以管理员身份运行」即可一键放行。
+1. 下载 [`LanBridge-v1.7.0-win64.zip`](https://github.com/wangchangkui/lanbridge/releases/latest) 并解压。
+2. 双击 `LanBridge.exe` 启动，主面板即显示局域网访问地址（如 `http://192.168.x.x:8787`）、外网 Tailscale 地址与远控 PIN 码；在 Mac / iPad / 手机浏览器打开即可同步剪贴板、传大文件或开启 **60 FPS WebRTC 远程桌面**；随时按下 **`Ctrl+1`** 即可截图标注、滚轮长截图或 OCR 识字。
+3. 如局域网内其他设备首次无法连入，右键压缩包内的 `放行防火墙8787端口` 脚本选择「以管理员身份运行」即可一键放行 `TCP 8787` 与 `UDP 18788`。
 
 ### 方式二：macOS 安装镜像（Apple Silicon `arm64` / Intel `x86_64`）
-1. 根据芯片架构下载 [`LanBridge-v1.6.0-macos-arm64.dmg`](https://github.com/wangchangkui/lanbridge/releases/latest)（M1–M4）或 [`LanBridge-v1.6.0-macos-x86_64.dmg`](https://github.com/wangchangkui/lanbridge/releases/latest)（Intel）。
+1. 根据芯片架构下载 [`LanBridge-v1.7.0-macos-arm64.dmg`](https://github.com/wangchangkui/lanbridge/releases/latest)（M1–M4）或 [`LanBridge-v1.7.0-macos-x86_64.dmg`](https://github.com/wangchangkui/lanbridge/releases/latest)（Intel）。
 2. 双击挂载后将 `LanBridge.app` 拖入 `Applications`（应用程序）文件夹。
 3. **首次打开放行提示**：因开源项目未使用苹果付费商业公证证书，首次启动如提示“无法验证开发者 / 已损坏”，在终端执行一行命令即可永久放行：
    ```bash
@@ -167,7 +185,7 @@ flowchart LR
 ### 方式三：Linux 独立二进制（`x86_64` / `ARM64`）
 1. 下载对应架构压缩包并解压运行：
    ```bash
-   tar -xzf LanBridge-v1.6.0-linux-x86_64.tar.gz   # 树莓派 / ARM 服务器请使用 linux-arm64
+   tar -xzf LanBridge-v1.7.0-linux-x86_64.tar.gz   # 树莓派 / ARM 服务器请使用 linux-arm64
    cd LanBridge
    chmod +x ./LanBridge
    ./LanBridge --cli          # 无桌面服务器 / SSH 终端模式
@@ -212,13 +230,13 @@ python launcher.py --cli --port 8787
 
 ```bash
 pip install -r requirements-build.txt
-python build_release.py --version v1.6.0
+python build_release.py --version v1.7.0
 ```
 
-* **Windows** 产出：`release/LanBridge-v1.6.0-win64.zip`
-* **macOS** 产出：`release/LanBridge-v1.6.0-macos-arm64.dmg` / `release/LanBridge-v1.6.0-macos-x86_64.dmg`
-* **Linux** 产出：`release/LanBridge-v1.6.0-linux-x86_64.tar.gz` / `release/LanBridge-v1.6.0-linux-arm64.tar.gz`
-* 向 GitHub 推送 `v*` 标签（如 `git push origin v1.6.0`）时，GitHub Actions（[`.github/workflows/release.yml`](./.github/workflows/release.yml)）将自动并行构建 **五大平台安装包 + `SHA256SUMS.txt`** 并执行实跑冒烟测试后发布至 GitHub Releases。
+* **Windows** 产出：`release/LanBridge-v1.7.0-win64.zip`（自动编译并内嵌 `rust-rtc` 60 FPS WebRTC 引擎）
+* **macOS** 产出：`release/LanBridge-v1.7.0-macos-arm64.dmg` / `release/LanBridge-v1.7.0-macos-x86_64.dmg`
+* **Linux** 产出：`release/LanBridge-v1.7.0-linux-x86_64.tar.gz` / `release/LanBridge-v1.7.0-linux-arm64.tar.gz`
+* 向 GitHub 推送 `v*` 标签（如 `git push origin v1.7.0`）时，GitHub Actions（[`.github/workflows/release.yml`](./.github/workflows/release.yml)）将自动并行构建 **五大平台安装包 + `SHA256SUMS.txt`** 并执行实跑冒烟测试后发布至 GitHub Releases。
 
 ---
 
@@ -226,19 +244,21 @@ python build_release.py --version v1.6.0
 
 ```text
 lanbridge/
-├── launcher.py            # 极简双视图桌面控制面板、开机自启、托盘与热键调度入口
+├── launcher.py            # 极简双视图桌面控制面板、Tailscale 引导、PIN 管理、托盘与热键入口
+├── remote_control.py      # 远程桌面 PIN/HMAC 鉴权、Rust WebRTC 守护桥接与跨平台脏矩形兼容流
+├── rust-rtc/              # 原生 Rust 60 FPS WebRTC 内核 (DXGI + D3D11 NV12 + MF H.264 + UDP Mux)
 ├── screenshot_tool.py     # Ctrl+1 全局热键、多屏捕获、DWM 窗口吸附与 2x 抗锯齿标注工作台
 ├── long_screenshot.py     # 鼠标滚轮驱动高频长截图去重拼接引擎与隐身悬浮预览面板
 ├── ocr_tool.py            # 本地双引擎 OCR 文字识别（RapidOCR + WinRT 零依赖回退）与结果弹窗
 ├── tray.py                # Windows 原生系统托盘图标与右键菜单
-├── app.py                 # Flask Web 服务、SSE 实时推送、HTTP Range 下载与 REST API
+├── app.py                 # Flask Web 服务、SSE 实时推送、WebRTC 信令与 HTTP Range 下载 API
 ├── clipboard_watcher.py   # Windows / macOS / Linux 跨平台剪贴板监听与防循环写回
 ├── upload_manager.py      # 自适应分片断点续传、流式合并与原文件名自动落盘引擎
-├── db.py                  # SQLite WAL 持久化（剪贴板近 100 条、置顶保留、文件与配置）
-├── net_utils.py           # Windows / macOS / Linux 物理网卡 IPv4 智能排序识别
+├── db.py                  # SQLite WAL 持久化（剪贴板近 100 条、置顶保留、文件与远控 PIN 配置）
+├── net_utils.py           # 跨平台物理网卡 IPv4 智能排序与 Tailscale P2P 网状网络状态探测
 ├── paths.py               # 源码模式与 PyInstaller 打包模式跨平台目录隔离
-├── templates/index.html   # 响应式双栏 Web 工作台页面
-├── static/                # 样式系统、纯本地 SVG 二维码、分片上传与看图无级缩放器脚本
+├── templates/index.html   # 响应式双栏工作台与暗色沉浸式远程桌面舞台
+├── static/                # 样式系统、60FPS WebRTC 触控远控客户端、本地二维码与分片上传脚本
 ├── docs/images/           # README 矢量横幅与高清界面展示图集
 ├── build_release.py       # Windows (.zip) / macOS (.dmg) / Linux (.tar.gz) 自动化构建脚本
 ├── Dockerfile             # 容器化部署镜像构建文件

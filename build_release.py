@@ -36,6 +36,15 @@ def build_windows(version: str, release_dir: str, dist_dir: str):
     from tray import ensure_tray_icon_file
 
     ico_path = ensure_tray_icon_file(os.path.join(ROOT_DIR, "static", "lanbridge.ico"))
+    rtc_bin = os.path.join(ROOT_DIR, "bin", "lanbridge-rtc.exe")
+    cargo_manifest = os.path.join(ROOT_DIR, "rust-rtc", "Cargo.toml")
+    if not os.path.isfile(rtc_bin) and os.path.isfile(cargo_manifest) and shutil.which("cargo"):
+        print("Building native Rust 60FPS WebRTC engine (lanbridge-rtc)...")
+        subprocess.check_call(["cargo", "build", "--release", "--manifest-path", cargo_manifest], cwd=ROOT_DIR)
+        built_rtc = os.path.join(ROOT_DIR, "rust-rtc", "target", "release", "lanbridge-rtc.exe")
+        if os.path.isfile(built_rtc):
+            os.makedirs(os.path.dirname(rtc_bin), exist_ok=True)
+            shutil.copy2(built_rtc, rtc_bin)
 
     cmd = [
         sys.executable,
@@ -53,6 +62,10 @@ def build_windows(version: str, release_dir: str, dist_dir: str):
         f"{os.path.join(ROOT_DIR, 'templates')}{os.pathsep}templates",
         "--add-data",
         f"{os.path.join(ROOT_DIR, 'static')}{os.pathsep}static",
+    ]
+    if os.path.isfile(rtc_bin):
+        cmd.extend(["--add-binary", f"{rtc_bin}{os.pathsep}bin"])
+    cmd.extend([
         "--hidden-import",
         "win32timezone",
         "--exclude-module",
@@ -70,7 +83,7 @@ def build_windows(version: str, release_dir: str, dist_dir: str):
         "--exclude-module",
         "scipy",
         os.path.join(ROOT_DIR, "launcher.py"),
-    ]
+    ])
     print("Running PyInstaller (Windows):", " ".join(cmd))
     subprocess.check_call(cmd, cwd=ROOT_DIR)
 
@@ -84,15 +97,16 @@ def build_windows(version: str, release_dir: str, dist_dir: str):
     quick_start = (
         f"LanBridge {version} (Windows 免安装便携版)\r\n"
         "==========================================\r\n\r\n"
-        "1. 双击 LanBridge.exe 即可启动服务（无需安装 Python）。\r\n"
-        "2. 弹窗中会显示局域网访问地址（例如 http://192.168.x.x:8787），\r\n"
-        "   在 Mac / iPhone / 其他设备浏览器打开该地址即可同步剪贴板与传输大文件。\r\n"
+        "1. 双击 LanBridge.exe 即可启动服务（无需安装 Python，内置 Rust 60FPS WebRTC 硬件加速内核）。\r\n"
+        "2. 弹窗中会显示局域网访问地址（如 http://192.168.x.x:8787）、外网 Tailscale 直连地址与远程控制 PIN 码：\r\n"
+        "   在 Mac / iPad / iPhone / 其他设备浏览器打开该地址，即可实时同步剪贴板、断点续传大文件，\r\n"
+        "   或输入 PIN 码一键开启 60 FPS WebRTC 网页远程桌面操控（支持虚拟触控板、双指缩放滚轮与中文直输）。\r\n"
         "3. 按 Ctrl+1 可随时触发快捷截图（支持窗口自动吸附、形状/箭头/铅笔/序号/马赛克标注、\r\n"
         "   鼠标滚轮长截图拼接与 OCR 文字识别），完成后自动复制到系统剪贴板并同步到网页端。\r\n"
         "4. 关闭主窗口会自动隐藏到右下角系统托盘继续在后台运行；\r\n"
         "   右键托盘图标可选择「打开」或「退出」。\r\n"
         "5. 上传的文件默认自动保存在本机 Downloads\\LanBridge 目录（可在面板随时更改目录）。\r\n"
-        "6. 如其他设备首次无法访问，请右键「放行防火墙8787端口」脚本选择以管理员身份运行。\r\n"
+        "6. 如其他设备首次无法访问或 WebRTC 被防火墙拦截，请右键「放行防火墙8787端口」脚本选择以管理员身份运行（自动放行 TCP 8787 与 UDP 18788）。\r\n"
     )
 
     fw_script = os.path.join(ROOT_DIR, "放行防火墙8787端口(如Mac连不上请右键管理员运行).bat")
@@ -376,7 +390,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Build standalone Windows / macOS (.dmg) / Linux release for LanBridge"
     )
-    parser.add_argument("--version", default="v1.6.0", help="Release version tag, e.g. v1.6.0")
+    parser.add_argument("--version", default="v1.7.0", help="Release version tag, e.g. v1.7.0")
     args = parser.parse_args()
     version = args.version.strip()
 

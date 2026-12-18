@@ -1,4 +1,5 @@
 import os
+import secrets
 import sqlite3
 import threading
 import time
@@ -106,6 +107,14 @@ class Database:
                 "INSERT OR IGNORE INTO settings(key, value) VALUES ('screenshot_hotkey_enabled', '1')"
             )
             conn.execute(
+                "INSERT OR IGNORE INTO settings(key, value) VALUES ('remote_control_enabled', '1')"
+            )
+            default_pin = f"{secrets.randbelow(9000) + 1000}"
+            conn.execute(
+                "INSERT OR IGNORE INTO settings(key, value) VALUES ('remote_pin', ?)",
+                (default_pin,),
+            )
+            conn.execute(
                 "INSERT OR IGNORE INTO settings(key, value) VALUES ('save_dir', ?)",
                 (default_save_dir,),
             )
@@ -135,15 +144,33 @@ class Database:
             conn.commit()
         return cleaned
 
+    def get_remote_pin(self) -> str:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'remote_pin'").fetchone()
+            return (row["value"] if row and row["value"] else "").strip()
+
+    def set_remote_pin(self, new_pin: str) -> str:
+        cleaned = (new_pin or "").strip()[:24]
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES ('remote_pin', ?)",
+                (cleaned,),
+            )
+            conn.commit()
+        return cleaned
+
     def get_settings(self) -> Dict[str, Any]:
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT key, value FROM settings").fetchall()
             raw = {r["key"]: r["value"] for r in rows}
             save_dir = (raw.get("save_dir") or "").strip() or get_default_save_dir()
+            pin_val = (raw.get("remote_pin") or "").strip()
             return {
                 "auto_sync_to_windows": raw.get("auto_sync_to_windows", "1") == "1",
                 "watcher_enabled": raw.get("watcher_enabled", "1") == "1",
                 "screenshot_hotkey_enabled": raw.get("screenshot_hotkey_enabled", "1") == "1",
+                "remote_control_enabled": raw.get("remote_control_enabled", "1") == "1",
+                "remote_pin_required": bool(pin_val),
                 "save_dir": save_dir,
             }
 

@@ -35,6 +35,7 @@
 
     tabClipboard: document.getElementById("tabClipboard"),
     tabFiles: document.getElementById("tabFiles"),
+    tabRemote: document.getElementById("tabRemote"),
     mobileClipCount: document.getElementById("mobileClipCount"),
     mobileFileCount: document.getElementById("mobileFileCount"),
     clipboardPane: document.getElementById("clipboardPane"),
@@ -72,6 +73,7 @@
     closeQrModalBtn: document.getElementById("closeQrModalBtn"),
     qrBox: document.getElementById("qrBox"),
     urlOptionsList: document.getElementById("urlOptionsList"),
+    tailscaleModalBox: document.getElementById("tailscaleModalBox"),
 
     lightboxModal: document.getElementById("lightboxModal"),
     lightboxTitle: document.getElementById("lightboxTitle"),
@@ -110,6 +112,7 @@
       setTimeout(() => node.remove(), 200);
     }, 2800);
   }
+  window.LanBridgeToast = toast;
 
   // Plain-HTTP LAN-safe clipboard copy helper (works on http://192.168.x.x without HTTPS!)
   async function copyToBrowserClipboard(text) {
@@ -247,12 +250,30 @@
     return "Win";
   }
 
+  function isTailscaleHost(hostname) {
+    const h = String(hostname || "").toLowerCase();
+    if (h.endsWith(".ts.net")) return true;
+    const m = h.match(/^100\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/);
+    if (!m) return false;
+    const second = Number(m[1]);
+    return second >= 64 && second <= 127;
+  }
+
+  function activeSyncLabel() {
+    return isTailscaleHost(window.location.hostname) ? "P2P 外网直连中" : "实时同步中";
+  }
+
   async function loadInfo() {
     try {
       const info = await apiJson("/api/info");
       state.info = info;
-      state.activeUrl = info.primary_url;
-      el.lanUrlText.textContent = info.primary_url;
+      const viaTs = isTailscaleHost(window.location.hostname);
+      const displayUrl = viaTs ? window.location.origin : info.primary_url;
+      state.activeUrl = displayUrl;
+      el.lanUrlText.textContent = displayUrl;
+      if (!el.liveStatus.classList.contains("disconnected")) {
+        el.liveStatusText.textContent = activeSyncLabel();
+      }
       const hostFilterBtn = document.querySelector('.filter-pill[data-filter="windows"]');
       if (hostFilterBtn) {
         hostFilterBtn.textContent = info.platform === "darwin" ? "Mac 本机" : info.platform && info.platform.startsWith("linux") ? "Linux 本机" : "Windows";
@@ -983,6 +1004,7 @@
   function renderQrModal() {
     if (!state.info) return;
     const urls = state.info.urls || [];
+    const ts = state.info.tailscale || {};
     if (!state.activeUrl && urls.length) state.activeUrl = urls[0].url;
 
     el.qrBox.innerHTML = window.LanQRCode ? window.LanQRCode.toSVG(state.activeUrl) : "";
@@ -992,18 +1014,91 @@
           <button type="button" class="url-option ${u.url === state.activeUrl ? "active" : ""}" data-select-url="${escapeHtml(u.url)}">
             <div>
               <div class="url-option-main">${escapeHtml(u.url)}</div>
-              <div class="url-option-sub">${escapeHtml(u.adapter)}</div>
+              <div class="url-option-sub">局域网 · ${escapeHtml(u.adapter)}</div>
             </div>
             <span style="font-size:12px;font-weight:600;color:var(--color-primary);">点击复制</span>
           </button>
         `
       )
       .join("");
+
+    if (!el.tailscaleModalBox) return;
+
+    if (ts.state === "running" && ts.url) {
+      const tsUrls = [{ url: ts.url, sub: "Tailscale P2P 异地直连 IP" }];
+      if (ts.magic_url) {
+        tsUrls.push({ url: ts.magic_url, sub: "Tailscale MagicDNS 域名" });
+      }
+      el.tailscaleModalBox.innerHTML = `
+        <div class="ts-section-hdr">
+          <span class="ts-section-title">外网异地直连 (Tailscale)</span>
+          <span class="ts-badge ok">P2P 已连通</span>
+        </div>
+        <div class="url-list">
+          ${tsUrls
+            .map(
+              (tu) => `
+                <button type="button" class="url-option ${tu.url === state.activeUrl ? "active" : ""}" data-select-url="${escapeHtml(tu.url)}">
+                  <div>
+                    <div class="url-option-main">${escapeHtml(tu.url)}</div>
+                    <div class="url-option-sub">${escapeHtml(tu.sub)}</div>
+                  </div>
+                  <span style="font-size:12px;font-weight:600;color:var(--color-primary);">扫码 / 复制</span>
+                </button>
+              `
+            )
+            .join("")}
+        </div>
+      `;
+    } else {
+      const isInstalled = Boolean(ts.installed);
+      const badgeCls = isInstalled ? "warn" : "";
+      const badgeTxt = isInstalled ? "待登录连接" : "未开启";
+      const descTxt = isInstalled
+        ? "检测到宿主机已安装 Tailscale，在电脑与手机端登录同一账号连接后，即可在外网 5G 下 P2P 满速直连。"
+        : "在电脑和手机/iPad 安装免费开源的 Tailscale 登录同一账号，即可生成 100.x.x.x 外网 P2P 直连地址（无需公网 IP，不限速）。";
+      el.tailscaleModalBox.innerHTML = `
+        <div class="ts-section-hdr">
+          <span class="ts-section-title">外网异地直连 (Tailscale P2P)</span>
+          <span class="ts-badge ${badgeCls}">${badgeTxt}</span>
+        </div>
+        <div class="ts-guide-card">
+          <p class="ts-guide-desc">${descTxt}</p>
+          <div class="ts-guide-actions">
+            <a href="https://tailscale.com/download" target="_blank" rel="noopener noreferrer" class="btn btn-primary" style="text-decoration:none;min-height:32px;padding:4px 12px;font-size:12.5px;">下载 Tailscale</a>
+            <button id="refreshTsBtn" type="button" class="btn btn-secondary" style="min-height:32px;padding:4px 12px;font-size:12.5px;">刷新检测</button>
+          </div>
+        </div>
+      `;
+      const refreshBtn = document.getElementById("refreshTsBtn");
+      if (refreshBtn) {
+        refreshBtn.addEventListener("click", async () => {
+          refreshBtn.disabled = true;
+          refreshBtn.textContent = "检测中...";
+          try {
+            const freshTs = await apiJson("/api/tailscale");
+            state.info.tailscale = freshTs;
+            renderQrModal();
+            toast(freshTs.state === "running" ? `已识别外网地址 ${freshTs.url}` : "暂未检测到 Tailscale 在线连接");
+          } catch (_) {
+            refreshBtn.disabled = false;
+            refreshBtn.textContent = "刷新检测";
+          }
+        });
+      }
+    }
   }
 
-  function openQrModal() {
+  async function openQrModal() {
     renderQrModal();
     el.qrModal.hidden = false;
+    try {
+      const freshTs = await apiJson("/api/tailscale");
+      if (state.info) {
+        state.info.tailscale = freshTs;
+        if (!el.qrModal.hidden) renderQrModal();
+      }
+    } catch (_) {}
   }
 
   function closeQrModal() {
@@ -1091,13 +1186,30 @@
   function setMobileTab(tab) {
     state.activeMobileTab = tab;
     const isClip = tab === "clipboard";
-    el.tabClipboard.classList.toggle("active", isClip);
-    el.tabClipboard.setAttribute("aria-selected", String(isClip));
-    el.tabFiles.classList.toggle("active", !isClip);
-    el.tabFiles.setAttribute("aria-selected", String(!isClip));
+    const isFiles = tab === "files";
+    const isRemote = tab === "remote";
 
-    el.clipboardPane.setAttribute("data-mobile-hidden", String(!isClip));
-    el.filesPane.setAttribute("data-mobile-hidden", String(isClip));
+    if (el.tabClipboard) {
+      el.tabClipboard.classList.toggle("active", isClip);
+      el.tabClipboard.setAttribute("aria-selected", String(isClip));
+    }
+    if (el.tabFiles) {
+      el.tabFiles.classList.toggle("active", isFiles);
+      el.tabFiles.setAttribute("aria-selected", String(isFiles));
+    }
+    if (el.tabRemote) {
+      el.tabRemote.classList.toggle("active", isRemote);
+      el.tabRemote.setAttribute("aria-selected", String(isRemote));
+    }
+
+    if (window.LanBridgeRemote) {
+      window.LanBridgeRemote.setActive(isRemote);
+    }
+
+    if (!isRemote) {
+      el.clipboardPane.setAttribute("data-mobile-hidden", String(!isClip));
+      el.filesPane.setAttribute("data-mobile-hidden", String(!isFiles));
+    }
   }
 
   // ==================== Resilient SSE Auto-Reconnect & Catch-up Sync ====================
@@ -1114,7 +1226,7 @@
   function setConnectionUI(isOnline, label) {
     sseState.connected = isOnline;
     el.liveStatus.classList.toggle("disconnected", !isOnline);
-    el.liveStatusText.textContent = label || (isOnline ? "实时同步中" : "已断开，正在重连...");
+    el.liveStatusText.textContent = label || (isOnline ? activeSyncLabel() : "已断开，正在重连...");
   }
 
   async function syncAllAfterReconnect(showToast) {
@@ -1235,6 +1347,19 @@
       sseState.lastActivityAt = Date.now();
       try {
         if (state.info) state.info.settings = JSON.parse(e.data);
+        if (window.LanBridgeRemote && window.LanBridgeRemote.isActive()) {
+          window.LanBridgeRemote.refreshStatus();
+        }
+      } catch (_) {}
+    });
+
+    es.addEventListener("tailscale_updated", (e) => {
+      sseState.lastActivityAt = Date.now();
+      try {
+        if (state.info) {
+          state.info.tailscale = JSON.parse(e.data);
+          if (!el.qrModal.hidden) renderQrModal();
+        }
       } catch (_) {}
     });
   }
@@ -1284,16 +1409,22 @@
       if (e.target === el.qrModal) closeQrModal();
     });
 
-    el.urlOptionsList.addEventListener("click", async (e) => {
+    function handleUrlSelectClick(e) {
       const btn = e.target.closest("[data-select-url]");
       if (!btn) return;
       const url = btn.getAttribute("data-select-url");
       state.activeUrl = url;
       el.lanUrlText.textContent = url;
       renderQrModal();
-      const ok = await copyToBrowserClipboard(url);
-      toast(ok ? `已复制 ${url}` : "已切换二维码地址");
-    });
+      copyToBrowserClipboard(url).then((ok) => {
+        toast(ok ? `已复制 ${url}` : "已切换二维码地址");
+      });
+    }
+
+    el.urlOptionsList.addEventListener("click", handleUrlSelectClick);
+    if (el.tailscaleModalBox) {
+      el.tailscaleModalBox.addEventListener("click", handleUrlSelectClick);
+    }
 
     el.closeLightboxBtn.addEventListener("click", closeLightbox);
     el.lightboxModal.addEventListener("click", (e) => {
@@ -1411,6 +1542,9 @@
     // Mobile tabs
     el.tabClipboard.addEventListener("click", () => setMobileTab("clipboard"));
     el.tabFiles.addEventListener("click", () => setMobileTab("files"));
+    if (el.tabRemote) {
+      el.tabRemote.addEventListener("click", () => setMobileTab("remote"));
+    }
 
     // Composer events
     el.sendClipBtn.addEventListener("click", sendComposer);

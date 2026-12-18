@@ -1,10 +1,14 @@
 import argparse
 import ctypes
+import glob
 import io
 import json
 import logging
 import os
 import plistlib
+import queue
+import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -46,8 +50,8 @@ from flask import jsonify
 from PIL import Image, ImageDraw, ImageTk
 from werkzeug.serving import make_server
 
-from app import create_app, find_available_port
-from net_utils import get_lan_addresses
+from app import create_app, find_available_port, make_lanbridge_request_handler
+from net_utils import get_lan_addresses, get_tailscale_info, launch_tailscale_client
 from paths import get_app_dir, get_default_save_dir, get_resource_dir, is_frozen
 from screenshot_tool import GlobalHotkeyManager, ScreenshotOverlay
 from tray import WindowsSystemTray, ensure_tray_icon_file
@@ -297,7 +301,17 @@ class LanBridgeLauncherApp:
 
     WIN_WIDTH = 448
 
-    def __init__(self, port: int, lan_urls: list, server, watcher, db=None, bus=None, start_silent: bool = False):
+    def __init__(
+        self,
+        port: int,
+        lan_urls: list,
+        server,
+        watcher,
+        db=None,
+        bus=None,
+        remote_mgr=None,
+        start_silent: bool = False,
+    ):
         self.port = port
         self.lan_urls = lan_urls
         self.primary_url = lan_urls[0]["url"] if lan_urls else f"http://127.0.0.1:{port}"
@@ -307,12 +321,16 @@ class LanBridgeLauncherApp:
         self.watcher = watcher
         self.db = db
         self.bus = bus
+        self.remote_mgr = remote_mgr
         self._closing = False
         self._shown_tray_hint = start_silent
         self._is_win = sys.platform == "win32"
         self._is_mac = sys.platform == "darwin"
         self._current_view = "main"
         self._active_screenshot: Optional[ScreenshotOverlay] = None
+        self._ts_info = get_tailscale_info(self.port)
+        self._ts_queue: "queue.Queue[dict]" = queue.Queue()
+        self._ts_guide_win: Optional[tk.Toplevel] = None
         self.hotkey_mgr = GlobalHotkeyManager(on_trigger=self.schedule_screenshot)
 
         ico = ensure_tray_icon_file(ICON_PATH)
@@ -329,6 +347,7 @@ class LanBridgeLauncherApp:
 
         self._build_ui()
         self._show_view("main", center=True)
+        self._start_tailscale_watcher()
 
         self.root.bind("<Escape>", self._on_escape)
 
@@ -422,10 +441,14 @@ class LanBridgeLauncherApp:
                 "watcher_enabled": True,
                 "auto_sync_to_windows": True,
                 "screenshot_hotkey_enabled": True,
+                "remote_control_enabled": True,
             }
         )
         current_save_dir = self.db.get_save_dir() if self.db else get_default_save_dir()
+        current_pin = self.db.get_remote_pin() if self.db else ""
         self.save_dir_var = tk.StringVar(value=current_save_dir)
+        self.remote_pin_var = tk.StringVar(value=current_pin)
+        self.foot_note_var = tk.StringVar(value="")
 
         # -------------------- VIEW 1: MAIN VIEW --------------------
         self.main_frame = tk.Frame(self.root, bg="#F4F6F9", padx=22, pady=18)
@@ -539,6 +562,120 @@ class LanBridgeLauncherApp:
         )
         self.copy_btn.pack(side="right")
 
+        # Quiet 1-line Tailscale WAN P2P Direct Bar (Main View)
+        ts_bar = tk.Frame(
+            self.main_frame,
+            bg="#FFFFFF",
+            highlightbackground="#E2E8F0",
+            highlightthickness=1,
+            padx=14,
+            pady=9,
+        )
+        ts_bar.pack(fill="x", pady=(0, 10))
+
+        tk.Label(
+            ts_bar,
+            text="外网直连",
+            font=(ui_font, 9),
+            bg="#FFFFFF",
+            fg="#64748B",
+        ).pack(side="left", padx=(0, 10))
+
+        self.main_ts_value_lbl = tk.Label(
+            ts_bar,
+            text="",
+            font=(mono_font, 9, "bold"),
+            bg="#FFFFFF",
+            fg="#0F172A",
+            anchor="w",
+        )
+        self.main_ts_value_lbl.pack(side="left", fill="x", expand=True)
+
+        self.main_ts_badge = tk.Label(
+            ts_bar,
+            text="",
+            font=(ui_font, 8, "bold"),
+            bg="#F1F5F9",
+            fg="#64748B",
+            padx=6,
+            pady=1,
+        )
+        self.main_ts_badge.pack(side="left", padx=(0, 8))
+
+        self.main_ts_btn = tk.Button(
+            ts_bar,
+            text="配置",
+            font=(ui_font, 9, "bold"),
+            bg="#FFFFFF",
+            fg="#2563EB",
+            activebackground="#EFF6FF",
+            activeforeground="#1D4ED8",
+            relief="flat",
+            bd=0,
+            padx=6,
+            pady=1,
+            cursor="hand2",
+            command=self._on_main_tailscale_action,
+        )
+        self.main_ts_btn.pack(side="right")
+
+        # Quiet 1-line Remote Control PIN Summary Bar (Main View)
+        pin_bar = tk.Frame(
+            self.main_frame,
+            bg="#FFFFFF",
+            highlightbackground="#E2E8F0",
+            highlightthickness=1,
+            padx=14,
+            pady=9,
+        )
+        pin_bar.pack(fill="x", pady=(0, 10))
+
+        tk.Label(
+            pin_bar,
+            text="远程控制 PIN",
+            font=(ui_font, 9),
+            bg="#FFFFFF",
+            fg="#64748B",
+        ).pack(side="left", padx=(0, 10))
+
+        self.main_pin_value_lbl = tk.Label(
+            pin_bar,
+            text="",
+            font=(mono_font, 12, "bold"),
+            bg="#FFFFFF",
+            fg="#0F172A",
+            anchor="w",
+        )
+        self.main_pin_value_lbl.pack(side="left", fill="x", expand=True)
+
+        self.main_pin_status_badge = tk.Label(
+            pin_bar,
+            text="",
+            font=(ui_font, 8, "bold"),
+            bg="#DCFCE7",
+            fg="#15803D",
+            padx=6,
+            pady=1,
+        )
+        self.main_pin_status_badge.pack(side="left", padx=(0, 8))
+
+        self.main_pin_action_btn = tk.Button(
+            pin_bar,
+            text="刷新",
+            font=(ui_font, 9, "bold"),
+            bg="#FFFFFF",
+            fg="#2563EB",
+            activebackground="#EFF6FF",
+            activeforeground="#1D4ED8",
+            relief="flat",
+            bd=0,
+            padx=6,
+            pady=1,
+            cursor="hand2",
+            command=self._on_main_pin_action,
+        )
+        self.main_pin_action_btn.pack(side="right")
+
         # Quiet 1-line Receive Directory Summary Bar
         dir_bar = tk.Frame(
             self.main_frame,
@@ -600,16 +737,9 @@ class LanBridgeLauncherApp:
         )
         open_web_btn.pack(fill="x", pady=(0, 10))
 
-        if self._is_win:
-            foot_note = "Ctrl+1 快捷截图  ·  关闭窗口自动驻留右下角托盘"
-        elif self._is_mac:
-            foot_note = "关闭窗口后台继续运行  ·  点击 Dock 图标重新唤出"
-        else:
-            foot_note = "命令行无界面运行可添加 --cli 参数"
-
         tk.Label(
             self.main_frame,
-            text=foot_note,
+            textvariable=self.foot_note_var,
             font=(ui_font, 8),
             bg="#F4F6F9",
             fg="#94A3B8",
@@ -713,6 +843,104 @@ class LanBridgeLauncherApp:
             command=self.open_save_dir,
         ).pack(side="right")
 
+        # Settings Section 1b: Unified Web Remote Control Toggle + PIN Card
+        remote_card = tk.Frame(
+            self.settings_frame,
+            bg="#FFFFFF",
+            highlightbackground="#E2E8F0",
+            highlightthickness=1,
+            padx=16,
+            pady=6,
+        )
+        remote_card.pack(fill="x", pady=(0, 12))
+
+        self.remote_ctrl_var = tk.BooleanVar(
+            value=bool(current_settings.get("remote_control_enabled", True))
+        )
+        self._add_toggle_row(
+            remote_card,
+            title="允许开启网页远程控制",
+            subtitle="允许在 iPhone / iPad / Mac 浏览器实时查看并操控本机",
+            variable=self.remote_ctrl_var,
+            command=self.toggle_remote_control,
+            show_divider=True,
+        )
+
+        rc_pin_area = tk.Frame(remote_card, bg="#FFFFFF", pady=8)
+        rc_pin_area.pack(fill="x")
+
+        rc_top = tk.Frame(rc_pin_area, bg="#FFFFFF")
+        rc_top.pack(fill="x", pady=(0, 6))
+
+        tk.Label(
+            rc_top,
+            text="访问 PIN 码",
+            font=(ui_font, 9, "bold"),
+            bg="#FFFFFF",
+            fg="#64748B",
+        ).pack(side="left")
+
+        tk.Label(
+            rc_top,
+            text="留空保存为免密直连",
+            font=(ui_font, 8),
+            bg="#FFFFFF",
+            fg="#94A3B8",
+        ).pack(side="right")
+
+        rc_row = tk.Frame(rc_pin_area, bg="#FFFFFF")
+        rc_row.pack(fill="x")
+
+        self.pin_entry = tk.Entry(
+            rc_row,
+            textvariable=self.remote_pin_var,
+            font=(mono_font, 10, "bold"),
+            bg="#F4F6F9",
+            fg="#0F172A",
+            disabledbackground="#F1F5F9",
+            disabledforeground="#94A3B8",
+            insertbackground="#2563EB",
+            relief="flat",
+            bd=5,
+        )
+        self.pin_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.pin_entry.bind("<Return>", lambda _e: self.save_remote_pin())
+
+        self.rand_pin_btn = tk.Button(
+            rc_row,
+            text="随机",
+            font=(ui_font, 9, "bold"),
+            bg="#E8EDF5",
+            fg="#334155",
+            activebackground="#DCE3EE",
+            disabledforeground="#94A3B8",
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            command=self.randomize_remote_pin,
+        )
+        self.rand_pin_btn.pack(side="left", padx=(0, 6))
+
+        self.save_pin_btn = tk.Button(
+            rc_row,
+            text="保存",
+            font=(ui_font, 9, "bold"),
+            bg="#EFF6FF",
+            fg="#2563EB",
+            activebackground="#DBEAFE",
+            activeforeground="#1D4ED8",
+            disabledforeground="#94A3B8",
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=4,
+            cursor="hand2",
+            command=self.save_remote_pin,
+        )
+        self.save_pin_btn.pack(side="right")
+
         # Settings Section 2: Clean Grouped Toggle List
         toggles_card = tk.Frame(
             self.settings_frame,
@@ -766,6 +994,9 @@ class LanBridgeLauncherApp:
             command=self.toggle_autostart,
             show_divider=False,
         )
+
+        self._refresh_remote_ui_state()
+        self._refresh_tailscale_ui()
 
         if self._is_mac:
             tk.Button(
@@ -821,6 +1052,355 @@ class LanBridgeLauncherApp:
         if show_divider:
             tk.Frame(parent, height=1, bg="#F1F5F9").pack(fill="x")
 
+    # ==================== Tailscale WAN P2P Integration ====================
+
+    def _start_tailscale_watcher(self):
+        def _worker():
+            last_sig = (self._ts_info.get("state"), self._ts_info.get("ip"))
+            while not self._closing:
+                time.sleep(3.5)
+                if self._closing:
+                    break
+                try:
+                    info = get_tailscale_info(self.port, force_refresh=True)
+                    sig = (info.get("state"), info.get("ip"))
+                    if sig != last_sig:
+                        last_sig = sig
+                        self._ts_queue.put(info)
+                        if self.bus:
+                            self.bus.publish("tailscale_updated", info)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_worker, name="LanBridgeTailscaleProbe", daemon=True).start()
+        self.root.after(400, self._poll_tailscale_queue)
+
+    def _poll_tailscale_queue(self):
+        if self._closing:
+            return
+        try:
+            while True:
+                info = self._ts_queue.get_nowait()
+                self._ts_info = info
+                self._refresh_tailscale_ui()
+        except queue.Empty:
+            pass
+        self.root.after(400, self._poll_tailscale_queue)
+
+    def _refresh_tailscale_ui(self):
+        st = self._ts_info.get("state", "not_installed")
+        ts_url = self._ts_info.get("url", "")
+
+        if st == "running" and ts_url:
+            self.main_ts_value_lbl.configure(
+                text=ts_url, font=(self._mono_font, 9, "bold"), fg="#0F172A"
+            )
+            self.main_ts_badge.configure(text=" P2P 已连通 ", bg="#DCFCE7", fg="#15803D")
+            self.main_ts_btn.configure(text="复制", bg="#FFFFFF", fg="#2563EB")
+        elif st in ("stopped", "needs_login"):
+            self.main_ts_value_lbl.configure(
+                text="Tailscale 未连接", font=(self._ui_font, 9), fg="#64748B"
+            )
+            self.main_ts_badge.configure(text=" 待登录 ", bg="#FEF3C7", fg="#B45309")
+            self.main_ts_btn.configure(text="启动", bg="#FFFFFF", fg="#2563EB")
+        else:
+            self.main_ts_value_lbl.configure(
+                text="Tailscale 异地组网", font=(self._ui_font, 9), fg="#64748B"
+            )
+            self.main_ts_badge.configure(text=" 未开启 ", bg="#F1F5F9", fg="#64748B")
+            self.main_ts_btn.configure(text="配置", bg="#FFFFFF", fg="#2563EB")
+
+        if self._ts_guide_win is not None and self._ts_guide_win.winfo_exists():
+            self._update_guide_status_labels()
+
+    def _on_main_tailscale_action(self):
+        st = self._ts_info.get("state", "not_installed")
+        ts_url = self._ts_info.get("url", "")
+        if st == "running" and ts_url:
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(ts_url)
+                self.root.update()
+                self.main_ts_btn.configure(text="已复制", fg="#15803D")
+                self.root.after(1600, self._refresh_tailscale_ui)
+            except Exception:
+                pass
+            return
+
+        if st in ("stopped", "needs_login"):
+            if launch_tailscale_client():
+                self.main_ts_btn.configure(text="启动中...", fg="#64748B")
+                self.root.after(2200, self._manual_refresh_tailscale)
+                return
+
+        self.open_tailscale_guide()
+
+    def _manual_refresh_tailscale(self):
+        self._ts_info = get_tailscale_info(self.port, force_refresh=True)
+        self._refresh_tailscale_ui()
+        if self.bus:
+            self.bus.publish("tailscale_updated", self._ts_info)
+
+    def open_tailscale_guide(self):
+        if self._ts_guide_win is not None and self._ts_guide_win.winfo_exists():
+            self._ts_guide_win.lift()
+            self._ts_guide_win.focus_force()
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("配置外网 P2P 直连 · Tailscale")
+        win.configure(bg="#F4F6F9")
+        win.resizable(False, False)
+        if self._is_win and os.path.isfile(ICON_PATH):
+            try:
+                win.iconbitmap(ICON_PATH)
+            except Exception:
+                pass
+        self._ts_guide_win = win
+
+        box = tk.Frame(win, bg="#F4F6F9", padx=22, pady=18)
+        box.pack(fill="both", expand=True)
+
+        hdr = tk.Frame(box, bg="#F4F6F9")
+        hdr.pack(fill="x", pady=(0, 12))
+
+        tk.Label(
+            hdr,
+            text="Tailscale 异地外网 P2P 直连",
+            font=(self._ui_font, 12, "bold"),
+            bg="#F4F6F9",
+            fg="#0F172A",
+        ).pack(side="left")
+
+        self._guide_badge = tk.Label(
+            hdr,
+            text="",
+            font=(self._ui_font, 8, "bold"),
+            bg="#F1F5F9",
+            fg="#64748B",
+            padx=7,
+            pady=2,
+        )
+        self._guide_badge.pack(side="right")
+
+        steps_card = tk.Frame(
+            box,
+            bg="#FFFFFF",
+            highlightbackground="#E2E8F0",
+            highlightthickness=1,
+            padx=16,
+            pady=14,
+        )
+        steps_card.pack(fill="x", pady=(0, 12))
+
+        steps = [
+            ("1. 本机安装并登录", "在当前电脑安装免费的 Tailscale 客户端并登录账号"),
+            ("2. 手机 / iPad 登录同账号", "在 App Store / 安卓下载 Tailscale，登录同一账号开启开关"),
+            ("3. 外网 5G 满速直连", "组网成功后自动生成 100.x.x.x 地址，外网浏览器直接打开即可控屏传文件"),
+        ]
+        for idx, (st_title, st_desc) in enumerate(steps):
+            tk.Label(
+                steps_card,
+                text=st_title,
+                font=(self._ui_font, 9, "bold"),
+                bg="#FFFFFF",
+                fg="#0F172A",
+                anchor="w",
+            ).pack(fill="x")
+            tk.Label(
+                steps_card,
+                text=st_desc,
+                font=(self._ui_font, 8),
+                bg="#FFFFFF",
+                fg="#64748B",
+                anchor="w",
+            ).pack(fill="x", pady=(1, 8 if idx < 2 else 0))
+
+        self._guide_status_lbl = tk.Label(
+            box,
+            text="",
+            font=(self._ui_font, 9),
+            bg="#F4F6F9",
+            fg="#334155",
+            anchor="w",
+        )
+        self._guide_status_lbl.pack(fill="x", pady=(0, 6))
+
+        self._guide_prog_bg = tk.Frame(box, bg="#E2E8F0", height=6)
+        self._guide_prog_fill = tk.Frame(self._guide_prog_bg, bg="#2563EB", height=6, width=0)
+        self._guide_prog_fill.place(x=0, y=0, relheight=1.0, relwidth=0.0)
+
+        btn_row = tk.Frame(box, bg="#F4F6F9")
+        btn_row.pack(fill="x", pady=(6, 0))
+
+        has_winget = self._is_win and bool(shutil.which("winget"))
+        if has_winget and not self._ts_info.get("installed"):
+            self._winget_btn = tk.Button(
+                btn_row,
+                text="一键安装 Tailscale",
+                font=(self._ui_font, 9, "bold"),
+                bg="#2563EB",
+                fg="#FFFFFF",
+                activebackground="#1D4ED8",
+                activeforeground="#FFFFFF",
+                relief="flat",
+                bd=0,
+                padx=14,
+                pady=7,
+                cursor="hand2",
+                command=self._install_tailscale_via_winget,
+            )
+            self._winget_btn.pack(side="left", padx=(0, 8))
+
+        dl_bg = "#EFF6FF" if (has_winget and not self._ts_info.get("installed")) else "#2563EB"
+        dl_fg = "#2563EB" if (has_winget and not self._ts_info.get("installed")) else "#FFFFFF"
+        tk.Button(
+            btn_row,
+            text="前往官网下载",
+            font=(self._ui_font, 9, "bold"),
+            bg=dl_bg,
+            fg=dl_fg,
+            relief="flat",
+            bd=0,
+            padx=14,
+            pady=7,
+            cursor="hand2",
+            command=lambda: webbrowser.open("https://tailscale.com/download"),
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Button(
+            btn_row,
+            text="刷新检测",
+            font=(self._ui_font, 9, "bold"),
+            bg="#E8EDF5",
+            fg="#334155",
+            activebackground="#DCE3EE",
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=7,
+            cursor="hand2",
+            command=self._manual_refresh_tailscale,
+        ).pack(side="left")
+
+        tk.Button(
+            btn_row,
+            text="关闭",
+            font=(self._ui_font, 9, "bold"),
+            bg="#E8EDF5",
+            fg="#334155",
+            activebackground="#DCE3EE",
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=7,
+            cursor="hand2",
+            command=win.destroy,
+        ).pack(side="right")
+
+        self._update_guide_status_labels()
+        win.update_idletasks()
+        w = max(436, win.winfo_reqwidth())
+        h = win.winfo_reqheight()
+        rx = self.root.winfo_x() + (self.WIN_WIDTH - w) // 2
+        ry = self.root.winfo_y() + 24
+        win.geometry(f"{w}x{h}+{max(0, rx)}+{max(0, ry)}")
+
+    def _update_guide_status_labels(self):
+        if self._ts_guide_win is None or not self._ts_guide_win.winfo_exists():
+            return
+        st = self._ts_info.get("state", "not_installed")
+        ts_url = self._ts_info.get("url", "")
+        if st == "running" and ts_url:
+            self._guide_badge.configure(text=" ✓ P2P 已连通 ", bg="#DCFCE7", fg="#15803D")
+            self._guide_status_lbl.configure(
+                text=f"外网直连地址已就绪：{ts_url}", fg="#15803D"
+            )
+        elif st in ("stopped", "needs_login"):
+            self._guide_badge.configure(text=" 待登录连接 ", bg="#FEF3C7", fg="#B45309")
+            self._guide_status_lbl.configure(
+                text="检测到已安装 Tailscale，请在右下角托盘登录并连接 Tailscale。", fg="#B45309"
+            )
+        else:
+            self._guide_badge.configure(text=" 未检测到客户端 ", bg="#F1F5F9", fg="#64748B")
+            self._guide_status_lbl.configure(
+                text="安装并登录 Tailscale 后，此处会自动识别并展示 100.x.x.x 外网地址。", fg="#475569"
+            )
+
+    def _install_tailscale_via_winget(self):
+        btn = getattr(self, "_winget_btn", None)
+        if btn and btn.winfo_exists():
+            btn.configure(state="disabled", text="安装进行中...")
+        if hasattr(self, "_guide_prog_bg") and self._guide_prog_bg.winfo_exists():
+            self._guide_prog_bg.pack(fill="x", pady=(0, 8), before=self._winget_btn.master)
+            self._guide_prog_fill.place(x=0, y=0, relheight=1.0, relwidth=0.06)
+        if hasattr(self, "_guide_status_lbl") and self._guide_status_lbl.winfo_exists():
+            self._guide_status_lbl.configure(
+                text="正在连接软件源并准备下载 Tailscale 安装包...",
+                fg="#2563EB",
+            )
+
+        install_done = [False]
+
+        def _poll_progress_ui():
+            if install_done[0] or self._closing:
+                return
+            if self._ts_guide_win is None or not self._ts_guide_win.winfo_exists():
+                return
+            temp_root = os.environ.get("TEMP") or os.environ.get("LOCALAPPDATA", "")
+            pattern = os.path.join(temp_root, "WinGet", "Tailscale.Tailscale*", "*.msi")
+            files = glob.glob(pattern)
+            if files:
+                try:
+                    latest = max(files, key=os.path.getmtime)
+                    mb = os.path.getsize(latest) / (1024.0 * 1024.0)
+                    est_total = 164.0
+                    pct = min(0.92, max(0.08, (mb / est_total) * 0.88))
+                    self._guide_prog_fill.place(x=0, y=0, relheight=1.0, relwidth=pct)
+                    if mb >= 150.0:
+                        self._guide_status_lbl.configure(
+                            text=f"安装包已就绪 ({mb:.1f} MB)，正在执行系统安装（如弹权限确认请点是）...",
+                            fg="#2563EB",
+                        )
+                    else:
+                        self._guide_status_lbl.configure(
+                            text=f"正在后台下载 Tailscale 安装包：已下载 {mb:.1f} MB ...",
+                            fg="#2563EB",
+                        )
+                except Exception:
+                    pass
+            self.root.after(500, _poll_progress_ui)
+
+        self.root.after(500, _poll_progress_ui)
+
+        def _install_job():
+            ok = False
+            try:
+                res = subprocess.run(
+                    [
+                        "winget",
+                        "install",
+                        "--id",
+                        "Tailscale.Tailscale",
+                        "-e",
+                        "--accept-package-agreements",
+                        "--accept-source-agreements",
+                    ],
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    timeout=360,
+                )
+                ok = res.returncode == 0
+            except Exception:
+                ok = False
+
+            install_done[0] = True
+            if ok:
+                launch_tailscale_client()
+            info = get_tailscale_info(self.port, force_refresh=True)
+            self._ts_queue.put(info)
+
+        threading.Thread(target=_install_job, name="TailscaleWingetInstall", daemon=True).start()
+
     # ==================== Actions ====================
 
     def copy_lan_url(self):
@@ -870,6 +1450,89 @@ class LanBridgeLauncherApp:
         except Exception as e:
             if messagebox is not None:
                 messagebox.showerror("打开目录失败", f"无法打开该目录：\n{e}")
+
+    def _refresh_remote_ui_state(self):
+        rc_on = bool(self.remote_ctrl_var.get())
+        pin = (self.remote_pin_var.get() or "").strip()
+
+        # 1. Update Main View PIN row
+        if rc_on:
+            if pin:
+                self.main_pin_value_lbl.configure(
+                    text=pin, font=(self._mono_font, 12, "bold"), fg="#0F172A"
+                )
+                self.main_pin_status_badge.configure(text=" 已开启 ", bg="#DCFCE7", fg="#15803D")
+            else:
+                self.main_pin_value_lbl.configure(
+                    text="免密直连", font=(self._ui_font, 9, "bold"), fg="#0F172A"
+                )
+                self.main_pin_status_badge.configure(text=" 已开启 ", bg="#DCFCE7", fg="#15803D")
+            self.main_pin_action_btn.configure(text="刷新")
+        else:
+            self.main_pin_value_lbl.configure(
+                text="未开启", font=(self._ui_font, 9, "bold"), fg="#94A3B8"
+            )
+            self.main_pin_status_badge.configure(text=" 已关闭 ", bg="#F1F5F9", fg="#64748B")
+            self.main_pin_action_btn.configure(text="去设置")
+
+        # 2. Enable/disable PIN inputs in Settings card
+        entry_state = "normal" if rc_on else "disabled"
+        self.pin_entry.configure(state=entry_state)
+        self.rand_pin_btn.configure(state=entry_state)
+        self.save_pin_btn.configure(state=entry_state)
+
+        # 3. Clean footer note
+        if self._is_win:
+            self.foot_note_var.set("Ctrl+1 快捷截图  ·  关闭窗口自动驻留右下角托盘")
+        elif self._is_mac:
+            self.foot_note_var.set("关闭窗口后台继续运行  ·  点击 Dock 图标重新唤出")
+        else:
+            self.foot_note_var.set("命令行无界面运行可添加 --cli 参数")
+
+    def _on_main_pin_action(self):
+        if not bool(self.remote_ctrl_var.get()):
+            self._show_view("settings")
+            return
+        self.randomize_remote_pin()
+
+    def toggle_remote_control(self):
+        enabled = bool(self.remote_ctrl_var.get())
+        if self.db:
+            settings = self.db.set_setting("remote_control_enabled", enabled)
+            if self.bus:
+                self.bus.publish("settings_updated", settings)
+        if not enabled and self.remote_mgr is not None:
+            try:
+                self.remote_mgr.sidecar.stop()
+            except Exception:
+                pass
+        self._refresh_remote_ui_state()
+        self._refresh_tailscale_ui()
+
+    def randomize_remote_pin(self):
+        self.remote_pin_var.set(f"{secrets.randbelow(9000) + 1000}")
+        self.save_remote_pin()
+
+    def save_remote_pin(self):
+        if not self.db:
+            return
+        prev_pin = self.db.get_remote_pin()
+        saved = self.db.set_remote_pin(self.remote_pin_var.get())
+        self.remote_pin_var.set(saved)
+        if saved != prev_pin and self.remote_mgr is not None:
+            try:
+                self.remote_mgr.sidecar.stop()
+            except Exception:
+                pass
+        self._refresh_remote_ui_state()
+        self._refresh_tailscale_ui()
+        if self.bus:
+            self.bus.publish("settings_updated", self.db.get_settings())
+        self.save_pin_btn.configure(text="已保存", bg="#DCFCE7", fg="#15803D")
+        self.root.after(
+            1500,
+            lambda: self.save_pin_btn.configure(text="保存", bg="#EFF6FF", fg="#2563EB"),
+        )
 
     def toggle_watcher(self):
         if self.db:
@@ -1041,6 +1704,11 @@ class LanBridgeLauncherApp:
         except Exception:
             pass
         try:
+            if self.remote_mgr is not None:
+                self.remote_mgr.sidecar.stop()
+        except Exception:
+            pass
+        try:
             if self.server:
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
         except Exception:
@@ -1054,7 +1722,7 @@ class LanBridgeLauncherApp:
         self.root.mainloop()
 
 
-def run_cli_mode(port: int, lan_urls: list, server, watcher):
+def run_cli_mode(port: int, lan_urls: list, server, watcher, remote_mgr=None):
     """Headless / CLI runner for Linux servers, Docker, and systemd services."""
     backend = getattr(watcher, "backend_name", "none")
     print("\n" + "=" * 62)
@@ -1063,6 +1731,9 @@ def run_cli_mode(port: int, lan_urls: list, server, watcher):
     print(f"  本机访问地址 :  http://127.0.0.1:{port}")
     for u in lan_urls[:4]:
         print(f"  局域网访问   :  {u['url']}   ({u['adapter']})")
+    ts_cli = get_tailscale_info(port)
+    if ts_cli.get("state") == "running" and ts_cli.get("url"):
+        print(f"  外网P2P直连  :  {ts_cli['url']}   (Tailscale)")
     print("-" * 62)
     if backend in ("win32", "nspasteboard", "pbpaste", "wayland", "xclip", "xsel"):
         print(f"  剪贴板监听   :  已开启 ({backend})")
@@ -1086,6 +1757,11 @@ def run_cli_mode(port: int, lan_urls: list, server, watcher):
     finally:
         if watcher:
             watcher.stop()
+        if remote_mgr is not None:
+            try:
+                remote_mgr.sidecar.stop()
+            except Exception:
+                pass
         server.shutdown()
 
 
@@ -1106,6 +1782,7 @@ def main():
     watcher = flask_app.extensions.get("watcher")
     db = flask_app.extensions.get("db")
     bus = flask_app.extensions.get("bus")
+    remote_mgr = flask_app.extensions.get("remote_mgr")
 
     ui_holder = {"ui": None}
 
@@ -1116,7 +1793,13 @@ def main():
             ui.schedule_show()
         return jsonify({"ok": True})
 
-    server = make_server("0.0.0.0", port, flask_app, threaded=True)
+    server = make_server(
+        "0.0.0.0",
+        port,
+        flask_app,
+        threaded=True,
+        request_handler=make_lanbridge_request_handler(flask_app),
+    )
     srv_thread = threading.Thread(target=server.serve_forever, name="LanBridgeHTTP", daemon=True)
     srv_thread.start()
 
@@ -1128,7 +1811,7 @@ def main():
 
     use_gui = (not args.cli) and (tk is not None) and _has_gui_display()
     if not use_gui:
-        run_cli_mode(port=port, lan_urls=lan_urls, server=server, watcher=watcher)
+        run_cli_mode(port=port, lan_urls=lan_urls, server=server, watcher=watcher, remote_mgr=remote_mgr)
         return
 
     ui = LanBridgeLauncherApp(
@@ -1138,6 +1821,7 @@ def main():
         watcher=watcher,
         db=db,
         bus=bus,
+        remote_mgr=remote_mgr,
         start_silent=args.silent,
     )
     ui_holder["ui"] = ui

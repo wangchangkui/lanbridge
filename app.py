@@ -25,11 +25,13 @@ from flask import (
     stream_with_context,
 )
 from PIL import Image
+from werkzeug.serving import WSGIRequestHandler, make_server
 
 from clipboard_watcher import create_clipboard_watcher
 from db import Database
-from net_utils import get_lan_addresses
+from net_utils import get_lan_addresses, get_tailscale_info
 from paths import get_data_dir, get_resource_dir
+from remote_control import RawWebSocket, RemoteDesktopManager, compute_ws_accept_key
 from upload_manager import ResumableUploadManager
 
 RESOURCE_DIR = get_resource_dir()
@@ -102,10 +104,13 @@ def create_app(port: int = 8787, start_watcher: bool = True):
     if start_watcher:
         watcher.start()
 
+    remote_mgr = RemoteDesktopManager(db=db, write_clipboard_fn=watcher.write_text)
+
     app.extensions["db"] = db
     app.extensions["bus"] = bus
     app.extensions["uploader"] = uploader
     app.extensions["watcher"] = watcher
+    app.extensions["remote_mgr"] = remote_mgr
 
     @app.after_request
     def add_no_cache_headers(resp):
@@ -137,6 +142,7 @@ def create_app(port: int = 8787, start_watcher: bool = True):
             }
             for a in addrs
         ]
+        ts_info = get_tailscale_info(p)
         return jsonify(
             {
                 "hostname": socket.gethostname(),
@@ -145,11 +151,17 @@ def create_app(port: int = 8787, start_watcher: bool = True):
                 "port": p,
                 "primary_url": urls[0]["url"] if urls else f"http://127.0.0.1:{p}",
                 "urls": urls,
+                "tailscale": ts_info,
                 "settings": db.get_settings(),
                 "max_clipboard_items": 100,
                 "chunk_size": 4 * 1024 * 1024,
             }
         )
+
+    @app.route("/api/tailscale")
+    def api_tailscale():
+        p = app.config["SERVER_PORT"]
+        return jsonify(get_tailscale_info(p, force_refresh=True))
 
     @app.route("/api/settings", methods=["POST"])
     def api_update_settings():
@@ -165,6 +177,75 @@ def create_app(port: int = 8787, start_watcher: bool = True):
         settings = db.get_settings()
         bus.publish("settings_updated", settings)
         return jsonify(settings)
+
+    # ---------------- Remote Desktop Control APIs ----------------
+
+    @app.route("/api/remote/status", methods=["GET"])
+    def api_remote_status():
+        token = (request.args.get("token") or "").strip()
+        auth_hdr = (request.headers.get("Authorization") or "").strip()
+        if not token and auth_hdr.lower().startswith("bearer "):
+            token = auth_hdr[7:].strip()
+        st = remote_mgr.get_public_status()
+        st["authorized"] = remote_mgr.verify_token(token)
+        return jsonify(st)
+
+    @app.route("/api/remote/auth", methods=["POST"])
+    def api_remote_auth():
+        data = request.get_json(silent=True) or {}
+        pin = str(data.get("pin") or "")
+        client_ip = request.remote_addr or "unknown"
+        ok, token, err_msg = remote_mgr.authenticate_pin(client_ip, pin)
+        if not ok:
+            code = 403 if "已" in err_msg else 401
+            return jsonify({"ok": False, "error": err_msg}), code
+        return jsonify({"ok": True, "token": token})
+
+    @app.route("/api/remote/webrtc/offer", methods=["POST"])
+    def api_remote_webrtc_offer():
+        auth_hdr = (request.headers.get("Authorization") or "").strip()
+        token = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+        if not remote_mgr.verify_token(token):
+            return jsonify({"ok": False, "error": "远控会话未授权或已关闭"}), 403
+        data = request.get_json(silent=True) or {}
+        sdp = str(data.get("sdp") or "").strip()
+        if not sdp:
+            return jsonify({"ok": False, "error": "缺少 WebRTC SDP Offer"}), 400
+        try:
+            ans = remote_mgr.sidecar.negotiate_offer(
+                {
+                    "sdp": sdp,
+                    "quality": data.get("quality") or "hd",
+                    "monitor": data.get("monitor", 0),
+                }
+            )
+            return jsonify(ans)
+        except Exception as e:
+            return jsonify({"ok": False, "error": str(e)}), 502
+
+    @app.route("/api/remote/paste", methods=["POST"])
+    def api_remote_paste():
+        auth_hdr = (request.headers.get("Authorization") or "").strip()
+        token = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+        if not remote_mgr.verify_token(token):
+            return jsonify({"ok": False, "error": "未授权"}), 403
+        data = request.get_json(silent=True) or {}
+        txt = str(data.get("text") or "")
+        if txt:
+            remote_mgr.injector.inject_text(txt, via_clipboard_paste=True)
+        return jsonify({"ok": True})
+
+    @app.route("/api/remote/hotkey", methods=["POST"])
+    def api_remote_hotkey():
+        auth_hdr = (request.headers.get("Authorization") or "").strip()
+        token = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+        if not remote_mgr.verify_token(token):
+            return jsonify({"ok": False, "error": "未授权"}), 403
+        data = request.get_json(silent=True) or {}
+        hid = str(data.get("id") or "").strip()
+        if hid:
+            remote_mgr.injector.inject_hotkey(hid)
+        return jsonify({"ok": True})
 
     # ---------------- SSE Stream ----------------
 
@@ -519,6 +600,57 @@ def create_app(port: int = 8787, start_watcher: bool = True):
     return app
 
 
+def make_lanbridge_request_handler(flask_app: Flask):
+    """
+    Custom WSGIRequestHandler that intercepts `/api/remote/ws` RFC 6455 WebSocket upgrades
+    directly on the same 8787 TCP port while preserving standard HTTP/1.0 WSGI handling
+    for all REST, SSE, and chunked file upload routes.
+    """
+
+    class LanBridgeRequestHandler(WSGIRequestHandler):
+        def run_wsgi(self):
+            raw_path = self.path or ""
+            path_only, _, query_str = raw_path.partition("?")
+            upgrade_hdr = (self.headers.get("Upgrade") or "").strip().lower()
+            if path_only == "/api/remote/ws" and upgrade_hdr == "websocket":
+                self._handle_remote_websocket(query_str)
+                return
+            super().run_wsgi()
+
+        def _handle_remote_websocket(self, query_str: str):
+            self.close_connection = True
+            remote_mgr: Optional[RemoteDesktopManager] = flask_app.extensions.get("remote_mgr")
+            sec_key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+            params = urllib.parse.parse_qs(query_str)
+            token = (params.get("token", [""])[0] or "").strip()
+
+            if remote_mgr is None or not sec_key or not remote_mgr.verify_token(token):
+                try:
+                    self.connection.sendall(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                except Exception:
+                    pass
+                return
+
+            accept_val = compute_ws_accept_key(sec_key)
+            handshake = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept_val}\r\n\r\n"
+            ).encode("ascii")
+            try:
+                self.connection.sendall(handshake)
+            except Exception:
+                return
+
+            ws = RawWebSocket(self.connection)
+            remote_mgr.serve_websocket(ws)
+
+    return LanBridgeRequestHandler
+
+
 def find_available_port(preferred: int) -> int:
     for p in range(preferred, preferred + 20):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -568,10 +700,17 @@ def main():
 
         threading.Thread(target=open_soon, daemon=True).start()
 
-    # Use Werkzeug threaded server (HTTP/1.0 with clean Connection: close avoids keep-alive TCP RST on chunked POSTs)
+    # Use Werkzeug threaded server with same-port WebSocket upgrade handler
     import logging
     logging.getLogger("werkzeug").setLevel(logging.WARNING)
-    app.run(host="0.0.0.0", port=port, threaded=True, use_reloader=False)
+    srv = make_server(
+        "0.0.0.0",
+        port,
+        app,
+        threaded=True,
+        request_handler=make_lanbridge_request_handler(app),
+    )
+    srv.serve_forever()
 
 
 if __name__ == "__main__":
