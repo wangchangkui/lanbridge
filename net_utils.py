@@ -131,7 +131,8 @@ def parse_macos_ifconfig_output(text: str) -> List[Dict[str, str]]:
 
 def _get_macos_ips() -> List[Dict[str, str]]:
     try:
-        out = subprocess.check_output(["ifconfig"], stderr=subprocess.DEVNULL)
+        ifconfig_bin = "/sbin/ifconfig" if os.path.isfile("/sbin/ifconfig") else "ifconfig"
+        out = subprocess.check_output([ifconfig_bin], stderr=subprocess.DEVNULL, timeout=1.5)
         return parse_macos_ifconfig_output(out.decode("utf-8", errors="replace"))
     except Exception:
         return []
@@ -204,7 +205,37 @@ def is_tailscale_cgnat_ip(ip: str) -> bool:
         return False
 
 
+def _is_macos_app_bundle_cli(path: str) -> bool:
+    """
+    Return True if `path` (or its symlink target / wrapper script) points inside a `.app` bundle.
+    Executing `/Applications/Tailscale.app/Contents/MacOS/Tailscale` when Tailscale.app is quit
+    causes macOS WindowServer/Dock to bounce and close the Tailscale Dock icon!
+    """
+    if not path:
+        return False
+    for candidate in (path, os.path.realpath(path)):
+        if ".app/" in candidate or candidate.endswith(".app"):
+            return True
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) < 4096:
+            with open(path, "rb") as f:
+                head = f.read(4096)
+            if b"Tailscale.app" in head:
+                return True
+    except OSError:
+        pass
+    return False
+
+
 def find_tailscale_cli() -> Optional[str]:
+    if sys.platform == "darwin":
+        # On macOS, ONLY return a pure standalone daemon CLI (e.g. Homebrew open-source tailscaled),
+        # NEVER `/Applications/Tailscale.app/Contents/MacOS/Tailscale` (which triggers Dock activation!).
+        for cand in (shutil.which("tailscale"), "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"):
+            if cand and os.path.isfile(cand) and not _is_macos_app_bundle_cli(cand):
+                return cand
+        return None
+
     found = shutil.which("tailscale")
     if found:
         return found
@@ -214,12 +245,6 @@ def find_tailscale_cli() -> Optional[str]:
             r"C:\Program Files\Tailscale\tailscale.exe",
             r"C:\Program Files (x86)\Tailscale\tailscale.exe",
             os.path.join(os.environ.get("LOCALAPPDATA", ""), "Tailscale", "tailscale.exe"),
-        ]
-    elif sys.platform == "darwin":
-        candidates = [
-            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-            "/usr/local/bin/tailscale",
-            "/opt/homebrew/bin/tailscale",
         ]
     else:
         candidates = ["/usr/bin/tailscale", "/usr/sbin/tailscale", "/usr/local/bin/tailscale"]
@@ -239,8 +264,9 @@ def find_tailscale_gui() -> Optional[str]:
             if os.path.isfile(p):
                 return p
     elif sys.platform == "darwin":
-        if os.path.isdir("/Applications/Tailscale.app"):
-            return "/Applications/Tailscale.app"
+        for p in ("/Applications/Tailscale.app", os.path.expanduser("~/Applications/Tailscale.app")):
+            if os.path.isdir(p):
+                return p
     return None
 
 
@@ -268,7 +294,30 @@ def _probe_tailscale_raw() -> Dict[str, Any]:
     gui = find_tailscale_gui()
     installed = bool(cli or gui)
 
-    # 1. Query `tailscale status --json` when CLI is available
+    # On macOS, check passive `/sbin/ifconfig` utun* interfaces FIRST (zero Dock/GUI side effects!).
+    if sys.platform == "darwin":
+        for item in _get_macos_ips():
+            ip = item.get("ip", "")
+            adapter = (item.get("adapter") or "").lower()
+            if adapter.startswith("utun") and is_tailscale_cgnat_ip(ip):
+                return {
+                    "installed": True,
+                    "state": "running",
+                    "ip": ip,
+                    "dns_name": "",
+                    "hostname": "",
+                    "online_peers": 0,
+                }
+        return {
+            "installed": installed,
+            "state": "stopped" if installed else "not_installed",
+            "ip": "",
+            "dns_name": "",
+            "hostname": "",
+            "online_peers": 0,
+        }
+
+    # 1. Windows / Linux: Query `tailscale status --json` when headless CLI is available
     if cli:
         try:
             raw = subprocess.check_output(
