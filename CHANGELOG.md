@@ -2,6 +2,12 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v1.5.1] - 2026-12-18
+
+### Docs & Release
+- 完善 `README.md`：新增五大平台 Release 下载矩阵表、`Ctrl+1` 快捷截图与全套标注工具详细指南、完整快捷键对照表及最新架构目录说明。
+- 更新 Windows 便携版内置 `使用说明.txt`，加入 `Ctrl+1` 截图与标注说明，并构建发布五大平台正式安装包。
+
 ## [v1.5.0] - 2026-12-18
 
 ### Added
