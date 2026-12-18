@@ -1701,6 +1701,22 @@ button:disabled {
   flex-shrink: 0;
 }
 
+.remote-live-pill.is-reconnecting {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.42);
+  color: #FCD34D;
+}
+
+.remote-live-pill.is-reconnecting .remote-live-dot {
+  background: #F59E0B;
+  animation: reconnect-pulse 1.1s ease-in-out infinite;
+}
+
+@keyframes reconnect-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.8); }
+}
+
 .remote-seg-group {
   display: inline-flex;
   align-items: center;

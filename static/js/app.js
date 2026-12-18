@@ -1280,6 +1280,9 @@
       clearAlert();
       if (wasDisconnected) {
         syncAllAfterReconnect(true);
+        if (window.LanBridgeRemote && typeof window.LanBridgeRemote.onHostAlive === "function") {
+          window.LanBridgeRemote.onHostAlive();
+        }
       }
     };
 

@@ -11,6 +11,14 @@
     active: false, // Whether Remote tab/mode is currently visible
     connected: false,
     connecting: false,
+    wantConnected: false, // True until user explicitly clicks Disconnect or auth/enabled revokes
+    reconnecting: false,
+    reconnectAttempt: 0,
+    reconnectTimer: null,
+    webrtcDisconnectGraceTimer: null,
+    gatePollTimer: null,
+    statusUnreachable: false,
+    lastPongAt: 0,
     transport: "", // "webrtc" | "ws"
     ws: null,
     pc: null,
@@ -76,6 +84,7 @@
 
     // Live Stage
     dom.remoteStageWrap = qs("remoteStageWrap");
+    dom.remoteLivePill = document.querySelector(".remote-live-pill");
     dom.remoteFpsBadge = qs("remoteFpsBadge");
     dom.remoteMonitorGroup = qs("remoteMonitorGroup");
     dom.remoteQualityBtns = document.querySelectorAll("[data-remote-quality]");
@@ -124,22 +133,85 @@
     }
   }
 
-  // ==================== Status & PIN Authentication ====================
+  // ==================== Status, Self-Healing Poll & PIN Authentication ====================
 
-  async function refreshRemoteStatus() {
+  async function fetchWithTimeout(url, options, timeoutMs) {
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs || 3800) : null;
+    try {
+      const opts = Object.assign({}, options || {});
+      if (ctrl) opts.signal = ctrl.signal;
+      return await fetch(url, opts);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  function ensureGatePollLoop() {
+    const shouldPoll =
+      rState.active &&
+      !rState.connected &&
+      !rState.connecting &&
+      !rState.wantConnected &&
+      (rState.statusUnreachable || !rState.status || !rState.status.enabled);
+
+    if (!shouldPoll) {
+      stopGatePollLoop();
+      return;
+    }
+    if (rState.gatePollTimer) return;
+    rState.gatePollTimer = setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      if (!rState.active || rState.connected || rState.connecting || rState.wantConnected) {
+        stopGatePollLoop();
+        return;
+      }
+      refreshRemoteStatus({ quiet: true });
+    }, 2500);
+  }
+
+  function stopGatePollLoop() {
+    if (rState.gatePollTimer) {
+      clearInterval(rState.gatePollTimer);
+      rState.gatePollTimer = null;
+    }
+  }
+
+  async function refreshRemoteStatus(opts) {
+    const quiet = Boolean(opts && opts.quiet);
+    const silentGate = Boolean(opts && opts.silentGate);
     try {
       const headers = {};
       if (rState.token) {
         headers["Authorization"] = "Bearer " + rState.token;
       }
-      const res = await fetch("/api/remote/status", { headers, cache: "no-store" });
+      const res = await fetchWithTimeout("/api/remote/status", { headers, cache: "no-store" }, 3500);
       if (!res.ok) throw new Error("状态获取失败");
       const st = await res.json();
+      const wasUnreachable = rState.statusUnreachable;
+      rState.statusUnreachable = false;
       rState.status = st;
-      renderGateState(st);
+      if (!silentGate) {
+        renderGateState(st);
+        ensureGatePollLoop();
+      }
+      if (wasUnreachable && rState.active && !rState.wantConnected && !quiet) {
+        notifyToast("已重新连接宿主机服务");
+      }
       return st;
     } catch (err) {
-      showAuthError("无法连接宿主机远控服务，请确认 LanBridge 正在运行");
+      rState.statusUnreachable = true;
+      if (!silentGate && !rState.connected && !rState.reconnecting) {
+        if (dom.remoteHostMeta) {
+          dom.remoteHostMeta.textContent = "正在后台自动探测宿主机远控服务...";
+        }
+        if (dom.remoteConnectBtn) {
+          dom.remoteConnectBtn.disabled = false;
+          dom.remoteConnectBtn.textContent = "重新检测并连接";
+        }
+        showAuthError("暂未连上宿主机，正在自动重连探测（请确认电脑端 LanBridge 运行中）");
+        ensureGatePollLoop();
+      }
       return null;
     }
   }
@@ -202,11 +274,15 @@
       dom.remoteConnectBtn.disabled = true;
       dom.remoteConnectBtn.textContent = "正在验证...";
       try {
-        const authRes = await fetch("/api/remote/auth", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ pin: pinVal }),
-        });
+        const authRes = await fetchWithTimeout(
+          "/api/remote/auth",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ pin: pinVal }),
+          },
+          4500
+        );
         const data = await authRes.json();
         if (!authRes.ok || !data.ok) {
           showAuthError(data.error || "PIN 密码校验未通过");
@@ -225,6 +301,11 @@
       }
     }
 
+    rState.wantConnected = true;
+    rState.reconnectAttempt = 0;
+    stopGatePollLoop();
+    stopAutoReconnect();
+
     if (st.webrtc_available && typeof window.RTCPeerConnection === "function") {
       openRemoteWebRtc();
     } else {
@@ -232,19 +313,117 @@
     }
   }
 
-  // ==================== WebRTC 60 FPS Hardware Stream + WebSocket Fallback ====================
+  // ==================== WebRTC 60 FPS Hardware Stream + Auto-Reconnect ====================
 
-  function cleanupTransports() {
+  function stopAutoReconnect() {
+    if (rState.reconnectTimer) {
+      clearTimeout(rState.reconnectTimer);
+      rState.reconnectTimer = null;
+    }
+    if (rState.webrtcDisconnectGraceTimer) {
+      clearTimeout(rState.webrtcDisconnectGraceTimer);
+      rState.webrtcDisconnectGraceTimer = null;
+    }
+  }
+
+  function setReconnectingBadge(active, customText) {
+    if (dom.remoteLivePill) {
+      dom.remoteLivePill.classList.toggle("is-reconnecting", Boolean(active));
+    }
+    if (active && dom.remoteFpsBadge) {
+      dom.remoteFpsBadge.textContent = customText || "连接中断 · 正在自动重连...";
+    }
+  }
+
+  function handleUnexpectedDrop(statusText) {
+    if (!rState.wantConnected) {
+      disconnectRemote({ manual: true });
+      return;
+    }
+    if (rState.dragLocked) {
+      rState.dragLocked = false;
+      if (dom.dockDragLockBtn) {
+        dom.dockDragLockBtn.classList.remove("active");
+        dom.dockDragLockBtn.setAttribute("aria-pressed", "false");
+      }
+    }
+    cleanupTransports({ keepVisualStage: true });
+    rState.connected = false;
+    rState.connecting = false;
+    rState.reconnecting = true;
+    dom.remoteGate.hidden = true;
+    dom.remoteStageWrap.hidden = false;
+    setReconnectingBadge(true, statusText || "连接中断 · 正在自动重连...");
+    scheduleAutoReconnect(false);
+  }
+
+  function scheduleAutoReconnect(immediate) {
+    if (!rState.wantConnected) return;
+    if (rState.reconnectTimer) {
+      if (!immediate) return;
+      clearTimeout(rState.reconnectTimer);
+      rState.reconnectTimer = null;
+    }
+    const delay = immediate
+      ? 60
+      : Math.min(3000, 700 + rState.reconnectAttempt * 650);
+    rState.reconnectTimer = setTimeout(attemptAutoReconnect, delay);
+  }
+
+  async function attemptAutoReconnect() {
+    rState.reconnectTimer = null;
+    if (!rState.wantConnected || rState.connected || rState.connecting) return;
+    if (document.visibilityState === "hidden") return;
+
+    rState.reconnectAttempt += 1;
+    setReconnectingBadge(true, "正在重连宿主机...");
+
+    const st = await refreshRemoteStatus({ quiet: true, silentGate: true });
+    if (!rState.wantConnected || rState.connected || rState.connecting) return;
+
+    if (!st) {
+      setReconnectingBadge(true, "等待宿主机响应 · 自动重连中...");
+      scheduleAutoReconnect(false);
+      return;
+    }
+
+    if (!st.enabled) {
+      disconnectRemote({ manual: true });
+      notifyToast("宿主机已关闭网页远程控制");
+      return;
+    }
+
+    if (st.pin_required && !st.authorized) {
+      rState.token = "";
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+      disconnectRemote({ manual: true, authError: "远控 PIN 已更新，请重新输入 PIN 码" });
+      return;
+    }
+
+    if (st.webrtc_available && typeof window.RTCPeerConnection === "function") {
+      openRemoteWebRtc();
+    } else {
+      openRemoteWebSocket();
+    }
+  }
+
+  function cleanupTransports(opts) {
+    const keepVisualStage = Boolean(opts && opts.keepVisualStage);
     stopPingLoop();
     stopVideoFpsMonitor();
     if (rState.webrtcConnectTimer) {
       clearTimeout(rState.webrtcConnectTimer);
       rState.webrtcConnectTimer = null;
     }
+    if (rState.webrtcDisconnectGraceTimer) {
+      clearTimeout(rState.webrtcDisconnectGraceTimer);
+      rState.webrtcDisconnectGraceTimer = null;
+    }
     if (rState.dcFast) {
       try {
         rState.dcFast.onopen = null;
         rState.dcFast.onmessage = null;
+        rState.dcFast.onclose = null;
         rState.dcFast.close();
       } catch (_) {}
       rState.dcFast = null;
@@ -253,6 +432,7 @@
       try {
         rState.dcReliable.onopen = null;
         rState.dcReliable.onmessage = null;
+        rState.dcReliable.onclose = null;
         rState.dcReliable.close();
       } catch (_) {}
       rState.dcReliable = null;
@@ -266,15 +446,17 @@
       } catch (_) {}
       rState.pc = null;
     }
-    if (dom.remoteVideo) {
-      try {
-        dom.remoteVideo.pause();
-        dom.remoteVideo.srcObject = null;
-      } catch (_) {}
-      dom.remoteVideo.hidden = true;
-    }
-    if (dom.remoteCanvas) {
-      dom.remoteCanvas.hidden = false;
+    if (!keepVisualStage) {
+      if (dom.remoteVideo) {
+        try {
+          dom.remoteVideo.pause();
+          dom.remoteVideo.srcObject = null;
+        } catch (_) {}
+        dom.remoteVideo.hidden = true;
+      }
+      if (dom.remoteCanvas) {
+        dom.remoteCanvas.hidden = false;
+      }
     }
     if (rState.ws) {
       try {
@@ -302,10 +484,21 @@
       clearTimeout(rState.webrtcConnectTimer);
       rState.webrtcConnectTimer = null;
     }
+    if (rState.webrtcDisconnectGraceTimer) {
+      clearTimeout(rState.webrtcDisconnectGraceTimer);
+      rState.webrtcDisconnectGraceTimer = null;
+    }
+    stopAutoReconnect();
+    const wasReconnecting = rState.reconnecting;
     const alreadyConnected = rState.connected && rState.transport === transportMode;
     rState.connecting = false;
     rState.connected = true;
+    rState.reconnecting = false;
+    rState.reconnectAttempt = 0;
+    rState.lastPongAt = performance.now();
     rState.transport = transportMode;
+    setReconnectingBadge(false);
+
     if (!alreadyConnected) {
       rState.fps = 0;
       rState.framesInWindow = 0;
@@ -313,9 +506,14 @@
       dom.remoteGate.hidden = true;
       dom.remoteStageWrap.hidden = false;
       syncPointerModeUI();
-      resetZoom();
+      if (!wasReconnecting) {
+        resetZoom();
+      }
       fitCanvasLayout();
       updateTelemetryBadge();
+      if (wasReconnecting && rState.active) {
+        notifyToast("远程桌面已自动恢复连接");
+      }
     }
   }
 
@@ -380,18 +578,20 @@
   }
 
   async function openRemoteWebRtc() {
-    cleanupTransports();
+    cleanupTransports({ keepVisualStage: rState.reconnecting });
     rState.connecting = true;
-    dom.remoteConnectBtn.disabled = true;
-    dom.remoteConnectBtn.textContent = "正在建立 60FPS WebRTC 直连...";
+    if (!rState.reconnecting) {
+      dom.remoteConnectBtn.disabled = true;
+      dom.remoteConnectBtn.textContent = "正在建立 60FPS WebRTC 直连...";
+    }
     applyDefaultWanQuality();
 
     let fellBack = false;
     const fallbackToWs = (reason) => {
       if (fellBack) return;
       fellBack = true;
-      cleanupTransports();
-      if (reason) {
+      cleanupTransports({ keepVisualStage: rState.reconnecting });
+      if (reason && !rState.reconnecting) {
         notifyToast(reason);
       }
       openRemoteWebSocket();
@@ -428,6 +628,12 @@
         sendWsJson({ t: "cfg", quality: rState.quality, monitor: rState.activeMonitor });
         startPingLoop();
       };
+      dcReliable.onclose = () => {
+        if (rState.pc !== pc || fellBack) return;
+        if (rState.wantConnected) {
+          handleUnexpectedDrop();
+        }
+      };
 
       pc.ontrack = (ev) => {
         if (rState.pc !== pc || fellBack || !dom.remoteVideo) return;
@@ -454,11 +660,23 @@
           if (!rState.connected) {
             fallbackToWs("UDP 端口受限，已自动切换 WebSocket 兼容流");
           } else {
-            disconnectRemote(true);
+            handleUnexpectedDrop();
           }
-        } else if (st === "closed" || st === "disconnected") {
-          if (rState.connected && st === "closed") {
-            disconnectRemote(true);
+        } else if (st === "closed") {
+          if (rState.connected || rState.wantConnected) {
+            handleUnexpectedDrop();
+          }
+        } else if (st === "disconnected") {
+          if (rState.connected && !rState.webrtcDisconnectGraceTimer) {
+            rState.webrtcDisconnectGraceTimer = setTimeout(() => {
+              rState.webrtcDisconnectGraceTimer = null;
+              if (rState.pc === pc && rState.wantConnected) {
+                const cur = pc.connectionState || pc.iceConnectionState;
+                if (cur !== "connected" && cur !== "completed") {
+                  handleUnexpectedDrop();
+                }
+              }
+            }, 2200);
           }
         }
       };
@@ -489,26 +707,33 @@
       }
 
       const localSdp = (pc.localDescription && pc.localDescription.sdp) || offer.sdp;
-      const res = await fetch("/api/remote/webrtc/offer", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: "Bearer " + rState.token,
+      const res = await fetchWithTimeout(
+        "/api/remote/webrtc/offer",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer " + rState.token,
+          },
+          body: JSON.stringify({
+            sdp: localSdp,
+            quality: rState.quality,
+            monitor: rState.activeMonitor,
+          }),
         },
-        body: JSON.stringify({
-          sdp: localSdp,
-          quality: rState.quality,
-          monitor: rState.activeMonitor,
-        }),
-      });
+        5500
+      );
 
       if (res.status === 401 || res.status === 403) {
+        const checkSt = await refreshRemoteStatus({ quiet: true, silentGate: true });
+        if (checkSt && !checkSt.enabled) {
+          disconnectRemote({ manual: true });
+          notifyToast("宿主机已关闭网页远程控制");
+          return;
+        }
         rState.token = "";
         localStorage.removeItem(TOKEN_STORAGE_KEY);
-        cleanupTransports();
-        rState.connecting = false;
-        refreshRemoteStatus();
-        showAuthError("远控授权已过期，请重新输入 PIN 码");
+        disconnectRemote({ manual: true, authError: "远控授权已更新，请重新输入 PIN 码" });
         return;
       }
 
@@ -535,11 +760,13 @@
   }
 
   function openRemoteWebSocket() {
-    cleanupTransports();
+    cleanupTransports({ keepVisualStage: rState.reconnecting });
 
     rState.connecting = true;
-    dom.remoteConnectBtn.disabled = true;
-    dom.remoteConnectBtn.textContent = "正在建立画面通道...";
+    if (!rState.reconnecting) {
+      dom.remoteConnectBtn.disabled = true;
+      dom.remoteConnectBtn.textContent = "正在建立画面通道...";
+    }
     applyDefaultWanQuality();
 
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -567,32 +794,31 @@
     };
 
     ws.onerror = function () {
-      if (!rState.connected) {
-        rState.token = "";
-        localStorage.removeItem(TOKEN_STORAGE_KEY);
-      }
+      // Do not clear saved token on transient network drops; /api/remote/status verifies token validity
     };
 
     ws.onclose = function () {
       stopPingLoop();
-      const wasConnected = rState.connected;
       rState.connecting = false;
       rState.connected = false;
       rState.ws = null;
-      if (rState.immersive) {
-        setImmersiveFullscreen(false);
+      if (rState.wantConnected) {
+        handleUnexpectedDrop();
+        return;
       }
-      dom.remoteStageWrap.hidden = true;
-      dom.remoteGate.hidden = false;
-      refreshRemoteStatus();
-      if (wasConnected && rState.active) {
-        notifyToast("远程桌面连接已结束");
-      }
+      disconnectRemote({ manual: true });
     };
   }
 
-  function disconnectRemote(notifyDisconnected) {
-    const wasConnected = rState.connected;
+  function disconnectRemote(opts) {
+    const manual = !opts || opts.manual !== false;
+    const authError = opts && opts.authError;
+    if (manual) {
+      rState.wantConnected = false;
+      rState.reconnecting = false;
+      rState.reconnectAttempt = 0;
+      stopAutoReconnect();
+    }
     if (rState.dragLocked) {
       rState.dragLocked = false;
       if (dom.dockDragLockBtn) {
@@ -600,7 +826,8 @@
         dom.dockDragLockBtn.setAttribute("aria-pressed", "false");
       }
     }
-    cleanupTransports();
+    setReconnectingBadge(false);
+    cleanupTransports({ keepVisualStage: false });
     rState.connected = false;
     rState.connecting = false;
     if (rState.immersive) {
@@ -608,10 +835,11 @@
     }
     dom.remoteStageWrap.hidden = true;
     dom.remoteGate.hidden = false;
-    refreshRemoteStatus();
-    if (notifyDisconnected === true && wasConnected && rState.active) {
-      notifyToast("远程桌面连接已结束");
-    }
+    refreshRemoteStatus({ quiet: true }).then(() => {
+      if (authError) {
+        showAuthError(authError);
+      }
+    });
   }
 
   function postRemoteControlHttp(endpoint, bodyObj) {
@@ -662,10 +890,18 @@
 
   function startPingLoop() {
     stopPingLoop();
+    rState.lastPongAt = performance.now();
     const firePing = () => {
-      if (rState.connected) {
-        sendWsJson({ t: "ping", ts: performance.now() });
+      if (!rState.connected) return;
+      if (document.visibilityState !== "hidden") {
+        const silenceMs = performance.now() - rState.lastPongAt;
+        // Detect silent zombie WebRTC/WS sockets after iPad/iPhone lock-screen or Wi-Fi/5G switch
+        if (silenceMs > 6500) {
+          handleUnexpectedDrop("画面通道超时 · 正在自动重连...");
+          return;
+        }
       }
+      sendWsJson({ t: "ping", ts: performance.now() });
     };
     firePing();
     rState.pingTimer = setInterval(firePing, 2000);
@@ -686,13 +922,15 @@
       return;
     }
     if (msg.type === "pong") {
+      rState.lastPongAt = performance.now();
       if (msg.ts) {
-        rState.rttMs = Math.max(1, Math.round(performance.now() - Number(msg.ts)));
+        rState.rttMs = Math.max(1, Math.round(rState.lastPongAt - Number(msg.ts)));
         updateTelemetryBadge();
       }
       return;
     }
     if (msg.type === "hello") {
+      rState.lastPongAt = performance.now();
       rState.monitors = msg.monitors || [];
       rState.activeMonitor = msg.active_monitor;
       rState.screenW = msg.screen_w || 1920;
@@ -703,7 +941,7 @@
       fitCanvasLayout();
     } else if (msg.type === "error") {
       notifyToast(msg.message || "远控会话已中断");
-      disconnectRemote();
+      disconnectRemote({ manual: true });
     }
   }
 
@@ -725,6 +963,7 @@
     const rh = dv.getUint16(18, false);
 
     // Immediately acknowledge receipt so server flow-control window stays open
+    rState.lastPongAt = performance.now();
     sendWsJson({ t: "ack", s: seq });
 
     if (logicalW > 0 && logicalH > 0 && (logicalW !== rState.screenW || logicalH !== rState.screenH)) {
@@ -814,7 +1053,7 @@
   }
 
   function updateTelemetryBadge() {
-    if (!dom.remoteFpsBadge) return;
+    if (!dom.remoteFpsBadge || rState.reconnecting) return;
     const fpsTxt = rState.fps > 0 ? `${rState.fps} FPS` : "实时";
     const protoTxt = rState.transport === "webrtc" ? " · WebRTC" : "";
     const rttTxt = rState.rttMs > 0 ? ` · ${rState.rttMs} ms` : "";
@@ -1362,13 +1601,18 @@
     }
 
     if (rState.active) {
-      if (!rState.connected && !rState.connecting) {
-        refreshRemoteStatus();
+      if (rState.wantConnected && !rState.connected && !rState.connecting) {
+        scheduleAutoReconnect(true);
+      } else if (!rState.connected && !rState.connecting) {
+        refreshRemoteStatus({ quiet: true });
       } else {
         setTimeout(fitCanvasLayout, 30);
       }
-    } else if (rState.immersive) {
-      setImmersiveFullscreen(false);
+    } else {
+      stopGatePollLoop();
+      if (rState.immersive) {
+        setImmersiveFullscreen(false);
+      }
     }
   }
 
@@ -1469,7 +1713,7 @@
     });
 
     if (dom.remoteDisconnectBtn) {
-      dom.remoteDisconnectBtn.addEventListener("click", () => disconnectRemote(false));
+      dom.remoteDisconnectBtn.addEventListener("click", () => disconnectRemote({ manual: true }));
     }
 
     // Zoom pill buttons (WCAG non-drag zoom alternative)
@@ -1560,12 +1804,55 @@
     });
   }
 
+  function handleMobileWakeOrHostAlive() {
+    if (document.visibilityState === "hidden") return;
+    if (rState.wantConnected) {
+      if (!rState.connected && !rState.connecting) {
+        scheduleAutoReconnect(true);
+      } else if (rState.connected) {
+        // Probe existing session immediately on iPad/iPhone wake-up; if socket froze while suspended, heal in 1.6s!
+        const probeStarted = performance.now();
+        sendWsJson({ t: "ping", ts: probeStarted });
+        if (dom.remoteVideo && !dom.remoteVideo.hidden && dom.remoteVideo.paused) {
+          dom.remoteVideo.play().catch(() => {});
+        }
+        setTimeout(() => {
+          if (
+            rState.connected &&
+            rState.wantConnected &&
+            document.visibilityState !== "hidden" &&
+            rState.lastPongAt < probeStarted
+          ) {
+            handleUnexpectedDrop("设备唤醒 · 正在恢复画面...");
+          }
+        }, 1600);
+      }
+    } else if (rState.active && !rState.connected && !rState.connecting) {
+      refreshRemoteStatus({ quiet: true });
+    }
+  }
+
+  function bindLifecycleRecovery() {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        handleMobileWakeOrHostAlive();
+      }
+    });
+    window.addEventListener("pageshow", () => {
+      handleMobileWakeOrHostAlive();
+    });
+    window.addEventListener("online", () => {
+      handleMobileWakeOrHostAlive();
+    });
+  }
+
   function init() {
     initDom();
     if (!dom.remoteSection) return;
     bindControls();
     bindMouseAndTouchInput();
     bindPhysicalKeyboard();
+    bindLifecycleRecovery();
     syncQualityButtons();
     syncPointerModeUI();
   }
@@ -1574,6 +1861,7 @@
     setActive: setRemoteViewActive,
     isActive: () => rState.active,
     refreshStatus: refreshRemoteStatus,
+    onHostAlive: handleMobileWakeOrHostAlive,
   };
 
   if (document.readyState === "loading") {

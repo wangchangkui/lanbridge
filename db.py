@@ -160,6 +160,25 @@ class Database:
             conn.commit()
         return cleaned
 
+    def get_or_create_remote_secret(self) -> bytes:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = 'remote_hmac_secret'"
+            ).fetchone()
+            hex_val = (row["value"] if row and row["value"] else "").strip()
+            if len(hex_val) >= 64:
+                try:
+                    return bytes.fromhex(hex_val)
+                except ValueError:
+                    pass
+            fresh = secrets.token_hex(32)
+            conn.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES ('remote_hmac_secret', ?)",
+                (fresh,),
+            )
+            conn.commit()
+            return bytes.fromhex(fresh)
+
     def get_server_port(self, default: int = DEFAULT_SERVER_PORT) -> int:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT value FROM settings WHERE key = 'server_port'").fetchone()

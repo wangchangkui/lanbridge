@@ -979,7 +979,10 @@ class RemoteDesktopManager:
 
     def __init__(self, db, write_clipboard_fn: Optional[Callable[[str], bool]] = None):
         self.db = db
-        self._secret = secrets.token_bytes(32)
+        try:
+            self._secret = db.get_or_create_remote_secret()
+        except Exception:
+            self._secret = secrets.token_bytes(32)
         self._auth_lock = threading.Lock()
         self._failed_attempts: Dict[str, List[float]] = {}
         self._active_sessions = 0
