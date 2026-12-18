@@ -103,6 +103,9 @@ class Database:
                 "INSERT OR IGNORE INTO settings(key, value) VALUES ('watcher_enabled', '1')"
             )
             conn.execute(
+                "INSERT OR IGNORE INTO settings(key, value) VALUES ('screenshot_hotkey_enabled', '1')"
+            )
+            conn.execute(
                 "INSERT OR IGNORE INTO settings(key, value) VALUES ('save_dir', ?)",
                 (default_save_dir,),
             )
@@ -140,6 +143,7 @@ class Database:
             return {
                 "auto_sync_to_windows": raw.get("auto_sync_to_windows", "1") == "1",
                 "watcher_enabled": raw.get("watcher_enabled", "1") == "1",
+                "screenshot_hotkey_enabled": raw.get("screenshot_hotkey_enabled", "1") == "1",
                 "save_dir": save_dir,
             }
 

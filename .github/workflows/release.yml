@@ -98,8 +98,15 @@ jobs:
           TMP_DATA=$(mktemp -d)
           LANBRIDGE_DATA_DIR="$TMP_DATA" ./dist/LanBridge.app/Contents/MacOS/LanBridge --cli --port 18787 &
           PID=$!
-          sleep 3
-          curl -fsS http://127.0.0.1:18787/api/info | grep -Eq '"platform":[[:space:]]*"darwin"'
+          READY=0
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18787/api/info 2>/dev/null | grep -Eq '"platform":[[:space:]]*"darwin"'; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          test "$READY" -eq 1
           curl -fsS http://127.0.0.1:18787/ | grep -q 'LanBridge'
           kill "$PID" || true
           wait "$PID" || true

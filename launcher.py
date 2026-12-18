@@ -1,5 +1,6 @@
 import argparse
 import ctypes
+import io
 import json
 import logging
 import os
@@ -8,9 +9,12 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import urllib.request
+import uuid
 import webbrowser
+from typing import Optional
 
 # Ensure project directory is on sys.path regardless of working directory
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -44,6 +48,7 @@ from werkzeug.serving import make_server
 from app import create_app, find_available_port
 from net_utils import get_lan_addresses
 from paths import get_app_dir, get_default_save_dir, get_resource_dir, is_frozen
+from screenshot_tool import GlobalHotkeyManager, ScreenshotOverlay
 from tray import WindowsSystemTray, ensure_tray_icon_file
 
 DEFAULT_PORT = int(os.environ.get("LANBRIDGE_PORT", "8787"))
@@ -228,6 +233,8 @@ class LanBridgeLauncherApp:
         self._shown_tray_hint = start_silent
         self._is_win = sys.platform == "win32"
         self._is_mac = sys.platform == "darwin"
+        self._active_screenshot: Optional[ScreenshotOverlay] = None
+        self.hotkey_mgr = GlobalHotkeyManager(on_trigger=self.schedule_screenshot)
 
         ico = ensure_tray_icon_file(ICON_PATH)
 
@@ -258,6 +265,10 @@ class LanBridgeLauncherApp:
                 on_exit=self.schedule_exit,
             )
             self.tray.start()
+            # Start Ctrl+1 global screenshot hotkey if enabled in settings
+            cur_s = self.db.get_settings() if self.db else {"screenshot_hotkey_enabled": True}
+            if cur_s.get("screenshot_hotkey_enabled", True):
+                self.hotkey_mgr.start()
         elif self._is_mac:
             self.tray = None
             # macOS standard behavior: closing window hides it while keeping app alive in Dock;
@@ -546,6 +557,24 @@ class LanBridgeLauncherApp:
             anchor="w",
         ).pack(fill="x", pady=2)
 
+        if self._is_win:
+            self.screenshot_hk_var = tk.BooleanVar(
+                value=bool(current_settings.get("screenshot_hotkey_enabled", True))
+            )
+            tk.Checkbutton(
+                settings_card,
+                text="启用 Ctrl+1 快捷截图与标注（支持窗口吸附、箭头、序号、马赛克并自动同步）",
+                variable=self.screenshot_hk_var,
+                command=self.toggle_screenshot_hotkey,
+                font=(ui_font, 9),
+                bg="#FFFFFF",
+                fg="#0F172A",
+                activebackground="#FFFFFF",
+                selectcolor="#FFFFFF",
+                cursor="hand2",
+                anchor="w",
+            ).pack(fill="x", pady=2)
+
         self.autostart_var = tk.BooleanVar(value=is_autostart_enabled())
         tk.Checkbutton(
             settings_card,
@@ -595,6 +624,20 @@ class LanBridgeLauncherApp:
         ).pack(side="left", padx=(0, 10))
 
         if self._is_win:
+            tk.Button(
+                btn_row,
+                text="立即截图 (Ctrl+1)",
+                font=(ui_font, 10, "bold"),
+                bg="#EFF6FF",
+                fg="#2563EB",
+                activebackground="#DBEAFE",
+                activeforeground="#1D4ED8",
+                relief="flat",
+                padx=14,
+                pady=8,
+                cursor="hand2",
+                command=self.trigger_screenshot_from_panel,
+            ).pack(side="left", padx=(0, 10))
             tk.Button(
                 btn_row,
                 text="隐藏到右下角托盘",
@@ -713,6 +756,90 @@ class LanBridgeLauncherApp:
             if self.bus:
                 self.bus.publish("settings_updated", settings)
 
+    def toggle_screenshot_hotkey(self):
+        enabled = bool(self.screenshot_hk_var.get())
+        if self.db:
+            self.db.set_setting("screenshot_hotkey_enabled", enabled)
+        if enabled:
+            ok = self.hotkey_mgr.start()
+            if not ok and messagebox is not None:
+                messagebox.showwarning(
+                    "快捷键被占用",
+                    "Ctrl+1 全局快捷键当前已被其他软件（如其他截图工具）占用，请先关闭冲突热键后重新勾选。",
+                )
+        else:
+            self.hotkey_mgr.stop()
+
+    def schedule_screenshot(self):
+        if not self._closing:
+            try:
+                self.root.after(0, self._open_screenshot_overlay)
+            except Exception:
+                pass
+
+    def trigger_screenshot_from_panel(self):
+        """Hide control panel briefly before grabbing screen so the panel itself isn't in the way."""
+        if self._active_screenshot is not None:
+            return
+        was_visible = bool(self.root.winfo_viewable())
+        if was_visible:
+            self.root.withdraw()
+            self.root.update_idletasks()
+            self.root.after(180, self._open_screenshot_overlay)
+        else:
+            self._open_screenshot_overlay()
+
+    def _open_screenshot_overlay(self):
+        if self._closing or self._active_screenshot is not None:
+            return
+        try:
+            self._active_screenshot = ScreenshotOverlay(
+                parent=self.root,
+                on_complete=self._on_screenshot_captured,
+                on_close=self._on_screenshot_closed,
+            )
+        except Exception as e:
+            self._active_screenshot = None
+            if messagebox is not None:
+                messagebox.showerror("截图启动失败", f"无法打开截图窗口：\n{e}")
+
+    def _on_screenshot_closed(self):
+        self._active_screenshot = None
+
+    def _on_screenshot_captured(self, img):
+        """Save annotated screenshot to DB, push to Web clients via SSE, and copy to Windows clipboard."""
+        if not self.db:
+            return
+        try:
+            buf = io.BytesIO()
+            img.save(buf, format="PNG", optimize=True)
+            png_bytes = buf.getvalue()
+            h = self.db.hash_bytes(png_bytes)
+            filename = f"clip_{int(time.time())}_{uuid.uuid4().hex[:8]}.png"
+            full_path = os.path.join(self.db.clip_img_dir, filename)
+            with open(full_path, "wb") as f:
+                f.write(png_bytes)
+            w, ht = img.size
+
+            # Write to system clipboard first (watcher marks hash as ignored to prevent echo duplicate)
+            if self.watcher:
+                self.watcher.write_image_file(full_path)
+
+            item = self.db.add_clipboard_item(
+                content_type="image",
+                content=f"标注截图 {w}×{ht}",
+                content_hash=h,
+                source="windows",
+                source_label="Windows 截图",
+                image_filename=filename,
+                image_width=w,
+                image_height=ht,
+            )
+            if self.bus:
+                self.bus.publish("clipboard_added", item)
+        except Exception:
+            pass
+
     def toggle_autostart(self):
         desired = bool(self.autostart_var.get())
         ok = set_autostart(desired)
@@ -751,6 +878,11 @@ class LanBridgeLauncherApp:
         if self._closing:
             return
         self._closing = True
+        try:
+            if self.hotkey_mgr:
+                self.hotkey_mgr.stop()
+        except Exception:
+            pass
         try:
             if self.tray:
                 self.tray.stop()
