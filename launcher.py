@@ -14,7 +14,7 @@ import traceback
 import urllib.request
 import uuid
 import webbrowser
-from typing import Optional
+from typing import Callable, Optional
 
 # Ensure project directory is on sys.path regardless of working directory
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -43,6 +43,7 @@ except Exception:
     messagebox = None
 
 from flask import jsonify
+from PIL import Image, ImageDraw, ImageTk
 from werkzeug.serving import make_server
 
 from app import create_app, find_available_port
@@ -167,7 +168,6 @@ def set_autostart(enabled: bool) -> bool:
 
 
 def _local_opener():
-    # Bypass system HTTP proxy (e.g. Clash / sing-box) when talking to 127.0.0.1
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -199,14 +199,13 @@ def try_wake_existing_instance(port: int) -> bool:
                         "LanBridge 已在运行",
                         f"LanBridge 服务已在运行！\n\n"
                         f"局域网访问地址：\n{url}\n\n"
-                        f"本机访问地址：\nhttp://127.0.0.1:{port}\n\n"
                         f"是否立即在浏览器中打开？",
                     )
                     root.destroy()
                     if open_now:
                         webbrowser.open(f"http://127.0.0.1:{port}")
                 else:
-                    print(f"LanBridge 已在运行: {url} (本机 http://127.0.0.1:{port})")
+                    print(f"LanBridge 已在运行: {url}")
                 return True
     except Exception:
         pass
@@ -219,11 +218,90 @@ def _has_gui_display() -> bool:
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
+def _render_brand_badge(size: int = 28) -> Image.Image:
+    """Render 4x supersampled anti-aliased LanBridge rounded dark logo badge."""
+    ss = 4
+    s = size * ss
+    im = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle([0, 0, s - 1, s - 1], radius=int(s * 0.24), fill=(15, 23, 42, 255))
+    d.rounded_rectangle(
+        [int(s * 0.18), int(s * 0.35), int(s * 0.62), int(s * 0.65)],
+        radius=int(s * 0.15),
+        outline=(59, 130, 246, 255),
+        width=max(2, int(s * 0.085)),
+    )
+    d.rounded_rectangle(
+        [int(s * 0.38), int(s * 0.35), int(s * 0.82), int(s * 0.65)],
+        radius=int(s * 0.15),
+        outline=(255, 255, 255, 255),
+        width=max(2, int(s * 0.085)),
+    )
+    return im.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def _render_pill_switch(on: bool, width: int = 38, height: int = 22) -> Image.Image:
+    """Render 4x supersampled anti-aliased iOS/macOS style pill toggle switch."""
+    ss = 4
+    w, h = width * ss, height * ss
+    im = Image.new("RGBA", (w, h), (255, 255, 255, 255))
+    d = ImageDraw.Draw(im)
+    track_color = (37, 99, 235, 255) if on else (203, 213, 225, 255)
+    d.rounded_rectangle([0, 0, w - 1, h - 1], radius=h // 2, fill=track_color)
+
+    pad = int(2.5 * ss)
+    thumb_d = h - pad * 2
+    tx = (w - pad - thumb_d) if on else pad
+    d.ellipse([tx, pad, tx + thumb_d, pad + thumb_d], fill=(255, 255, 255, 255))
+    return im.resize((width, height), Image.Resampling.LANCZOS)
+
+
+class PillToggle(tk.Label):
+    """Crisp anti-aliased pill switch bound to a tk.BooleanVar."""
+
+    _img_cache = {}
+
+    def __init__(self, parent, variable: tk.BooleanVar, command: Callable[[], None], bg: str = "#FFFFFF"):
+        super().__init__(parent, bg=bg, bd=0, cursor="hand2")
+        self.variable = variable
+        self.command = command
+        self._refresh_image()
+        self.bind("<Button-1>", self._on_click)
+
+    def _get_photo(self, state: bool) -> ImageTk.PhotoImage:
+        if state not in PillToggle._img_cache:
+            PillToggle._img_cache[state] = ImageTk.PhotoImage(_render_pill_switch(state))
+        return PillToggle._img_cache[state]
+
+    def _refresh_image(self):
+        photo = self._get_photo(bool(self.variable.get()))
+        self.configure(image=photo)
+        self._photo_ref = photo
+
+    def _on_click(self, _event=None):
+        self.variable.set(not bool(self.variable.get()))
+        self._refresh_image()
+        if self.command:
+            self.command()
+
+    def sync(self):
+        self._refresh_image()
+
+
 class LanBridgeLauncherApp:
+    """
+    Minimalist two-view desktop utility window:
+      - Main View: compact LAN URL hero card, 1-line receive folder shortcut, primary browser CTA.
+      - Settings View: progressive disclosure for receive folder picker & 4 system pill switches.
+    """
+
+    WIN_WIDTH = 448
+
     def __init__(self, port: int, lan_urls: list, server, watcher, db=None, bus=None, start_silent: bool = False):
         self.port = port
         self.lan_urls = lan_urls
         self.primary_url = lan_urls[0]["url"] if lan_urls else f"http://127.0.0.1:{port}"
+        self.adapter_name = lan_urls[0].get("adapter", "") if lan_urls else ""
         self.local_url = f"http://127.0.0.1:{port}"
         self.server = server
         self.watcher = watcher
@@ -233,13 +311,14 @@ class LanBridgeLauncherApp:
         self._shown_tray_hint = start_silent
         self._is_win = sys.platform == "win32"
         self._is_mac = sys.platform == "darwin"
+        self._current_view = "main"
         self._active_screenshot: Optional[ScreenshotOverlay] = None
         self.hotkey_mgr = GlobalHotkeyManager(on_trigger=self.schedule_screenshot)
 
         ico = ensure_tray_icon_file(ICON_PATH)
 
         self.root = tk.Tk()
-        self.root.title("LanBridge · 局域网剪贴板与传文件")
+        self.root.title("LanBridge")
         self.root.configure(bg="#F4F6F9")
         self.root.resizable(False, False)
         if self._is_win:
@@ -249,7 +328,9 @@ class LanBridgeLauncherApp:
                 pass
 
         self._build_ui()
-        self._center_window(540, 610)
+        self._show_view("main", center=True)
+
+        self.root.bind("<Escape>", self._on_escape)
 
         if start_silent and (self._is_win or self._is_mac):
             self.root.withdraw()
@@ -265,14 +346,11 @@ class LanBridgeLauncherApp:
                 on_exit=self.schedule_exit,
             )
             self.tray.start()
-            # Start Ctrl+1 global screenshot hotkey if enabled in settings
             cur_s = self.db.get_settings() if self.db else {"screenshot_hotkey_enabled": True}
             if cur_s.get("screenshot_hotkey_enabled", True):
                 self.hotkey_mgr.start()
         elif self._is_mac:
             self.tray = None
-            # macOS standard behavior: closing window hides it while keeping app alive in Dock;
-            # clicking Dock icon reopens window, and Dock -> Quit (or Cmd+Q) stops server cleanly.
             self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
             try:
                 self.root.createcommand("::tk::mac::ReopenApplication", self.schedule_show)
@@ -283,15 +361,20 @@ class LanBridgeLauncherApp:
             self.tray = None
             self.root.protocol("WM_DELETE_WINDOW", self.quit_app)
 
-    def _center_window(self, w: int, h: int):
+    def _fit_window_height(self, center: bool = False):
         self.root.update_idletasks()
-        req_w = max(w, self.root.winfo_reqwidth() + 20)
-        req_h = max(h, self.root.winfo_reqheight() + 20)
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
-        x = max(0, (sw - req_w) // 2)
-        y = max(0, (sh - req_h) // 2 - 30)
-        self.root.geometry(f"{req_w}x{req_h}+{x}+{y}")
+        req_h = self.root.winfo_reqheight()
+        w = self.WIN_WIDTH
+        if center:
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
+            x = max(0, (sw - w) // 2)
+            y = max(0, (sh - req_h) // 2 - 24)
+            self.root.geometry(f"{w}x{req_h}+{x}+{y}")
+        else:
+            x = self.root.winfo_x()
+            y = self.root.winfo_y()
+            self.root.geometry(f"{w}x{req_h}+{x}+{y}")
 
     def _bring_to_front(self):
         self.root.deiconify()
@@ -303,313 +386,206 @@ class LanBridgeLauncherApp:
         if self._is_win:
             self.root.attributes("-topmost", True)
             self.root.focus_force()
-            self.root.after(350, lambda: self.root.attributes("-topmost", False))
+            self.root.after(300, lambda: self.root.attributes("-topmost", False))
+
+    def _on_escape(self, _event=None):
+        if self._current_view == "settings":
+            self._show_view("main", center=False)
+
+    def _show_view(self, view_name: str, center: bool = False):
+        self._current_view = view_name
+        if view_name == "settings":
+            self.main_frame.pack_forget()
+            self.settings_frame.pack(fill="both", expand=True)
+        else:
+            self.settings_frame.pack_forget()
+            self.main_frame.pack(fill="both", expand=True)
+        self._fit_window_height(center=center)
+
+    # ==================== Studio Minimalist UI ====================
 
     def _build_ui(self):
         if self._is_win:
-            ui_font, mono_font, os_label, copy_key, paste_key = (
-                "Microsoft YaHei UI", "Consolas", "Windows", "Ctrl+C", "Ctrl+V"
-            )
+            ui_font, mono_font, os_label, copy_key = "Microsoft YaHei UI", "Consolas", "Windows", "Ctrl+C"
         elif self._is_mac:
-            ui_font, mono_font, os_label, copy_key, paste_key = (
-                "PingFang SC", "Menlo", "Mac", "Cmd+C", "Cmd+V"
-            )
+            ui_font, mono_font, os_label, copy_key = "PingFang SC", "Menlo", "Mac", "Cmd+C"
         else:
-            ui_font, mono_font, os_label, copy_key, paste_key = (
-                "Sans", "Monospace", "Linux", "Ctrl+C", "Ctrl+V"
-            )
+            ui_font, mono_font, os_label, copy_key = "Sans", "Monospace", "Linux", "Ctrl+C"
 
-        font_title = (ui_font, 15, "bold")
-        font_body = (ui_font, 10)
-        font_label = (ui_font, 9, "bold")
-        font_mono = (mono_font, 12, "bold")
-        font_small = (ui_font, 9)
+        self._ui_font = ui_font
+        self._mono_font = mono_font
 
-        container = tk.Frame(self.root, bg="#F4F6F9", padx=22, pady=18)
-        container.pack(fill="both", expand=True)
+        current_settings = (
+            self.db.get_settings()
+            if self.db
+            else {
+                "watcher_enabled": True,
+                "auto_sync_to_windows": True,
+                "screenshot_hotkey_enabled": True,
+            }
+        )
+        current_save_dir = self.db.get_save_dir() if self.db else get_default_save_dir()
+        self.save_dir_var = tk.StringVar(value=current_save_dir)
 
-        header = tk.Frame(container, bg="#F4F6F9")
-        header.pack(fill="x", pady=(0, 6))
+        # -------------------- VIEW 1: MAIN VIEW --------------------
+        self.main_frame = tk.Frame(self.root, bg="#F4F6F9", padx=22, pady=18)
 
-        tk.Label(header, text="LanBridge", font=font_title, bg="#F4F6F9", fg="#0F172A").pack(side="left")
+        # Top Bar: Brand + Live Status + Settings Trigger
+        top_bar = tk.Frame(self.main_frame, bg="#F4F6F9")
+        top_bar.pack(fill="x", pady=(0, 16))
 
+        brand_left = tk.Frame(top_bar, bg="#F4F6F9")
+        brand_left.pack(side="left")
+
+        self._brand_photo = ImageTk.PhotoImage(_render_brand_badge(26))
+        tk.Label(brand_left, image=self._brand_photo, bg="#F4F6F9", bd=0).pack(side="left", padx=(0, 9))
         tk.Label(
-            header,
-            text="  ● 后台运行中  ",
-            font=(ui_font, 9, "bold"),
-            bg="#ECFDF5",
-            fg="#059669",
-            pady=3,
-        ).pack(side="right")
-
-        tk.Label(
-            container,
-            text=f"{os_label} {copy_key} 剪贴板监听已开启（保留近 100 条），支持大文件断点续传。",
-            font=font_small,
+            brand_left,
+            text="LanBridge",
+            font=(ui_font, 14, "bold"),
             bg="#F4F6F9",
-            fg="#475569",
-            anchor="w",
-        ).pack(fill="x", pady=(0, 14))
+            fg="#0F172A",
+        ).pack(side="left", padx=(0, 10))
 
-        # Primary LAN URL Card
-        lan_card = tk.Frame(
-            container,
+        tk.Label(
+            brand_left,
+            text=" ● 运行中 ",
+            font=(ui_font, 8, "bold"),
+            bg="#DCFCE7",
+            fg="#15803D",
+            padx=6,
+            pady=2,
+        ).pack(side="left")
+
+        settings_btn = tk.Button(
+            top_bar,
+            text="设置",
+            font=(ui_font, 9, "bold"),
+            bg="#E8EDF5",
+            fg="#334155",
+            activebackground="#DCE3EE",
+            activeforeground="#0F172A",
+            relief="flat",
+            bd=0,
+            padx=13,
+            pady=4,
+            cursor="hand2",
+            command=lambda: self._show_view("settings"),
+        )
+        settings_btn.pack(side="right")
+
+        # Hero Card: LAN Access URL
+        url_card = tk.Frame(
+            self.main_frame,
             bg="#FFFFFF",
-            highlightbackground="#CBD5E1",
+            highlightbackground="#E2E8F0",
             highlightthickness=1,
             padx=16,
             pady=14,
         )
-        lan_card.pack(fill="x", pady=(0, 12))
+        url_card.pack(fill="x", pady=(0, 10))
+
+        url_meta = tk.Frame(url_card, bg="#FFFFFF")
+        url_meta.pack(fill="x", pady=(0, 6))
 
         tk.Label(
-            lan_card,
-            text="Mac / 手机浏览器访问地址（同一局域网下打开）",
-            font=font_label,
+            url_meta,
+            text="局域网访问地址",
+            font=(ui_font, 9, "bold"),
             bg="#FFFFFF",
-            fg="#2563EB",
-            anchor="w",
-        ).pack(fill="x", pady=(0, 8))
+            fg="#64748B",
+        ).pack(side="left")
 
-        lan_row = tk.Frame(lan_card, bg="#FFFFFF")
-        lan_row.pack(fill="x")
+        if self.adapter_name:
+            short_adapter = self.adapter_name.replace("以太网适配器 ", "").replace("无线局域网适配器 ", "")
+            tk.Label(
+                url_meta,
+                text=short_adapter,
+                font=(ui_font, 8),
+                bg="#FFFFFF",
+                fg="#94A3B8",
+            ).pack(side="right")
+
+        url_row = tk.Frame(url_card, bg="#FFFFFF")
+        url_row.pack(fill="x")
 
         self.lan_entry = tk.Entry(
-            lan_row,
-            font=font_mono,
-            bg="#EDF1F7",
+            url_row,
+            font=(mono_font, 13, "bold"),
+            bg="#FFFFFF",
             fg="#0F172A",
             relief="flat",
-            bd=6,
-            readonlybackground="#EDF1F7",
+            bd=0,
+            readonlybackground="#FFFFFF",
         )
         self.lan_entry.insert(0, self.primary_url)
         self.lan_entry.configure(state="readonly")
-        self.lan_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.lan_entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
 
         self.copy_btn = tk.Button(
-            lan_row,
-            text="复制地址",
+            url_row,
+            text="复制",
             font=(ui_font, 9, "bold"),
             bg="#EFF6FF",
             fg="#2563EB",
             activebackground="#DBEAFE",
             activeforeground="#1D4ED8",
             relief="flat",
-            padx=12,
-            pady=6,
+            bd=0,
+            padx=14,
+            pady=5,
             cursor="hand2",
             command=self.copy_lan_url,
         )
         self.copy_btn.pack(side="right")
 
-        if self.lan_urls:
-            adapter_name = self.lan_urls[0].get("adapter", "")
-            if adapter_name:
-                tk.Label(
-                    lan_card,
-                    text=f"网卡：{adapter_name}",
-                    font=(ui_font, 8),
-                    bg="#FFFFFF",
-                    fg="#64748B",
-                    anchor="w",
-                ).pack(fill="x", pady=(6, 0))
-
-        # Localhost Card
-        local_card = tk.Frame(
-            container,
+        # Quiet 1-line Receive Directory Summary Bar
+        dir_bar = tk.Frame(
+            self.main_frame,
             bg="#FFFFFF",
             highlightbackground="#E2E8F0",
             highlightthickness=1,
-            padx=16,
-            pady=12,
+            padx=14,
+            pady=9,
         )
-        local_card.pack(fill="x", pady=(0, 14))
-
-        local_row = tk.Frame(local_card, bg="#FFFFFF")
-        local_row.pack(fill="x")
-
-        tk.Label(local_row, text="本机地址：", font=font_body, bg="#FFFFFF", fg="#475569").pack(side="left")
-        tk.Label(local_row, text=self.local_url, font=(mono_font, 11, "bold"), bg="#FFFFFF", fg="#0F172A").pack(
-            side="left"
-        )
-
-        # Auto-Save Directory Card
-        current_save_dir = self.db.get_save_dir() if self.db else get_default_save_dir()
-        save_card = tk.Frame(
-            container,
-            bg="#FFFFFF",
-            highlightbackground="#E2E8F0",
-            highlightthickness=1,
-            padx=16,
-            pady=12,
-        )
-        save_card.pack(fill="x", pady=(0, 12))
+        dir_bar.pack(fill="x", pady=(0, 16))
 
         tk.Label(
-            save_card,
-            text="文件接收保存目录（网页上传后自动存入此文件夹，无需二次下载）",
-            font=font_label,
+            dir_bar,
+            text="保存目录",
+            font=(ui_font, 9),
+            bg="#FFFFFF",
+            fg="#64748B",
+        ).pack(side="left", padx=(0, 10))
+
+        tk.Label(
+            dir_bar,
+            textvariable=self.save_dir_var,
+            font=(mono_font, 9),
             bg="#FFFFFF",
             fg="#0F172A",
             anchor="w",
-        ).pack(fill="x", pady=(0, 8))
-
-        save_row = tk.Frame(save_card, bg="#FFFFFF")
-        save_row.pack(fill="x")
-
-        self.save_dir_var = tk.StringVar(value=current_save_dir)
-        self.save_dir_entry = tk.Entry(
-            save_row,
-            textvariable=self.save_dir_var,
-            font=(mono_font, 10),
-            bg="#EDF1F7",
-            fg="#0F172A",
-            relief="flat",
-            bd=6,
-            readonlybackground="#EDF1F7",
-        )
-        self.save_dir_entry.configure(state="readonly")
-        self.save_dir_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ).pack(side="left", fill="x", expand=True)
 
         tk.Button(
-            save_row,
-            text="更改目录",
+            dir_bar,
+            text="打开",
             font=(ui_font, 9, "bold"),
-            bg="#EFF6FF",
+            bg="#FFFFFF",
             fg="#2563EB",
-            activebackground="#DBEAFE",
+            activebackground="#EFF6FF",
             activeforeground="#1D4ED8",
             relief="flat",
-            padx=10,
-            pady=5,
-            cursor="hand2",
-            command=self.choose_save_dir,
-        ).pack(side="left", padx=(0, 6))
-
-        tk.Button(
-            save_row,
-            text="打开目录",
-            font=(ui_font, 9),
-            bg="#F8FAFC",
-            fg="#0F172A",
-            activebackground="#E2E8F0",
-            relief="solid",
-            bd=1,
-            padx=10,
-            pady=4,
+            bd=0,
+            padx=6,
+            pady=1,
             cursor="hand2",
             command=self.open_save_dir,
         ).pack(side="right")
 
-        # Sync & Startup Settings Card
-        current_settings = (
-            self.db.get_settings()
-            if self.db
-            else {"watcher_enabled": True, "auto_sync_to_windows": True}
-        )
-        settings_card = tk.Frame(
-            container,
-            bg="#FFFFFF",
-            highlightbackground="#E2E8F0",
-            highlightthickness=1,
-            padx=16,
-            pady=12,
-        )
-        settings_card.pack(fill="x", pady=(0, 12))
-
-        tk.Label(
-            settings_card,
-            text=f"{os_label} 同步与启动设置",
-            font=font_label,
-            bg="#FFFFFF",
-            fg="#0F172A",
-            anchor="w",
-        ).pack(fill="x", pady=(0, 6))
-
-        self.watcher_var = tk.BooleanVar(value=bool(current_settings.get("watcher_enabled", True)))
-        tk.Checkbutton(
-            settings_card,
-            text=f"监听 {os_label} {copy_key}（复制文字或截图自动同步到网页）",
-            variable=self.watcher_var,
-            command=self.toggle_watcher,
-            font=(ui_font, 9),
-            bg="#FFFFFF",
-            fg="#0F172A",
-            activebackground="#FFFFFF",
-            selectcolor="#FFFFFF",
-            cursor="hand2",
-            anchor="w",
-        ).pack(fill="x", pady=2)
-
-        self.auto_sync_var = tk.BooleanVar(value=bool(current_settings.get("auto_sync_to_windows", True)))
-        tk.Checkbutton(
-            settings_card,
-            text=f"自动写入 {os_label} 剪贴板（其他设备发送内容直接 {paste_key} 粘贴）",
-            variable=self.auto_sync_var,
-            command=self.toggle_auto_sync,
-            font=(ui_font, 9),
-            bg="#FFFFFF",
-            fg="#0F172A",
-            activebackground="#FFFFFF",
-            selectcolor="#FFFFFF",
-            cursor="hand2",
-            anchor="w",
-        ).pack(fill="x", pady=2)
-
-        if self._is_win:
-            self.screenshot_hk_var = tk.BooleanVar(
-                value=bool(current_settings.get("screenshot_hotkey_enabled", True))
-            )
-            tk.Checkbutton(
-                settings_card,
-                text="启用 Ctrl+1 快捷截图与标注（支持窗口吸附、箭头、序号、马赛克并自动同步）",
-                variable=self.screenshot_hk_var,
-                command=self.toggle_screenshot_hotkey,
-                font=(ui_font, 9),
-                bg="#FFFFFF",
-                fg="#0F172A",
-                activebackground="#FFFFFF",
-                selectcolor="#FFFFFF",
-                cursor="hand2",
-                anchor="w",
-            ).pack(fill="x", pady=2)
-
-        self.autostart_var = tk.BooleanVar(value=is_autostart_enabled())
-        tk.Checkbutton(
-            settings_card,
-            text="开机自动静默启动（Windows 托盘 / macOS LaunchAgent / Linux XDG）",
-            variable=self.autostart_var,
-            command=self.toggle_autostart,
-            font=(ui_font, 9),
-            bg="#FFFFFF",
-            fg="#0F172A",
-            activebackground="#FFFFFF",
-            selectcolor="#FFFFFF",
-            cursor="hand2",
-            anchor="w",
-        ).pack(fill="x", pady=2)
-
-        if self._is_win:
-            tip_text = "关闭此窗口会自动隐藏到右下角托盘继续运行；右键托盘图标可「打开」或「退出」。"
-        elif self._is_mac:
-            tip_text = "关闭此窗口会在后台继续运行；点击程序坞（Dock）图标可重新唤出，右键图标选退出可关闭。"
-        else:
-            tip_text = "提示：点击「最小化」可在后台持续运行；命令行运行可加 --cli 参数。"
-        tk.Label(
-            container,
-            text=tip_text,
-            font=(ui_font, 9),
-            bg="#F4F6F9",
-            fg="#64748B",
-            anchor="w",
-        ).pack(fill="x", pady=(0, 12))
-
-        btn_row = tk.Frame(container, bg="#F4F6F9")
-        btn_row.pack(fill="x")
-
-        tk.Button(
-            btn_row,
+        # Primary Full-Width CTA (no redundant screenshot/hide buttons!)
+        open_web_btn = tk.Button(
+            self.main_frame,
             text="在浏览器打开",
             font=(ui_font, 10, "bold"),
             bg="#2563EB",
@@ -617,94 +593,245 @@ class LanBridgeLauncherApp:
             activebackground="#1D4ED8",
             activeforeground="#FFFFFF",
             relief="flat",
-            padx=16,
-            pady=8,
+            bd=0,
+            pady=9,
             cursor="hand2",
             command=self.open_browser,
-        ).pack(side="left", padx=(0, 10))
+        )
+        open_web_btn.pack(fill="x", pady=(0, 10))
 
         if self._is_win:
-            tk.Button(
-                btn_row,
-                text="立即截图 (Ctrl+1)",
-                font=(ui_font, 10, "bold"),
-                bg="#EFF6FF",
-                fg="#2563EB",
-                activebackground="#DBEAFE",
-                activeforeground="#1D4ED8",
-                relief="flat",
-                padx=14,
-                pady=8,
-                cursor="hand2",
-                command=self.trigger_screenshot_from_panel,
-            ).pack(side="left", padx=(0, 10))
-            tk.Button(
-                btn_row,
-                text="隐藏到右下角托盘",
-                font=(ui_font, 10),
-                bg="#FFFFFF",
-                fg="#0F172A",
-                activebackground="#E2E8F0",
-                relief="solid",
-                bd=1,
-                padx=14,
-                pady=7,
-                cursor="hand2",
-                command=self.hide_to_tray,
-            ).pack(side="left")
+            foot_note = "Ctrl+1 快捷截图  ·  关闭窗口自动驻留右下角托盘"
         elif self._is_mac:
+            foot_note = "关闭窗口后台继续运行  ·  点击 Dock 图标重新唤出"
+        else:
+            foot_note = "命令行无界面运行可添加 --cli 参数"
+
+        tk.Label(
+            self.main_frame,
+            text=foot_note,
+            font=(ui_font, 8),
+            bg="#F4F6F9",
+            fg="#94A3B8",
+        ).pack()
+
+        # -------------------- VIEW 2: SETTINGS VIEW --------------------
+        self.settings_frame = tk.Frame(self.root, bg="#F4F6F9", padx=22, pady=18)
+
+        st_header = tk.Frame(self.settings_frame, bg="#F4F6F9")
+        st_header.pack(fill="x", pady=(0, 14))
+
+        back_btn = tk.Button(
+            st_header,
+            text="← 返回",
+            font=(ui_font, 9, "bold"),
+            bg="#E8EDF5",
+            fg="#334155",
+            activebackground="#DCE3EE",
+            activeforeground="#0F172A",
+            relief="flat",
+            bd=0,
+            padx=11,
+            pady=4,
+            cursor="hand2",
+            command=lambda: self._show_view("main"),
+        )
+        back_btn.pack(side="left")
+
+        tk.Label(
+            st_header,
+            text="偏好设置",
+            font=(ui_font, 12, "bold"),
+            bg="#F4F6F9",
+            fg="#0F172A",
+        ).pack(side="left", padx=(12, 0))
+
+        # Settings Section 1: Receive Directory Picker
+        folder_card = tk.Frame(
+            self.settings_frame,
+            bg="#FFFFFF",
+            highlightbackground="#E2E8F0",
+            highlightthickness=1,
+            padx=16,
+            pady=12,
+        )
+        folder_card.pack(fill="x", pady=(0, 12))
+
+        tk.Label(
+            folder_card,
+            text="文件接收保存目录",
+            font=(ui_font, 9, "bold"),
+            bg="#FFFFFF",
+            fg="#64748B",
+            anchor="w",
+        ).pack(fill="x", pady=(0, 8))
+
+        folder_row = tk.Frame(folder_card, bg="#FFFFFF")
+        folder_row.pack(fill="x")
+
+        self.save_dir_entry = tk.Entry(
+            folder_row,
+            textvariable=self.save_dir_var,
+            font=(mono_font, 9),
+            bg="#F4F6F9",
+            fg="#0F172A",
+            relief="flat",
+            bd=5,
+            readonlybackground="#F4F6F9",
+        )
+        self.save_dir_entry.configure(state="readonly")
+        self.save_dir_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        tk.Button(
+            folder_row,
+            text="更改",
+            font=(ui_font, 9, "bold"),
+            bg="#EFF6FF",
+            fg="#2563EB",
+            activebackground="#DBEAFE",
+            activeforeground="#1D4ED8",
+            relief="flat",
+            bd=0,
+            padx=11,
+            pady=4,
+            cursor="hand2",
+            command=self.choose_save_dir,
+        ).pack(side="left", padx=(0, 6))
+
+        tk.Button(
+            folder_row,
+            text="打开",
+            font=(ui_font, 9, "bold"),
+            bg="#E8EDF5",
+            fg="#334155",
+            activebackground="#DCE3EE",
+            relief="flat",
+            bd=0,
+            padx=11,
+            pady=4,
+            cursor="hand2",
+            command=self.open_save_dir,
+        ).pack(side="right")
+
+        # Settings Section 2: Clean Grouped Toggle List
+        toggles_card = tk.Frame(
+            self.settings_frame,
+            bg="#FFFFFF",
+            highlightbackground="#E2E8F0",
+            highlightthickness=1,
+            padx=16,
+            pady=4,
+        )
+        toggles_card.pack(fill="x")
+
+        self.watcher_var = tk.BooleanVar(value=bool(current_settings.get("watcher_enabled", True)))
+        self._add_toggle_row(
+            toggles_card,
+            title=f"监听本机 {copy_key} 剪贴板",
+            subtitle="复制文字或截图时自动同步到网页端",
+            variable=self.watcher_var,
+            command=self.toggle_watcher,
+            show_divider=True,
+        )
+
+        self.auto_sync_var = tk.BooleanVar(value=bool(current_settings.get("auto_sync_to_windows", True)))
+        self._add_toggle_row(
+            toggles_card,
+            title=f"自动写入 {os_label} 剪贴板",
+            subtitle="其他设备发送的内容可直接在本机粘贴",
+            variable=self.auto_sync_var,
+            command=self.toggle_auto_sync,
+            show_divider=True,
+        )
+
+        if self._is_win:
+            self.screenshot_hk_var = tk.BooleanVar(
+                value=bool(current_settings.get("screenshot_hotkey_enabled", True))
+            )
+            self._add_toggle_row(
+                toggles_card,
+                title="启用 Ctrl+1 快捷截图",
+                subtitle="支持窗口吸附、长截图、OCR 识别与图形马赛克标注",
+                variable=self.screenshot_hk_var,
+                command=self.toggle_screenshot_hotkey,
+                show_divider=True,
+            )
+
+        self.autostart_var = tk.BooleanVar(value=is_autostart_enabled())
+        self._add_toggle_row(
+            toggles_card,
+            title="开机自动静默启动",
+            subtitle="登录系统时自动在后台驻留运行，不弹窗打扰",
+            variable=self.autostart_var,
+            command=self.toggle_autostart,
+            show_divider=False,
+        )
+
+        if self._is_mac:
             tk.Button(
-                btn_row,
-                text="隐藏到后台",
-                font=(ui_font, 10),
-                bg="#FFFFFF",
-                fg="#0F172A",
-                activebackground="#E2E8F0",
-                relief="solid",
-                bd=1,
-                padx=14,
-                pady=7,
-                cursor="hand2",
-                command=self.hide_to_tray,
-            ).pack(side="left", padx=(0, 8))
-            tk.Button(
-                btn_row,
-                text="退出服务",
-                font=(ui_font, 10),
+                self.settings_frame,
+                text="退出 LanBridge 服务",
+                font=(ui_font, 9, "bold"),
                 bg="#FEF2F2",
                 fg="#DC2626",
                 activebackground="#FEE2E2",
                 relief="flat",
-                padx=12,
-                pady=8,
-                cursor="hand2",
-                command=self.quit_app,
-            ).pack(side="right")
-        else:
-            tk.Button(
-                btn_row,
-                text="最小化",
-                font=(ui_font, 10),
-                bg="#FFFFFF",
-                fg="#0F172A",
-                activebackground="#E2E8F0",
-                relief="solid",
-                bd=1,
-                padx=14,
+                bd=0,
                 pady=7,
                 cursor="hand2",
-                command=self.root.iconify,
-            ).pack(side="left")
+                command=self.quit_app,
+            ).pack(fill="x", pady=(12, 0))
+
+    def _add_toggle_row(
+        self,
+        parent: tk.Frame,
+        title: str,
+        subtitle: str,
+        variable: tk.BooleanVar,
+        command: Callable[[], None],
+        show_divider: bool = True,
+    ):
+        row = tk.Frame(parent, bg="#FFFFFF", pady=9)
+        row.pack(fill="x")
+
+        text_col = tk.Frame(row, bg="#FFFFFF")
+        text_col.pack(side="left", fill="x", expand=True, padx=(0, 12))
+
+        tk.Label(
+            text_col,
+            text=title,
+            font=(self._ui_font, 9, "bold"),
+            bg="#FFFFFF",
+            fg="#0F172A",
+            anchor="w",
+        ).pack(fill="x")
+
+        tk.Label(
+            text_col,
+            text=subtitle,
+            font=(self._ui_font, 8),
+            bg="#FFFFFF",
+            fg="#64748B",
+            anchor="w",
+        ).pack(fill="x")
+
+        sw = PillToggle(row, variable=variable, command=command, bg="#FFFFFF")
+        sw.pack(side="right")
+
+        if show_divider:
+            tk.Frame(parent, height=1, bg="#F1F5F9").pack(fill="x")
+
+    # ==================== Actions ====================
 
     def copy_lan_url(self):
         try:
             self.root.clipboard_clear()
             self.root.clipboard_append(self.primary_url)
             self.root.update()
-            self.copy_btn.configure(text="已复制 ✓", bg="#ECFDF5", fg="#059669")
+            self.copy_btn.configure(text="已复制", bg="#DCFCE7", fg="#15803D")
             self.root.after(
-                1800,
-                lambda: self.copy_btn.configure(text="复制地址", bg="#EFF6FF", fg="#2563EB"),
+                1600,
+                lambda: self.copy_btn.configure(text="复制", bg="#EFF6FF", fg="#2563EB"),
             )
         except Exception:
             pass
@@ -763,9 +890,10 @@ class LanBridgeLauncherApp:
         if enabled:
             ok = self.hotkey_mgr.start()
             if not ok and messagebox is not None:
+                self.screenshot_hk_var.set(False)
                 messagebox.showwarning(
                     "快捷键被占用",
-                    "Ctrl+1 全局快捷键当前已被其他软件（如其他截图工具）占用，请先关闭冲突热键后重新勾选。",
+                    "Ctrl+1 全局快捷键当前已被其他软件占用，请先关闭冲突热键后重试。",
                 )
         else:
             self.hotkey_mgr.stop()
@@ -777,18 +905,6 @@ class LanBridgeLauncherApp:
             except Exception:
                 pass
 
-    def trigger_screenshot_from_panel(self):
-        """Hide control panel briefly before grabbing screen so the panel itself isn't in the way."""
-        if self._active_screenshot is not None:
-            return
-        was_visible = bool(self.root.winfo_viewable())
-        if was_visible:
-            self.root.withdraw()
-            self.root.update_idletasks()
-            self.root.after(180, self._open_screenshot_overlay)
-        else:
-            self._open_screenshot_overlay()
-
     def _open_screenshot_overlay(self):
         if self._closing or self._active_screenshot is not None:
             return
@@ -797,6 +913,8 @@ class LanBridgeLauncherApp:
                 parent=self.root,
                 on_complete=self._on_screenshot_captured,
                 on_close=self._on_screenshot_closed,
+                on_ocr_text=self._on_ocr_text_synced,
+                icon_path=ICON_PATH,
             )
         except Exception as e:
             self._active_screenshot = None
@@ -806,8 +924,34 @@ class LanBridgeLauncherApp:
     def _on_screenshot_closed(self):
         self._active_screenshot = None
 
+    def _on_ocr_text_synced(self, text: str) -> bool:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return False
+        wrote_clip = False
+        try:
+            if self.watcher:
+                wrote_clip = bool(self.watcher.write_text(cleaned))
+        except Exception:
+            wrote_clip = False
+
+        if self.db:
+            try:
+                h = self.db.hash_text(cleaned)
+                item = self.db.add_clipboard_item(
+                    content_type="text",
+                    content=cleaned,
+                    content_hash=h,
+                    source="windows",
+                    source_label="Windows OCR",
+                )
+                if self.bus:
+                    self.bus.publish("clipboard_added", item)
+            except Exception:
+                pass
+        return wrote_clip
+
     def _on_screenshot_captured(self, img):
-        """Save annotated screenshot to DB, push to Web clients via SSE, and copy to Windows clipboard."""
         if not self.db:
             return
         try:
@@ -821,16 +965,19 @@ class LanBridgeLauncherApp:
                 f.write(png_bytes)
             w, ht = img.size
 
-            # Write to system clipboard first (watcher marks hash as ignored to prevent echo duplicate)
             if self.watcher:
                 self.watcher.write_image_file(full_path)
 
+            is_long = ht > int(w * 1.8) and ht > 1000
+            caption = f"长截图 {w}×{ht}" if is_long else f"标注截图 {w}×{ht}"
+            src_lbl = "Windows 长截图" if is_long else "Windows 截图"
+
             item = self.db.add_clipboard_item(
                 content_type="image",
-                content=f"标注截图 {w}×{ht}",
+                content=caption,
                 content_hash=h,
                 source="windows",
-                source_label="Windows 截图",
+                source_label=src_lbl,
                 image_filename=filename,
                 image_width=w,
                 image_height=ht,
@@ -944,7 +1091,7 @@ def run_cli_mode(port: int, lan_urls: list, server, watcher):
 
 def main():
     parser = argparse.ArgumentParser(description="LanBridge - 局域网剪贴板与大文件断点续传")
-    parser.add_argument("--silent", action="store_true", help="静默启动到托盘（Windows）")
+    parser.add_argument("--silent", action="store_true", help="静默启动到托盘（Windows/macOS）")
     parser.add_argument("--cli", action="store_true", help="以纯命令行/后台服务模式启动（不弹窗）")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="监听端口（默认 8787）")
     args, _ = parser.parse_known_args()

@@ -55,6 +55,20 @@ def build_windows(version: str, release_dir: str, dist_dir: str):
         f"{os.path.join(ROOT_DIR, 'static')}{os.pathsep}static",
         "--hidden-import",
         "win32timezone",
+        "--exclude-module",
+        "numpy",
+        "--exclude-module",
+        "cv2",
+        "--exclude-module",
+        "onnxruntime",
+        "--exclude-module",
+        "rapidocr_onnxruntime",
+        "--exclude-module",
+        "PySide6",
+        "--exclude-module",
+        "matplotlib",
+        "--exclude-module",
+        "scipy",
         os.path.join(ROOT_DIR, "launcher.py"),
     ]
     print("Running PyInstaller (Windows):", " ".join(cmd))
@@ -73,8 +87,8 @@ def build_windows(version: str, release_dir: str, dist_dir: str):
         "1. 双击 LanBridge.exe 即可启动服务（无需安装 Python）。\r\n"
         "2. 弹窗中会显示局域网访问地址（例如 http://192.168.x.x:8787），\r\n"
         "   在 Mac / iPhone / 其他设备浏览器打开该地址即可同步剪贴板与传输大文件。\r\n"
-        "3. 按 Ctrl+1 可随时触发快捷截图（支持窗口自动吸附、形状/箭头/铅笔/序号/马赛克标注），\r\n"
-        "   按 Enter 完成后自动复制到系统剪贴板并同步到网页端。\r\n"
+        "3. 按 Ctrl+1 可随时触发快捷截图（支持窗口自动吸附、形状/箭头/铅笔/序号/马赛克标注、\r\n"
+        "   鼠标滚轮长截图拼接与 OCR 文字识别），完成后自动复制到系统剪贴板并同步到网页端。\r\n"
         "4. 关闭主窗口会自动隐藏到右下角系统托盘继续在后台运行；\r\n"
         "   右键托盘图标可选择「打开」或「退出」。\r\n"
         "5. 上传的文件默认自动保存在本机 Downloads\\LanBridge 目录（可在面板随时更改目录）。\r\n"
@@ -362,7 +376,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Build standalone Windows / macOS (.dmg) / Linux release for LanBridge"
     )
-    parser.add_argument("--version", default="v1.5.1", help="Release version tag, e.g. v1.5.1")
+    parser.add_argument("--version", default="v1.6.0", help="Release version tag, e.g. v1.6.0")
     args = parser.parse_args()
     version = args.version.strip()
 

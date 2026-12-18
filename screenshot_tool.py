@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import ctypes
 from ctypes import wintypes
 import io
@@ -6,11 +8,19 @@ import os
 import sys
 import threading
 import time
-import tkinter as tk
-from tkinter import colorchooser, filedialog
+try:
+    import tkinter as tk
+    from tkinter import colorchooser, filedialog
+except Exception:
+    tk = None  # type: ignore
+    colorchooser = None  # type: ignore
+    filedialog = None  # type: ignore
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageGrab, ImageTk
+
+from long_screenshot import LongScreenshotSession
+from ocr_tool import OcrResultDialog
 
 if sys.platform == "win32":
     import win32con
@@ -262,10 +272,15 @@ class ScreenshotOverlay:
         parent: tk.Tk,
         on_complete: Callable[[Image.Image], None],
         on_close: Optional[Callable[[], None]] = None,
+        on_ocr_text: Optional[Callable[[str], bool]] = None,
+        icon_path: Optional[str] = None,
     ):
         self.parent = parent
         self.on_complete = on_complete
         self.on_close = on_close
+        self.on_ocr_text = on_ocr_text
+        self.icon_path = icon_path
+        self._long_session: Optional[LongScreenshotSession] = None
 
         # 1. Capture screen & window snap targets BEFORE showing overlay
         self.vx, self.vy, self.vw, self.vh = get_virtual_screen_rect()
@@ -434,6 +449,15 @@ class ScreenshotOverlay:
 
         self._add_tb_divider(self.toolbar)
 
+        self.long_shot_btn = self._make_feature_btn(
+            self.toolbar, "↕ 长截图", self.start_long_screenshot
+        )
+        self.ocr_btn = self._make_feature_btn(
+            self.toolbar, "OCR 识别", self.start_ocr
+        )
+
+        self._add_tb_divider(self.toolbar)
+
         self._make_action_btn(self.toolbar, "另存为", self.save_as_file)
         self._make_action_btn(self.toolbar, "✕ 取消", self.cancel, fg="#FCA5A5")
 
@@ -575,6 +599,25 @@ class ScreenshotOverlay:
             command=cmd,
         )
         b.pack(side="left", padx=1)
+        return b
+
+    def _make_feature_btn(self, parent: tk.Frame, text: str, cmd: Callable) -> tk.Button:
+        b = tk.Button(
+            parent,
+            text=text,
+            font=("Microsoft YaHei UI", 9, "bold"),
+            bg="#1E293B",
+            fg="#93C5FD",
+            activebackground="#334155",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            padx=9,
+            pady=5,
+            cursor="hand2",
+            command=cmd,
+        )
+        b.pack(side="left", padx=2)
         return b
 
     def select_tool(self, tool_id: str):
@@ -1408,6 +1451,49 @@ class ScreenshotOverlay:
             return self._composited_crop.convert("RGB")
         x1, y1, x2, y2 = self.sel
         return self.raw_screen.crop((x1, y1, x2, y2)).convert("RGB")
+
+    def start_long_screenshot(self):
+        """Transition from static region selection into interactive scrolling long-screenshot capture."""
+        self._commit_pending_text()
+        if not self.sel:
+            return
+        cx1, cy1, cx2, cy2 = self.sel
+        if (cx2 - cx1) < 32 or (cy2 - cy1) < 40:
+            return
+
+        initial_frame = self.raw_screen.crop((cx1, cy1, cx2, cy2)).convert("RGB")
+        screen_bbox = (cx1 + self.vx, cy1 + self.vy, cx2 + self.vx, cy2 + self.vy)
+        virtual_rect = (self.vx, self.vy, self.vw, self.vh)
+
+        # Destroy the full-screen dark overlay first so the underlying desktop window is live & scrollable,
+        # while handing on_complete and on_close ownership to LongScreenshotSession.
+        try:
+            if self.win.winfo_exists():
+                self.win.destroy()
+        except Exception:
+            pass
+
+        self._long_session = LongScreenshotSession(
+            parent=self.parent,
+            screen_bbox=screen_bbox,
+            initial_frame=initial_frame,
+            virtual_rect=virtual_rect,
+            on_complete=self.on_complete,
+            on_close=self.on_close,
+        )
+
+    def start_ocr(self):
+        """Extract text from the locked selection and open the editable studio OCR dialog."""
+        final_img = self._get_final_image()
+        if final_img is None:
+            return
+        self._close_window()
+        OcrResultDialog(
+            parent=self.parent,
+            image=final_img,
+            on_sync_text=self.on_ocr_text,
+            icon_path=self.icon_path,
+        )
 
     def save_as_file(self):
         final_img = self._get_final_image()

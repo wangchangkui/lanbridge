@@ -1,122 +1,187 @@
-# LanBridge
+<div align="center">
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
-[![Release](https://img.shields.io/github/v/release/wangchangkui/lanbridge?color=2563EB)](https://github.com/wangchangkui/lanbridge/releases)
-[![Platforms](https://img.shields.io/badge/Platforms-Windows_%7C_macOS_(M%2FIntel)_%7C_Linux_(x64%2FARM64)-059669)](https://github.com/wangchangkui/lanbridge/releases)
+<img src="./docs/images/hero-banner.svg" alt="LanBridge Banner" width="100%" />
 
-轻量级、纯本地局域网运行的 **Windows / macOS / Linux ↔ 移动端跨端剪贴板同步、内置 `Ctrl+1` 截图贴图与大文件断点续传工作台**。
+<br />
 
-在任意一台电脑或服务器上启动轻量服务端，**其他设备无需安装客户端**，打开浏览器输入局域网地址（或扫码）即可实时共享剪贴板（文字 + 截图）并高速互传 GB 级大文件。
+[![Release](https://img.shields.io/github/v/release/wangchangkui/lanbridge?style=flat-square&logo=github&label=Release&color=2563EB)](https://github.com/wangchangkui/lanbridge/releases/latest)
+[![Build Status](https://img.shields.io/github/actions/workflow/status/wangchangkui/lanbridge/release.yml?style=flat-square&logo=githubactions&label=Release%20CI)](https://github.com/wangchangkui/lanbridge/actions)
+[![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20(M%2FIntel)%20%7C%20Linux%20(x64%2FARM64)-059669?style=flat-square)](https://github.com/wangchangkui/lanbridge/releases/latest)
+[![Zero Cloud](https://img.shields.io/badge/Privacy-100%25%20Local%20LAN%20%C2%B7%20Zero%20Cloud-0F172A?style=flat-square)](#系统架构)
+[![License](https://img.shields.io/badge/License-Apache_2.0-3B82F6?style=flat-square)](./LICENSE)
+
+<p align="center">
+  <b>纯本地局域网运行的跨平台剪贴板实时同步 · 内置 <code>Ctrl+1</code> 截图标注 / 滚轮长截图 / 本地 OCR · GB 级大文件断点续传工作台</b>
+  <br />
+  <sub>在一台主机启动轻量服务，<b>Mac / iPhone / iPad / Android / 其他电脑无需安装客户端</b>，浏览器扫码或输入局域网地址即可高速互通。</sub>
+</p>
+
+<p align="center">
+  <a href="#安装包下载releases"><b>⬇ 下载安装包</b></a> &nbsp;·&nbsp;
+  <a href="#界面与功能预览"><b>✨ 界面预览</b></a> &nbsp;·&nbsp;
+  <a href="#核心能力矩阵"><b>🚀 核心特性</b></a> &nbsp;·&nbsp;
+  <a href="#ctrl1-截图长截图与-ocr-指南"><b>✂️ Ctrl+1 截图与长截图/OCR</b></a> &nbsp;·&nbsp;
+  <a href="#快速开始"><b>⚡ 快速开始</b></a> &nbsp;·&nbsp;
+  <a href="#系统架构"><b>🏗️ 系统架构</b></a>
+</p>
+
+</div>
+
+---
+
+## 界面与功能预览
+
+### 1. 跨端响应式 Web 工作台（零客户端安装 · 扫码即连）
+> 左栏实时同步近 **100 条**文字与高清截图流（支持 `Cmd+V` / `Ctrl+V` 反向写回宿主机剪贴板与 `25%–600%` 看图无级缩放），右栏支持拖拽或选文件进行 **GB 级大文件自适应分片断点续传**，上传完自动以原文件名落盘。
+
+<p align="center">
+  <img src="./docs/images/showcase-web.png" alt="LanBridge Web Workbench" width="100%" />
+</p>
+
+### 2. 极简桌面主控面板 & 渐进式偏好设置
+> 采用双视图无干扰设计：主界面仅保留核心局域网地址、接收目录快捷入口与浏览器启动按钮；系统监听、自动写回、`Ctrl+1` 热键与开机静默自启统一收纳至「设置」面板，关闭窗口自动隐藏驻留右下角托盘。
+
+<p align="center">
+  <img src="./docs/images/showcase-desktop.png" alt="LanBridge Desktop Launcher & Settings" width="100%" />
+</p>
+
+### 3. 内置 `Ctrl+1` 智能吸附截图与 2x 超采样抗锯齿标注工作台
+> 支持多显示器（含负坐标扩展副屏）瞬时冻结捕获、DWM 无阴影窗口精准吸附、4 倍像素放大镜与 8 控制点选区微调；内置矩形/椭圆（无填充 / 半透高亮 / 实心）、矢量箭头、铅笔、递增序号 `①②③`、马赛克打码与文字标注。
+
+<p align="center">
+  <img src="./docs/images/showcase-screenshot.png" alt="LanBridge Ctrl+1 Screenshot & Annotation Studio" width="100%" />
+</p>
+
+### 4. 鼠标滚轮驱动长截图 & 本地双引擎高精度 OCR 文字识别
+> 框定选区后一键开启**滚轮长截图**（以你自己的鼠标滚轮节奏为准，高频实时去重拼接、自动保留首尾固定栏且不拍入悬浮框）或 **OCR 文字识别**（提取文字可直接编辑、导出 TXT，或一键复制并同步至 Mac / 手机网页端）。
+
+<p align="center">
+  <img src="./docs/images/showcase-longshot-ocr.png" alt="LanBridge Scrolling Long Screenshot & Local OCR" width="100%" />
+</p>
 
 ---
 
 ## 安装包下载（Releases）
 
-前往 **[GitHub Releases](https://github.com/wangchangkui/lanbridge/releases/latest)** 下载对应系统与芯片架构的免安装/安装包（无需配置 Python 环境）：
+前往 **[GitHub Releases](https://github.com/wangchangkui/lanbridge/releases/latest)** 下载对应系统与芯片架构的独立打包版本（无需安装配置 Python）：
 
 | 操作系统 | 芯片架构 | 发布包文件名 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **Windows 10 / 11** | `x86_64` (64 位) | `LanBridge-vX.Y.Z-win64.zip` | 单文件绿色免安装版，含托盘、面板与 `Ctrl+1` 截图标注 |
-| **macOS (Apple Silicon)** | `arm64` (M1 / M2 / M3 / M4) | `LanBridge-vX.Y.Z-macos-arm64.dmg` | 原生 Apple Silicon `.dmg` 镜像，拖入 `Applications` 即可 |
-| **macOS (Intel)** | `x86_64` | `LanBridge-vX.Y.Z-macos-x86_64.dmg` | 原生 Intel Mac `.dmg` 镜像 |
-| **Linux (PC / 服务器)** | `x86_64` (`amd64`) | `LanBridge-vX.Y.Z-linux-x86_64.tar.gz` | 独立二进制可执行文件，含 `install-systemd.sh` 自启脚本 |
-| **Linux (ARM64)** | `arm64` (`aarch64`) | `LanBridge-vX.Y.Z-linux-arm64.tar.gz` | 适用于树莓派 4/5、香橙派、ARM NAS、ARM 云服务器与虚拟机 |
+| **Windows 10 / 11** | `x86_64` (64 位) | `LanBridge-v1.6.0-win64.zip` | 单文件绿色免安装版，含系统托盘、`Ctrl+1` 截图标注、滚轮长截图与本地 OCR |
+| **macOS (Apple Silicon)** | `arm64` (M1 / M2 / M3 / M4) | `LanBridge-v1.6.0-macos-arm64.dmg` | 原生 Apple Silicon `.dmg` 镜像，拖入 `Applications` 即可使用 |
+| **macOS (Intel)** | `x86_64` | `LanBridge-v1.6.0-macos-x86_64.dmg` | 原生 Intel Mac `.dmg` 安装镜像 |
+| **Linux (桌面 / 服务器)** | `x86_64` (`amd64`) | `LanBridge-v1.6.0-linux-x86_64.tar.gz` | 独立单文件二进制，含桌面 GUI、`--cli` 无头模式与 `install-systemd.sh` |
+| **Linux (ARM64)** | `arm64` (`aarch64`) | `LanBridge-v1.6.0-linux-arm64.tar.gz` | 原生适配树莓派 4/5、香橙派、ARM NAS、ARM 云服务器与虚拟机 |
 
 ---
 
-## 核心特性
+## 核心能力矩阵
 
-### 1. 双向剪贴板实时同步（保留近 100 条）
-* **Windows / macOS / Linux 全平台自动监听**：
-  * **Windows**：原生监听 `Ctrl+C`，支持纯文本、截图（内置 `Ctrl+1`、PixPin、Snipaste、`Win+Shift+S`、微信/QQ、Chrome 复制图片）及资源管理器单张图片文件复制。
-  * **macOS**：基于原生 `NSPasteboard.changeCount()`（及 `pbpaste` 回退）监听 `Cmd+C`，支持文字与 PNG/TIFF 截图双向同步。
-  * **Linux 桌面**：自动识别 **Wayland**（`wl-clipboard`）与 **X11**（`xclip` / `xsel`），支持文字与 PNG 截图双向同步；无桌面服务器/Docker 自动降级为纯网页剪贴板同步模式。
-* **网页端反向粘贴**：在任意设备浏览器中直接 `Cmd+V` / `Ctrl+V` 粘贴文字或截图即可发送，开启自动写回后自动写入宿主机系统剪贴板（内置防循环去重）。
-* **历史管理与看图缩放器**：
-  * SQLite 本地持久化保留最新 **100 条**未置顶记录（置顶内容长期保留）。
-  * 支持实时搜索、按来源筛选、纯 HTTP 局域网一键复制。
-  * 内置大图查看器：支持鼠标滚轮无级缩放（`25%–600%`）、`1:1` 原图像素查看、双击放大/还原、放大后拖拽平移及移动端双指捏合缩放。
-
-### 2. 内置 `Ctrl+1` 快捷截图与标注工作台（Windows）
-* **全局热键即按即截**：后台零 CPU 监听系统级 `Ctrl+1`（完美兼容多显示器及负坐标扩展副屏），也可在桌面面板一键触发或开关热键。
-* **智能窗口快速吸附 + 像素放大镜**：基于 DWM 真实边界（自动剔除 Windows 10/11 窗口透明阴影）悬停高亮吸附窗口，单击秒选窗口，拖拽自由框选；框选时显示 **4 倍像素放大镜**、坐标与 `#RRGGBB` 色值，锁定后支持 **8 控制点**微调选区。
-* **全套 2x 超采样抗锯齿标注工具**：支持矩形/椭圆（无填充、半透明高亮填充、实心填充）、铅笔、矢量箭头、自动递增顺序序号（`①` `②` `③`）、马赛克打码与文字标注。
-* **一键双端落盘**：按 `Enter` 或双击选区完成截图后，**立即写入 Windows 系统剪贴板（可直接 `Ctrl+V` 粘贴），同时自动实时同步至 LanBridge 网页端（Mac / iPhone 秒收标注图）**。
-
-### 3. 局域网大文件分片断点续传
-* **自适应智能分片**：桌面端 `1 MB × 3 并发`、移动端 `512 KB × 2 并发` 标准 `FormData` 流式上传 + 服务端落盘双保险核对，针对 iOS Safari 与局域网 Wi-Fi 深度优化。
-* **真断点续传**：纯前端轻量文件指纹校验（兼容纯 HTTP 局域网环境），支持随时暂停/继续；断网、关闭或刷新页面后重新选择同一文件自动跳过已传分片接着传。
-* **自动存入接收目录（免二次下载）**：上传完成后自动以**原始文件名**直接存入本机接收目录（默认 `Downloads/LanBridge`，同名文件自动追加 `(1)` 防覆盖，支持跨磁盘分区），桌面控制面板支持随时**更改目录**与**一键打开目录**。
-* **下载断点续传 & 批量打包**：支持 HTTP `Range` (`206 Partial Content`) 断点续传下载，以及多选文件一键打包为 `.zip` 下载。
-
-### 4. 极简离线体验与桌面控制
-* **100% 离线纯局域网**：零外部 CDN 依赖（内置纯本地 SVG 二维码生成器），无需账号、不经云端。
-* **原生系统托盘 & 开机静默自启**：Windows 关闭控制窗口自动隐藏到右下角系统托盘持续运行（右键托盘「打开 / 退出」），支持开机静默驻留托盘（`--silent`）；macOS 支持 `LaunchAgents` 自启与 Dock 唤出；Linux 支持 XDG 自启、`systemd` 服务与 Docker。
-* **断线主动重连**：SSE 心跳看门狗 + 服务重启/休眠唤醒自动重连与全量数据补齐，无需手动刷新网页。
+| 模块 | 关键技术与体验亮点 |
+| :--- | :--- |
+| **🔄 双向剪贴板同步** | **Windows**（原生监听 `Ctrl+C` 文字、截图、PixPin/Snipaste 延迟渲染、资源管理器单图文件）、**macOS**（`NSPasteboard` 监听 `Cmd+C` 文字与 PNG/TIFF）、**Linux**（自动适配 Wayland `wl-clipboard` 与 X11 `xclip`/`xsel`）；网页端粘贴自动防循环写回宿主机，SQLite 本地持久化近 **100 条**记录（置顶项永久保留）。 |
+| **✂️ `Ctrl+1` 截图标注** | 系统级零 CPU 占用热键；DWM 真实窗口边界快速吸附 + 4x 放大镜色值取样；2x 超采样抗锯齿矢量绘制（矩形/椭圆三种填充、流线箭头、铅笔、自动递增序号、联动马赛克、描边文字）；双击或按 `Enter` **同时写入本机剪贴板并推送至局域网网页端**。 |
+| **↕️ 滚轮实时长截图** | **完全跟随用户鼠标滚轮节奏**（不抢鼠标指针、不强制自动滚屏）；`70ms` 高频帧追踪 + 活动列自动隔离（无视左右静态侧边栏与滚动条干扰），智能识别并保留顶部固定导航与底部固定输入框（绝不重复拼接头尾）；采用 Win32 `WDA_EXCLUDEFROMCAPTURE` 使选区框与悬浮面板在系统截图中自动隐身。 |
+| **🔍 本地双引擎 OCR** | 框选任意区域一键提取中英文文本，按视觉行基线自动还原多列排版；源码环境优先调用高精度 `RapidOCR`（PaddleOCR ONNX），单文件便携版自动无缝回退至 Windows 10/11 原生 `Windows.Media.Ocr` 零依赖引擎；支持弹窗内直接编辑、导出 `.txt` 与一键复制同步多端。 |
+| **📦 大文件断点续传** | 桌面端 `1 MB × 3 并发`、移动端 `512 KB × 2 并发` 标准 `FormData` 分片流 + 服务端状态双保险核对（深度兼容 iOS Safari 大文件传输）；断网/刷新后重选同一文件自动跳过已传分片；上传完成**直接以原文件名存入本机接收目录**（免二次手动下载），支持 HTTP `Range (206)` 续传下载与多文件 `.zip` 打包下载。 |
+| **🛡️ 纯离线 & 常驻体验** | **100% 纯局域网通信**：零云端中转、零外部 CDN 依赖（内置纯本地 SVG 二维码引擎）；SSE 实时推送 + 心跳看门狗断线自愈重连；原生系统托盘驻留与跨平台开机静默自启（Windows 注册表 `--silent` / macOS `LaunchAgents` / Linux XDG & `systemd`）。 |
 
 ---
 
-## 快捷截图与标注使用指南（`Ctrl+1`）
+## `Ctrl+1` 截图、长截图与 OCR 指南
 
-### 标注工具一览
+### 工具栏功能一览
 
-| 工具 | 功能说明 | 支持属性 |
+| 工具 / 按钮 | 功能说明 | 支持属性 / 交互 |
 | :--- | :--- | :--- |
 | **`□ 矩形` / `○ 椭圆`** | 绘制方框或圆圈重点框选 | **无填充 / 半透填充 / 实心填充**、边框粗细、颜色 |
-| **`↗ 箭头`** | 绘制流线型矢量指示箭头 | 箭头与线条大小、颜色 |
-| **`✎ 铅笔`** | 自由曲线手绘涂鸦标注 | 画笔粗细、颜色 |
+| **`↗ 箭头`** | 绘制流线型抗锯齿矢量指示箭头 | 箭头与线条大小联动、颜色 |
+| **`✎ 铅笔`** | 自由平滑曲线手绘涂鸦标注 | 画笔粗细、颜色 |
 | **`① 序号`** | 点击画面自动放置递增步骤标点（`1` → `2` → `3`...） | 标点尺寸、颜色 |
-| **`▦ 马赛克`** | 涂抹式像素化打码，遮挡敏感文字或信息 | 画笔宽度与马赛克块粒度联动 |
-| **`T 文字`** | 点击画面直接输入文字说明（自带反差描边） | 字号大小、颜色 |
+| **`▦ 马赛克`** | 涂抹式像素化打码，遮挡密码、Token 或隐私信息 | 画笔宽度与马赛克块粒度自动联动 |
+| **`T 文字`** | 点击画面直接输入文字说明（自带高反差描边） | 字号大小、颜色 |
+| **`↕ 长截图`** | 进入鼠标滚轮驱动的滚动长截图实时拼接模式 | 在选区内向下滚动滚轮实时预览，支持另存为或一键完成并同步 |
+| **`OCR 识别`** | 提取当前框选区域内的文字并打开可编辑识别面板 | 支持在线修改文本、导出 `.txt`、一键复制全部并同步至网页端 |
 
-### 截图快捷键对照表
+### 快捷键对照表
 
 | 快捷键 / 鼠标操作 | 作用 |
 | :--- | :--- |
-| **`Ctrl + 1`** | 全局唤起截图（多屏画面瞬时冻结） |
-| **移动鼠标 + 左键单击** | 自动吸附光标下的窗口并一键锁定选区 |
-| **按住左键拖拽** | 自由框选截图区域（未开始标注前可拖动 8 个控制点微调大小或平移选区） |
-| **鼠标滚轮上下滚动** | 选中任意标注工具时，在 `1px – 40px` 之间无级微调粗细/大小 |
+| **`Ctrl + 1`** | 全局唤起快捷截图（多显示器画面瞬时冻结） |
+| **移动鼠标 + 左键单击** | 自动高亮吸附光标下的窗口并一键锁定选区 |
+| **按住左键拖拽** | 自由框选截图区域（未标注前可拖动 **8 个控制点**微调大小或平移选区） |
+| **鼠标滚轮上下滚动** | 标注模式下无级微调画笔粗细（`1px – 40px`）；长截图模式下驱动页面向下实时拼接 |
 | **`Ctrl + Z` / `Ctrl + Y`** | 撤销上一步标注 / 重做标注 |
-| **`Ctrl + S`** | 将当前标注好的截图另存为本地 `.png` / `.jpg` 文件 |
-| **`Enter` 或 双击选区内部** | **完成截图**：自动复制到系统剪贴板并同步到 LanBridge 网页端 |
-| **`Esc` 或 鼠标右键** | 未标注时右键返回重新选区；已标注或按 `Esc` 直接退出截图 |
+| **`Ctrl + S`** | 将当前截图直接另存为本地 `.png` / `.jpg` 文件 |
+| **`Enter` 或 双击选区内部** | **完成截图**：立即写入系统剪贴板并同步到 LanBridge 局域网网页端 |
+| **`Esc` 或 鼠标右键** | 未标注时右键返回重新吸附选区；已标注、长截图中或按 `Esc` 直接取消退出 |
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    subgraph Host["宿主机 (Windows / macOS / Linux)"]
+        direction TB
+        HK["Ctrl+1 截图工作台\n窗口吸附 · 2x标注 · 滚轮长截图 · 本地OCR"]
+        CW["系统剪贴板监听器\nWin32 / NSPasteboard / Wayland & X11"]
+        FLASK["LanBridge 本地引擎 (:8787)\nFlask Threaded + SSE 实时总线"]
+        UM["分片断点续传管理器\n流式校验合并 · 原文件名直存本地目录"]
+        DB[("SQLite WAL\n近100条剪贴板 + 置顶 + 配置")]
+
+        HK -->|截图 / 长截图 / OCR文本| CW
+        HK -->|实时广播| FLASK
+        CW <-->|双向防循环同步| FLASK
+        FLASK <--> DB
+        FLASK <--> UM
+    end
+
+    subgraph Clients["同一局域网任意设备 (零客户端安装)"]
+        direction TB
+        MAC["macOS Safari / Chrome\nCmd+V 直接发送文字或图片"]
+        IOS["iPhone / iPad Safari\n扫码秒连 · 512KB 稳定分片传大文件"]
+        AND["Android / 平板 / 其他电脑\n25%~600% 看图缩放 · Range 断点下载"]
+    end
+
+    FLASK <==>|"纯局域网 HTTP + SSE 实时流\n(零云端 · 零外网依赖)"| Clients
+```
 
 ---
 
 ## 快速开始
 
-### 方式一：Windows 免安装版（推荐）
-1. 下载 [`LanBridge-vX.Y.Z-win64.zip`](https://github.com/wangchangkui/lanbridge/releases/latest) 并解压。
-2. 双击 `LanBridge.exe` 启动，面板会显示局域网访问地址（例如 `http://192.168.x.x:8787`），在其他设备浏览器输入该地址即可互传剪贴板与文件；随时按 `Ctrl+1` 即可截图并同步。
-3. 如同一局域网下的其他设备首次无法访问，请右键压缩包内的 `放行防火墙8787端口` 脚本选择「以管理员身份运行」。
+### 方式一：Windows 免安装版（开箱即用）
+1. 下载 [`LanBridge-v1.6.0-win64.zip`](https://github.com/wangchangkui/lanbridge/releases/latest) 并解压。
+2. 双击 `LanBridge.exe` 启动，主面板即显示局域网访问地址（如 `http://192.168.x.x:8787`），在 Mac / 手机浏览器打开该地址即可互传剪贴板与大文件；随时按下 **`Ctrl+1`** 即可截图标注、滚轮长截图或 OCR 识字。
+3. 如局域网内其他设备首次无法连入，右键压缩包内的 `放行防火墙8787端口` 脚本选择「以管理员身份运行」即可一键放行。
 
-### 方式二：macOS 安装镜像（M 系列 `arm64` / Intel `x86_64`）
-1. 根据芯片下载 [`LanBridge-vX.Y.Z-macos-arm64.dmg`](https://github.com/wangchangkui/lanbridge/releases/latest)（M1–M4）或 [`LanBridge-vX.Y.Z-macos-x86_64.dmg`](https://github.com/wangchangkui/lanbridge/releases/latest)（Intel）。
-2. 双击挂载后将 `LanBridge.app` 拖入右侧 `Applications`（应用程序）文件夹。
-3. **首次打开放行说明**：由于开源项目未购买苹果商业公证证书，首次打开如提示“无法验证开发者 / 已损坏”，在终端执行一行命令即可永久放行：
+### 方式二：macOS 安装镜像（Apple Silicon `arm64` / Intel `x86_64`）
+1. 根据芯片架构下载 [`LanBridge-v1.6.0-macos-arm64.dmg`](https://github.com/wangchangkui/lanbridge/releases/latest)（M1–M4）或 [`LanBridge-v1.6.0-macos-x86_64.dmg`](https://github.com/wangchangkui/lanbridge/releases/latest)（Intel）。
+2. 双击挂载后将 `LanBridge.app` 拖入 `Applications`（应用程序）文件夹。
+3. **首次打开放行提示**：因开源项目未使用苹果付费商业公证证书，首次启动如提示“无法验证开发者 / 已损坏”，在终端执行一行命令即可永久放行：
    ```bash
    xattr -cr /Applications/LanBridge.app
    ```
 
-### 方式三：Linux 免安装版（`x86_64` / `ARM64`）
-1. 根据架构下载 `LanBridge-vX.Y.Z-linux-x86_64.tar.gz` 或 `LanBridge-vX.Y.Z-linux-arm64.tar.gz`：
+### 方式三：Linux 独立二进制（`x86_64` / `ARM64`）
+1. 下载对应架构压缩包并解压运行：
    ```bash
-   tar -xzf LanBridge-v1.5.1-linux-x86_64.tar.gz   # ARM64 设备请换为 linux-arm64
+   tar -xzf LanBridge-v1.6.0-linux-x86_64.tar.gz   # 树莓派 / ARM 服务器请使用 linux-arm64
    cd LanBridge
    chmod +x ./LanBridge
-   ./LanBridge --cli          # 终端 / 无桌面服务器模式
-   # 或 ./LanBridge           # 桌面环境自动弹出图形控制面板
+   ./LanBridge --cli          # 无桌面服务器 / SSH 终端模式
+   # 或 ./LanBridge           # Linux 桌面环境自动弹出图形控制面板
    ```
-2. （可选）Linux 桌面端如需自动监听本机 `Ctrl+C` 与自动写回，安装对应剪贴板工具：
+2. （可选）Linux 桌面环境安装系统剪贴板工具即可开启本机 `Ctrl+C` 自动双向同步：
    * Wayland：`sudo apt install wl-clipboard`
    * X11：`sudo apt install xclip`
-3. （可选）一键配置 `systemd` 用户开机自启服务：
+3. （可选）一键安装 `systemd` 用户级开机自启服务：
    ```bash
    bash ./install-systemd.sh
    ```
 
-### 方式四：Docker 部署（适合 Linux 服务器 / NAS）
+### 方式四：Docker 容器部署（NAS / 家用服务器）
 ```bash
 docker build -t lanbridge .
 docker run -d --name lanbridge --restart unless-stopped \
@@ -131,51 +196,57 @@ git clone https://github.com/wangchangkui/lanbridge.git
 cd lanbridge
 pip install -r requirements.txt
 
-# Windows / macOS 桌面模式（含托盘、面板与截图热键）
+# （可选，推荐 Windows 源码运行安装以获得最高精度离线 OCR 与 OpenCV 极速长截图匹配）
+pip install rapidocr-onnxruntime opencv-python-headless
+
+# 启动桌面控制面板（含托盘与 Ctrl+1 全局热键）
 pythonw launcher.py   # macOS / Linux 可用 python launcher.py
 
-# 纯命令行 / 服务器模式
+# 或启动纯命令行模式
 python launcher.py --cli --port 8787
 ```
 
 ---
 
-## 本地构建独立 Release
+## 本地构建多平台 Release
 
 ```bash
 pip install -r requirements-build.txt
-python build_release.py --version v1.5.1
+python build_release.py --version v1.6.0
 ```
 
-* **Windows** 运行产出：`release/LanBridge-v1.5.1-win64.zip`
-* **macOS** 运行产出：`release/LanBridge-v1.5.1-macos-arm64.dmg` 或 `release/LanBridge-v1.5.1-macos-x86_64.dmg`
-* **Linux** 运行产出：`release/LanBridge-v1.5.1-linux-x86_64.tar.gz` 或 `release/LanBridge-v1.5.1-linux-arm64.tar.gz`
-* 向 GitHub 推送 `v*` 标签（如 `git push origin v1.5.1`）时，GitHub Actions（[`.github/workflows/release.yml`](./.github/workflows/release.yml)）会自动并行构建上述 **五大平台安装包 + `SHA256SUMS.txt`** 并发布到 GitHub Releases。
+* **Windows** 产出：`release/LanBridge-v1.6.0-win64.zip`
+* **macOS** 产出：`release/LanBridge-v1.6.0-macos-arm64.dmg` / `release/LanBridge-v1.6.0-macos-x86_64.dmg`
+* **Linux** 产出：`release/LanBridge-v1.6.0-linux-x86_64.tar.gz` / `release/LanBridge-v1.6.0-linux-arm64.tar.gz`
+* 向 GitHub 推送 `v*` 标签（如 `git push origin v1.6.0`）时，GitHub Actions（[`.github/workflows/release.yml`](./.github/workflows/release.yml)）将自动并行构建 **五大平台安装包 + `SHA256SUMS.txt`** 并执行实跑冒烟测试后发布至 GitHub Releases。
 
 ---
 
-## 项目结构
+## 项目目录结构
 
 ```text
 lanbridge/
-├── launcher.py            # 跨平台桌面控制面板、开机自启、托盘与截图热键入口
-├── screenshot_tool.py     # Ctrl+1 全局热键、多屏捕获、DWM 窗口吸附与 2x 抗锯齿标注引擎
+├── launcher.py            # 极简双视图桌面控制面板、开机自启、托盘与热键调度入口
+├── screenshot_tool.py     # Ctrl+1 全局热键、多屏捕获、DWM 窗口吸附与 2x 抗锯齿标注工作台
+├── long_screenshot.py     # 鼠标滚轮驱动高频长截图去重拼接引擎与隐身悬浮预览面板
+├── ocr_tool.py            # 本地双引擎 OCR 文字识别（RapidOCR + WinRT 零依赖回退）与结果弹窗
 ├── tray.py                # Windows 原生系统托盘图标与右键菜单
-├── app.py                 # Flask Web 服务、SSE 实时推送、Range 下载与 REST API
-├── clipboard_watcher.py   # Windows / macOS / Linux 剪贴板监听与防循环写回
-├── upload_manager.py      # 自适应分片断点续传、流式合并与自动落盘保存引擎
-├── db.py                  # SQLite 持久化（剪贴板近 100 条、文件记录、配置项）
-├── net_utils.py           # Windows / macOS / Linux 物理网卡 IPv4 智能识别
-├── paths.py               # 源码模式与 PyInstaller 打包模式跨平台路径隔离
-├── templates/index.html   # 响应式双栏工作台前端页面
-├── static/                # 样式、纯本地 SVG 二维码、断点续传与看图缩放器脚本
-├── build_release.py       # Windows (.zip) / macOS (.dmg) / Linux (.tar.gz) 打包脚本
-├── Dockerfile             # 容器化部署镜像配置
-└── .github/workflows/     # GitHub Actions 五平台并行构建与自动发布工作流
+├── app.py                 # Flask Web 服务、SSE 实时推送、HTTP Range 下载与 REST API
+├── clipboard_watcher.py   # Windows / macOS / Linux 跨平台剪贴板监听与防循环写回
+├── upload_manager.py      # 自适应分片断点续传、流式合并与原文件名自动落盘引擎
+├── db.py                  # SQLite WAL 持久化（剪贴板近 100 条、置顶保留、文件与配置）
+├── net_utils.py           # Windows / macOS / Linux 物理网卡 IPv4 智能排序识别
+├── paths.py               # 源码模式与 PyInstaller 打包模式跨平台目录隔离
+├── templates/index.html   # 响应式双栏 Web 工作台页面
+├── static/                # 样式系统、纯本地 SVG 二维码、分片上传与看图无级缩放器脚本
+├── docs/images/           # README 矢量横幅与高清界面展示图集
+├── build_release.py       # Windows (.zip) / macOS (.dmg) / Linux (.tar.gz) 自动化构建脚本
+├── Dockerfile             # 容器化部署镜像构建文件
+└── .github/workflows/     # GitHub Actions 五平台并行构建、冒烟测试与自动发版工作流
 ```
 
 ---
 
 ## 开源协议
 
-本项目基于 [Apache License 2.0](./LICENSE) 协议开源。
+本项目基于 [Apache License 2.0](./LICENSE) 协议开源，欢迎 Star ⭐、Fork 与提交 PR。
