@@ -1065,6 +1065,8 @@ def apply_verified_update_and_relaunch(pkg_path: str) -> Tuple[bool, str]:
             '  i=$((i + 1))\n'
             'done\n'
             f'{replace_cmd}\n'
+            '/usr/bin/tccutil reset ScreenCapture com.lanbridge.app >/dev/null 2>&1 || true\n'
+            '/usr/bin/tccutil reset Accessibility com.lanbridge.app >/dev/null 2>&1 || true\n'
             'rm -rf "$STAGE_DIR" "$PKG_PATH" "$0" 2>/dev/null || true\n'
             'open "$TARGET_APP"\n'
         )

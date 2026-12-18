@@ -55,6 +55,13 @@ from app import create_app, find_available_port, make_lanbridge_request_handler
 from db import Database
 from net_utils import get_lan_addresses, get_tailscale_info, launch_tailscale_client
 from paths import get_app_dir, get_data_dir, get_default_save_dir, get_resource_dir, is_frozen
+from remote_control import (
+    macos_has_accessibility_access,
+    macos_has_screen_capture_access,
+    macos_open_screen_capture_settings,
+    macos_request_screen_capture_access,
+    macos_reset_tcc_permissions,
+)
 from screenshot_tool import GlobalHotkeyManager, ScreenshotOverlay
 from tray import WindowsSystemTray, ensure_tray_icon_file
 from updater import (
@@ -62,6 +69,7 @@ from updater import (
     check_for_updates,
     cleanup_stale_updates,
     download_and_verify_update,
+    sha256_file,
 )
 from version import APP_VERSION
 
@@ -354,6 +362,7 @@ class FlatButton(tk.Label):
         "#2563EB": "#1D4ED8",
         "#EFF6FF": "#DBEAFE",
         "#DBEAFE": "#BFDBFE",
+        "#E4EAF2": "#D5DFEC",
         "#E8EDF5": "#DCE3EE",
         "#F1F5F9": "#E2E8F0",
         "#F8FAFC": "#EFF6FF",
@@ -361,6 +370,7 @@ class FlatButton(tk.Label):
         "#F4F6F9": "#E2E8F0",
         "#DCFCE7": "#BBF7D0",
         "#FEF2F2": "#FEE2E2",
+        "#FEE2E2": "#FECACA",
         "#64748B": "#475569",
     }
 
@@ -376,8 +386,6 @@ class FlatButton(tk.Label):
         hover_fg: Optional[str] = None,
         disabled_bg: str = "#F1F5F9",
         disabled_fg: str = "#94A3B8",
-        border_color: Optional[str] = None,
-        hover_border: Optional[str] = None,
         padx: int = 12,
         pady: int = 5,
         anchor: str = "center",
@@ -391,9 +399,7 @@ class FlatButton(tk.Label):
             padx=padx,
             pady=pady,
             bd=0,
-            highlightthickness=1 if border_color else 0,
-            highlightbackground=border_color or bg,
-            highlightcolor=border_color or bg,
+            highlightthickness=0,
             cursor="hand2",
             anchor=anchor,
         )
@@ -404,8 +410,6 @@ class FlatButton(tk.Label):
         self._hover_fg = hover_fg
         self._disabled_bg = disabled_bg
         self._disabled_fg = disabled_fg
-        self._border_color = border_color
-        self._hover_border = hover_border
         self._enabled = True
         self._hovered = False
 
@@ -439,31 +443,20 @@ class FlatButton(tk.Label):
             bg = self._disabled_bg
             fg = self._disabled_fg
             cur = "arrow"
-            bdr = self._border_color or bg
         elif pressed:
             bg = self._darken_hex(self._hover_bg, 0.94)
             fg = self._hover_fg or self._normal_fg
             cur = "hand2"
-            bdr = self._hover_border or self._border_color or bg
         elif self._hovered:
             bg = self._hover_bg
             fg = self._hover_fg or self._normal_fg
             cur = "hand2"
-            bdr = self._hover_border or self._border_color or bg
         else:
             bg = self._normal_bg
             fg = self._normal_fg
             cur = "hand2"
-            bdr = self._border_color or bg
 
-        kw = {"bg": bg, "fg": fg, "cursor": cur}
-        if self._border_color:
-            kw["highlightthickness"] = 1
-            kw["highlightbackground"] = bdr
-            kw["highlightcolor"] = bdr
-        else:
-            kw["highlightthickness"] = 0
-        super().configure(**kw)
+        super().configure(bg=bg, fg=fg, cursor=cur, highlightthickness=0)
 
     def configure(self, cnf=None, **kw):
         if cnf is None and not kw:
@@ -490,10 +483,8 @@ class FlatButton(tk.Label):
             self._disabled_fg = opts.pop("disabledforeground")
         if "disabledbackground" in opts:
             self._disabled_bg = opts.pop("disabledbackground")
-        if "border_color" in opts:
-            self._border_color = opts.pop("border_color")
-        if "hover_border" in opts:
-            self._hover_border = opts.pop("hover_border")
+        opts.pop("border_color", None)
+        opts.pop("hover_border", None)
 
         for k in ("bg", "background"):
             if k in opts:
@@ -647,6 +638,8 @@ class LanBridgeLauncherApp:
         self._upd_checking = False
         self._upd_downloading = False
         self._upd_cancel_evt: Optional[threading.Event] = None
+        self._mac_screen_ok = macos_has_screen_capture_access() if self._is_mac else True
+        self._mac_perm_ticks = 0
         self.hotkey_mgr = GlobalHotkeyManager(on_trigger=self.schedule_screenshot)
 
         ico = ensure_tray_icon_file(ICON_PATH)
@@ -664,6 +657,8 @@ class LanBridgeLauncherApp:
         self._build_ui()
         self._show_view("main", center=True)
         self._start_tailscale_watcher()
+        if self._is_mac and is_frozen():
+            self.root.after(650, self._check_macos_tcc_on_startup)
         self.root.after(4500, lambda: self.trigger_update_check(manual=False))
 
         self.root.bind("<Escape>", self._on_escape)
@@ -813,12 +808,10 @@ class LanBridgeLauncherApp:
             top_bar,
             text="设置",
             font=(ui_font, fs(9), "bold"),
-            bg="#FFFFFF",
-            fg="#334155",
-            hover_bg="#EFF6FF",
-            hover_fg="#2563EB",
-            border_color="#DCE3EC",
-            hover_border="#BFDBFE",
+            bg="#E4EAF2",
+            fg="#1E293B",
+            hover_bg="#DBEAFE",
+            hover_fg="#1D4ED8",
             padx=14,
             pady=5 if self._is_mac else 4,
             command=lambda: self._show_view("settings"),
@@ -1078,12 +1071,10 @@ class LanBridgeLauncherApp:
             st_header,
             text="← 返回",
             font=(ui_font, fs(9), "bold"),
-            bg="#FFFFFF",
-            fg="#334155",
-            hover_bg="#EFF6FF",
-            hover_fg="#2563EB",
-            border_color="#DCE3EC",
-            hover_border="#BFDBFE",
+            bg="#E4EAF2",
+            fg="#1E293B",
+            hover_bg="#DBEAFE",
+            hover_fg="#1D4ED8",
             padx=12,
             pady=5 if self._is_mac else 4,
             command=lambda: self._show_view("main"),
@@ -1125,14 +1116,12 @@ class LanBridgeLauncherApp:
             folder_row,
             textvariable=self.save_dir_var,
             font=(mono_font, fs(9)),
-            bg="#F8FAFC",
+            bg="#EEF2F7",
             fg="#0F172A",
             relief="flat",
             bd=5,
-            highlightthickness=1,
-            highlightbackground="#E2E8F0",
-            highlightcolor="#2563EB",
-            readonlybackground="#F8FAFC",
+            highlightthickness=0,
+            readonlybackground="#EEF2F7",
         )
         self.save_dir_entry.configure(state="readonly")
         self.save_dir_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
@@ -1200,14 +1189,12 @@ class LanBridgeLauncherApp:
             port_row,
             textvariable=self.port_var,
             font=(mono_font, fs(10), "bold"),
-            bg="#F8FAFC",
+            bg="#EEF2F7",
             fg="#0F172A",
             insertbackground="#2563EB",
             relief="flat",
             bd=5,
-            highlightthickness=1,
-            highlightbackground="#E2E8F0",
-            highlightcolor="#2563EB",
+            highlightthickness=0,
         )
         self.port_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.port_entry.bind("<Return>", lambda _e: self.apply_server_port())
@@ -1291,16 +1278,14 @@ class LanBridgeLauncherApp:
             rc_row,
             textvariable=self.remote_pin_var,
             font=(mono_font, fs(10), "bold"),
-            bg="#F8FAFC",
+            bg="#EEF2F7",
             fg="#0F172A",
             disabledbackground="#F1F5F9",
             disabledforeground="#94A3B8",
             insertbackground="#2563EB",
             relief="flat",
             bd=5,
-            highlightthickness=1,
-            highlightbackground="#E2E8F0",
-            highlightcolor="#2563EB",
+            highlightthickness=0,
         )
         self.pin_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.pin_entry.bind("<Return>", lambda _e: self.save_remote_pin())
@@ -1332,6 +1317,44 @@ class LanBridgeLauncherApp:
             command=self.save_remote_pin,
         )
         self.save_pin_btn.pack(side="right")
+
+        if self._is_mac:
+            tk.Frame(remote_card, height=1, bg="#F1F5F9").pack(fill="x", pady=(4, 0))
+            mac_perm_row = tk.Frame(remote_card, bg="#FFFFFF", pady=8)
+            mac_perm_row.pack(fill="x")
+
+            tk.Label(
+                mac_perm_row,
+                text="macOS 录屏权限",
+                font=(ui_font, fs(9)),
+                bg="#FFFFFF",
+                fg="#64748B",
+            ).pack(side="left", padx=(0, 8))
+
+            self.mac_perm_badge = tk.Label(
+                mac_perm_row,
+                text="",
+                font=(ui_font, fs(8), "bold"),
+                bg="#DCFCE7",
+                fg="#15803D",
+                padx=6,
+                pady=2,
+            )
+            self.mac_perm_badge.pack(side="left")
+
+            self.mac_perm_btn = FlatButton(
+                mac_perm_row,
+                text="重置并授权",
+                font=(ui_font, fs(9), "bold"),
+                bg="#EFF6FF",
+                fg="#2563EB",
+                hover_bg="#DBEAFE",
+                hover_fg="#1D4ED8",
+                padx=11,
+                pady=4,
+                command=self.reauthorize_macos_permissions,
+            )
+            self.mac_perm_btn.pack(side="right")
 
         # Settings Section 2: Clean Grouped Toggle List
         toggles_card = tk.Frame(
@@ -1447,12 +1470,10 @@ class LanBridgeLauncherApp:
                 self.settings_frame,
                 text="退出 LanBridge 服务",
                 font=(ui_font, fs(9), "bold"),
-                bg="#FEF2F2",
+                bg="#FEE2E2",
                 fg="#DC2626",
-                hover_bg="#FEE2E2",
+                hover_bg="#FECACA",
                 hover_fg="#B91C1C",
-                border_color="#FECACA",
-                hover_border="#FCA5A5",
                 pady=8,
                 command=self.quit_app,
             ).pack(fill="x", pady=(12, 0))
@@ -1625,13 +1646,11 @@ class LanBridgeLauncherApp:
             height=6,
             width=46,
             font=(ui_font, fs(9)),
-            bg="#F8FAFC",
+            bg="#F1F5F9",
             fg="#1E293B",
             relief="flat",
             bd=6,
-            highlightthickness=1,
-            highlightbackground="#E2E8F0",
-            highlightcolor="#E2E8F0",
+            highlightthickness=0,
             wrap="word",
         )
         raw_notes = (info.get("release_notes") or "").strip() or f"LanBridge {info['latest_version']} 正式版更新。"
@@ -1902,6 +1921,14 @@ class LanBridgeLauncherApp:
                 self._refresh_tailscale_ui()
         except queue.Empty:
             pass
+        if self._is_mac:
+            self._mac_perm_ticks += 1
+            if self._mac_perm_ticks >= 30:
+                self._mac_perm_ticks = 0
+                cur_ok = macos_has_screen_capture_access()
+                if cur_ok != self._mac_screen_ok:
+                    self._mac_screen_ok = cur_ok
+                    self._refresh_remote_ui_state()
         self.root.after(60, self._poll_tailscale_queue)
 
     def _refresh_tailscale_ui(self):
@@ -2094,12 +2121,10 @@ class LanBridgeLauncherApp:
             btn_row,
             text="刷新检测",
             font=(self._ui_font, fs(9), "bold"),
-            bg="#FFFFFF",
-            fg="#334155",
-            hover_bg="#EFF6FF",
-            hover_fg="#2563EB",
-            border_color="#DCE3EC",
-            hover_border="#BFDBFE",
+            bg="#E4EAF2",
+            fg="#1E293B",
+            hover_bg="#DBEAFE",
+            hover_fg="#1D4ED8",
             padx=12,
             pady=7,
             command=self._manual_refresh_tailscale,
@@ -2470,9 +2495,68 @@ class LanBridgeLauncherApp:
             if messagebox is not None:
                 messagebox.showerror("打开目录失败", f"无法打开该目录：\n{e}")
 
+    def _check_macos_tcc_on_startup(self):
+        """
+        Ad-hoc signed macOS builds change binary `cdhash` on every update, leaving a stale TCC
+        entry that appears enabled in System Settings yet blocks screen capture and suppresses
+        new authorization prompts. Detect binary changes automatically, reset the stale TCC record,
+        and trigger a clean macOS ScreenCapture consent prompt for the new version.
+        """
+        if not self._is_mac or not is_frozen() or self._closing:
+            return
+        try:
+            exe_hash = sha256_file(os.path.abspath(sys.executable))
+        except Exception:
+            exe_hash = "unknown"
+        curr_sig = f"{APP_VERSION}:{exe_hash}"
+        prev_sig = self.db.get_kv("macos_tcc_build_sig", "") if self.db else ""
+
+        has_screen = macos_has_screen_capture_access()
+        has_ax = macos_has_accessibility_access()
+        self._mac_screen_ok = has_screen
+
+        if curr_sig != prev_sig:
+            if self.db:
+                try:
+                    self.db.set_kv("macos_tcc_build_sig", curr_sig)
+                except Exception:
+                    pass
+            if not has_screen or not has_ax:
+                macos_reset_tcc_permissions(
+                    reset_screen=(not has_screen),
+                    reset_accessibility=(not has_ax),
+                )
+                self._mac_screen_ok = macos_has_screen_capture_access()
+                self._refresh_remote_ui_state()
+                if bool(self.remote_ctrl_var.get()) and not self._mac_screen_ok:
+                    self.root.after(250, self._prompt_macos_screen_after_reset)
+                    return
+
+        self._refresh_remote_ui_state()
+
+    def _prompt_macos_screen_after_reset(self):
+        if self._closing or not self._is_mac:
+            return
+        granted = macos_request_screen_capture_access()
+        self._mac_screen_ok = bool(granted or macos_has_screen_capture_access())
+        self._refresh_remote_ui_state()
+
+    def reauthorize_macos_permissions(self):
+        if not self._is_mac:
+            return
+        has_ax = macos_has_accessibility_access()
+        macos_reset_tcc_permissions(reset_screen=True, reset_accessibility=(not has_ax))
+        granted = macos_request_screen_capture_access()
+        self._mac_screen_ok = bool(granted or macos_has_screen_capture_access())
+        self._refresh_remote_ui_state()
+        if not self._mac_screen_ok:
+            macos_open_screen_capture_settings()
+
     def _refresh_remote_ui_state(self):
         rc_on = bool(self.remote_ctrl_var.get())
         pin = (self.remote_pin_var.get() or "").strip()
+        if self._is_mac:
+            self._mac_screen_ok = macos_has_screen_capture_access()
 
         # 1. Update Main View PIN row
         if rc_on:
@@ -2480,15 +2564,21 @@ class LanBridgeLauncherApp:
                 self.main_pin_value_lbl.configure(
                     text=pin, font=(self._mono_font, self._fs(12), "bold"), fg="#0F172A"
                 )
-                self.main_pin_status_badge.configure(text=" 已开启 ", bg="#DCFCE7", fg="#15803D")
             else:
                 self.main_pin_value_lbl.configure(
                     text="免密直连", font=(self._ui_font, self._fs(9), "bold"), fg="#0F172A"
                 )
+
+            if self._is_mac and not self._mac_screen_ok:
+                self.main_pin_status_badge.configure(text=" 待授权录屏 ", bg="#FEF3C7", fg="#B45309")
+                self.main_pin_action_btn.configure(
+                    text="授权", bg="#EFF6FF", fg="#2563EB", hover_bg="#DBEAFE", hover_fg="#1D4ED8"
+                )
+            else:
                 self.main_pin_status_badge.configure(text=" 已开启 ", bg="#DCFCE7", fg="#15803D")
-            self.main_pin_action_btn.configure(
-                text="刷新", bg="#F1F5F9", fg="#334155", hover_bg="#EFF6FF", hover_fg="#2563EB"
-            )
+                self.main_pin_action_btn.configure(
+                    text="刷新", bg="#F1F5F9", fg="#334155", hover_bg="#EFF6FF", hover_fg="#2563EB"
+                )
         else:
             self.main_pin_value_lbl.configure(
                 text="未开启", font=(self._ui_font, self._fs(9), "bold"), fg="#94A3B8"
@@ -2497,6 +2587,18 @@ class LanBridgeLauncherApp:
             self.main_pin_action_btn.configure(
                 text="去设置", bg="#EFF6FF", fg="#2563EB", hover_bg="#DBEAFE", hover_fg="#1D4ED8"
             )
+
+        if self._is_mac and hasattr(self, "mac_perm_badge"):
+            if self._mac_screen_ok:
+                self.mac_perm_badge.configure(text=" 已授权 ", bg="#DCFCE7", fg="#15803D")
+                self.mac_perm_btn.configure(
+                    text="重置权限", bg="#F1F5F9", fg="#334155", hover_bg="#EFF6FF", hover_fg="#2563EB"
+                )
+            else:
+                self.mac_perm_badge.configure(text=" 未授权 / 失效 ", bg="#FEF3C7", fg="#B45309")
+                self.mac_perm_btn.configure(
+                    text="重置并授权", bg="#EFF6FF", fg="#2563EB", hover_bg="#DBEAFE", hover_fg="#1D4ED8"
+                )
 
         # 2. Enable/disable PIN inputs in Settings card
         entry_state = "normal" if rc_on else "disabled"
@@ -2515,6 +2617,9 @@ class LanBridgeLauncherApp:
     def _on_main_pin_action(self):
         if not bool(self.remote_ctrl_var.get()):
             self._show_view("settings")
+            return
+        if self._is_mac and not macos_has_screen_capture_access():
+            self.reauthorize_macos_permissions()
             return
         self.randomize_remote_pin()
         self.main_pin_action_btn.configure(text="已刷新", bg="#DCFCE7", fg="#15803D")

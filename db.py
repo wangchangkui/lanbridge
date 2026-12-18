@@ -237,6 +237,19 @@ class Database:
             conn.commit()
         return self.get_settings()
 
+    def get_kv(self, key: str, default: str = "") -> str:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if (row is not None and row["value"] is not None) else default
+
+    def set_kv(self, key: str, value: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)",
+                (key, str(value)),
+            )
+            conn.commit()
+
     # ---------------- Clipboard ----------------
 
     @staticmethod

@@ -3,12 +3,15 @@ from __future__ import annotations
 import atexit
 import base64
 import ctypes
+import ctypes.util
 import hashlib
 import hmac
 import io
 import json
 import os
+import plistlib
 import secrets
+import shutil
 import socket
 import struct
 import subprocess
@@ -213,6 +216,206 @@ if sys.platform == "win32":
 
 
 # =============================================================================
+# macOS CoreGraphics & TCC Ad-Hoc ScreenCapture / Accessibility Lifecycle
+# =============================================================================
+
+_MACOS_CG_CACHE: Any = None
+_MACOS_AX_CACHE: Any = None
+
+
+class _MacCGPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+class _MacCGSize(ctypes.Structure):
+    _fields_ = [("width", ctypes.c_double), ("height", ctypes.c_double)]
+
+
+class _MacCGRect(ctypes.Structure):
+    _fields_ = [("origin", _MacCGPoint), ("size", _MacCGSize)]
+
+
+def _get_macos_coregraphics():
+    global _MACOS_CG_CACHE
+    if sys.platform != "darwin":
+        return None
+    if _MACOS_CG_CACHE is not None:
+        return _MACOS_CG_CACHE or None
+    for cand in (
+        "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+        ctypes.util.find_library("CoreGraphics"),
+    ):
+        if not cand:
+            continue
+        try:
+            cg = ctypes.cdll.LoadLibrary(cand)
+            if hasattr(cg, "CGPreflightScreenCaptureAccess"):
+                cg.CGPreflightScreenCaptureAccess.argtypes = []
+                cg.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
+            if hasattr(cg, "CGRequestScreenCaptureAccess"):
+                cg.CGRequestScreenCaptureAccess.argtypes = []
+                cg.CGRequestScreenCaptureAccess.restype = ctypes.c_bool
+            cg.CGMainDisplayID.argtypes = []
+            cg.CGMainDisplayID.restype = ctypes.c_uint32
+            cg.CGGetActiveDisplayList.argtypes = [
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            cg.CGGetActiveDisplayList.restype = ctypes.c_int32
+            cg.CGDisplayBounds.argtypes = [ctypes.c_uint32]
+            cg.CGDisplayBounds.restype = _MacCGRect
+            cg.CGDisplayPixelsWide.argtypes = [ctypes.c_uint32]
+            cg.CGDisplayPixelsWide.restype = ctypes.c_size_t
+            cg.CGDisplayPixelsHigh.argtypes = [ctypes.c_uint32]
+            cg.CGDisplayPixelsHigh.restype = ctypes.c_size_t
+            _MACOS_CG_CACHE = cg
+            return cg
+        except Exception:
+            continue
+    _MACOS_CG_CACHE = False
+    return None
+
+
+def _get_macos_app_services():
+    global _MACOS_AX_CACHE
+    if sys.platform != "darwin":
+        return None
+    if _MACOS_AX_CACHE is not None:
+        return _MACOS_AX_CACHE or None
+    for cand in (
+        "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices",
+        ctypes.util.find_library("ApplicationServices"),
+    ):
+        if not cand:
+            continue
+        try:
+            ax = ctypes.cdll.LoadLibrary(cand)
+            if hasattr(ax, "AXIsProcessTrusted"):
+                ax.AXIsProcessTrusted.argtypes = []
+                ax.AXIsProcessTrusted.restype = ctypes.c_bool
+            _MACOS_AX_CACHE = ax
+            return ax
+        except Exception:
+            continue
+    _MACOS_AX_CACHE = False
+    return None
+
+
+def macos_get_bundle_id(default: str = "com.lanbridge.app") -> str:
+    if sys.platform != "darwin":
+        return default
+    cur = os.path.abspath(sys.executable)
+    while True:
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        if cur.endswith(".app"):
+            plist_path = os.path.join(cur, "Contents", "Info.plist")
+            if os.path.isfile(plist_path):
+                try:
+                    with open(plist_path, "rb") as f:
+                        data = plistlib.load(f)
+                    bid = str(data.get("CFBundleIdentifier") or "").strip()
+                    if bid:
+                        return bid
+                except Exception:
+                    pass
+            break
+        cur = parent
+    return default
+
+
+def macos_has_screen_capture_access() -> bool:
+    """Return True if the currently running macOS binary cdhash actually has TCC ScreenCapture access."""
+    if sys.platform != "darwin":
+        return True
+    cg = _get_macos_coregraphics()
+    if cg is not None and hasattr(cg, "CGPreflightScreenCaptureAccess"):
+        try:
+            return bool(cg.CGPreflightScreenCaptureAccess())
+        except Exception:
+            return True
+    return True
+
+
+def macos_request_screen_capture_access() -> bool:
+    """Trigger official macOS TCC ScreenCapture consent prompt for the running binary."""
+    if sys.platform != "darwin":
+        return True
+    cg = _get_macos_coregraphics()
+    if cg is not None and hasattr(cg, "CGRequestScreenCaptureAccess"):
+        try:
+            return bool(cg.CGRequestScreenCaptureAccess())
+        except Exception:
+            return False
+    return False
+
+
+def macos_has_accessibility_access() -> bool:
+    if sys.platform != "darwin":
+        return True
+    ax = _get_macos_app_services()
+    if ax is not None and hasattr(ax, "AXIsProcessTrusted"):
+        try:
+            return bool(ax.AXIsProcessTrusted())
+        except Exception:
+            return True
+    return True
+
+
+def macos_reset_tcc_permissions(
+    reset_screen: bool = True,
+    reset_accessibility: bool = False,
+    bundle_id: Optional[str] = None,
+) -> bool:
+    """
+    Purge stale old-version ad-hoc cdhash TCC entries via Apple's documented `/usr/bin/tccutil`
+    so macOS removes dead toggles in System Settings and cleanly prompts for the updated app.
+    """
+    if sys.platform != "darwin":
+        return False
+    tcc_bin = "/usr/bin/tccutil" if os.path.isfile("/usr/bin/tccutil") else shutil.which("tccutil")
+    if not tcc_bin:
+        return False
+    bid = (bundle_id or macos_get_bundle_id()).strip()
+    if not bid:
+        return False
+    ok_any = False
+    services: List[str] = []
+    if reset_screen:
+        services.append("ScreenCapture")
+    if reset_accessibility:
+        services.append("Accessibility")
+    for svc in services:
+        try:
+            rc = subprocess.call(
+                [tcc_bin, "reset", svc, bid],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+            )
+            if rc == 0:
+                ok_any = True
+        except Exception:
+            continue
+    return ok_any
+
+
+def macos_open_screen_capture_settings() -> None:
+    if sys.platform != "darwin":
+        return
+    try:
+        subprocess.Popen(
+            ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+# =============================================================================
 # Monitor Enumeration & Zero-Copy Screen Capture
 # =============================================================================
 
@@ -292,7 +495,53 @@ def list_host_monitors() -> List[Dict[str, Any]]:
                     )
             return out
 
-    # Fallback for macOS / Linux desktop
+    if sys.platform == "darwin":
+        cg = _get_macos_coregraphics()
+        if cg is not None:
+            try:
+                max_disp = 16
+                disp_arr = (ctypes.c_uint32 * max_disp)()
+                disp_cnt = ctypes.c_uint32(0)
+                main_id = int(cg.CGMainDisplayID())
+                if cg.CGGetActiveDisplayList(max_disp, disp_arr, ctypes.byref(disp_cnt)) == 0 and disp_cnt.value > 0:
+                    mac_mons: List[Dict[str, Any]] = []
+                    for i in range(int(disp_cnt.value)):
+                        did = int(disp_arr[i])
+                        rect = cg.CGDisplayBounds(did)
+                        x = int(round(rect.origin.x))
+                        y = int(round(rect.origin.y))
+                        w = int(round(rect.size.width))
+                        h = int(round(rect.size.height))
+                        if w <= 0 or h <= 0:
+                            w = max(1, int(cg.CGDisplayPixelsWide(did)))
+                            h = max(1, int(cg.CGDisplayPixelsHigh(did)))
+                        mac_mons.append(
+                            {
+                                "x": x,
+                                "y": y,
+                                "w": w,
+                                "h": h,
+                                "primary": did == main_id,
+                            }
+                        )
+                    mac_mons.sort(key=lambda m: (0 if m["primary"] else 1, m["x"], m["y"]))
+                    return [
+                        {
+                            "id": idx,
+                            "name": f"{'主屏幕' if m['primary'] else f'副屏 {idx + 1}'} ({m['w']}×{m['h']})",
+                            "x": m["x"],
+                            "y": m["y"],
+                            "w": m["w"],
+                            "h": m["h"],
+                            "primary": m["primary"],
+                        }
+                        for idx, m in enumerate(mac_mons)
+                    ]
+            except Exception:
+                pass
+        return [{"id": 0, "name": "主屏幕 (1440×900)", "x": 0, "y": 0, "w": 1440, "h": 900, "primary": True}]
+
+    # Fallback for Linux desktop
     try:
         im = ImageGrab.grab()
         w, h = im.size
