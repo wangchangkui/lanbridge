@@ -1,4 +1,5 @@
 flask>=3.0.0
 Pillow>=10.0.0
+certifi>=2024.2.2
 pywin32>=306; sys_platform == "win32"
 pyobjc-framework-Cocoa>=10.0; sys_platform == "darwin"

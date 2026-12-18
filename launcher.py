@@ -1353,7 +1353,11 @@ class LanBridgeLauncherApp:
                 if not res.get("ok"):
                     self.check_upd_btn.configure(text="检查更新", bg="#EFF6FF", fg="#2563EB")
                     if manual and messagebox is not None:
-                        messagebox.showwarning("检查更新失败", res.get("error") or "网络连接异常，请稍后再试")
+                        err_msg = res.get("error") or "网络连接异常，请稍后再试"
+                        details = (res.get("details") or "").strip()
+                        if details:
+                            err_msg = f"{err_msg}\n\n诊断详情：{details[:220]}"
+                        messagebox.showwarning("检查更新失败", err_msg)
                     return
 
                 self._upd_info = res
@@ -2607,7 +2611,34 @@ def main():
     parser.add_argument("--silent", action="store_true", help="静默启动到托盘（Windows/macOS）")
     parser.add_argument("--cli", action="store_true", help="以纯命令行/后台服务模式启动（不弹窗）")
     parser.add_argument("--port", type=int, default=None, help="监听端口（未指定时读取设置中的保存端口，默认 8787）")
+    parser.add_argument("--self-test-updater", action="store_true", help=argparse.SUPPRESS)
     args, _ = parser.parse_known_args()
+
+    if args.self_test_updater:
+        from updater import _get_ssl_context, _make_opener
+
+        ctx = _get_ssl_context()
+        ca_stats = ctx.cert_store_stats()
+        opener = _make_opener(use_system_proxy=True)
+        req = urllib.request.Request(
+            "https://data.jsdelivr.com/v1/package/gh/wangchangkui/lanbridge",
+            headers={"User-Agent": "LanBridge-SelfTest"},
+        )
+        with opener.open(req, timeout=8.0) as resp:
+            urllib_ok = resp.status == 200 and len(resp.read(512)) > 10
+        res = check_for_updates("v1.0.0")
+        res["ssl_ca_stats"] = ca_stats
+        res["urllib_native_tls_ok"] = urllib_ok
+        payload = "UPDATER_SELF_TEST: " + json.dumps(res, ensure_ascii=False)
+        if sys.stdout is not None:
+            print(payload, flush=True)
+        ok_all = bool(
+            urllib_ok
+            and ca_stats.get("x509_ca", 0) >= 10
+            and res.get("ok")
+            and res.get("has_update")
+        )
+        sys.exit(0 if ok_all else 1)
 
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
     cleanup_stale_updates()

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release version tag (e.g. v1.9.1)"
+        description: "Release version tag (e.g. v1.9.2)"
         required: true
-        default: "v1.9.1"
+        default: "v1.9.2"
 
 permissions:
   contents: write
@@ -67,6 +67,13 @@ jobs:
           $tmpData = Join-Path $env:RUNNER_TEMP "lanbridge-smoke"
           New-Item -ItemType Directory -Force -Path $tmpData | Out-Null
           $env:LANBRIDGE_DATA_DIR = $tmpData
+          $updProc = Start-Process -FilePath "dist\LanBridge.exe" -ArgumentList "--self-test-updater" -Wait -PassThru -RedirectStandardOutput "$tmpData\upd.log" -RedirectStandardError "$tmpData\upd_err.log"
+          Get-Content "$tmpData\upd.log" -ErrorAction SilentlyContinue
+          if ($updProc.ExitCode -ne 0) {
+            Write-Host "Windows packaged updater SSL self-test failed (exit $($updProc.ExitCode)):"
+            Get-Content "$tmpData\upd_err.log" -ErrorAction SilentlyContinue
+            exit 1
+          }
           $proc = Start-Process -FilePath "dist\LanBridge.exe" -ArgumentList "--cli","--port","18787" -PassThru -RedirectStandardOutput "$tmpData\out.log" -RedirectStandardError "$tmpData\err.log"
           try {
             $ready = $false
@@ -143,6 +150,7 @@ jobs:
         run: |
           file dist/LanBridge.app/Contents/MacOS/LanBridge
           TMP_DATA=$(mktemp -d)
+          LANBRIDGE_DATA_DIR="$TMP_DATA" ./dist/LanBridge.app/Contents/MacOS/LanBridge --self-test-updater
           LOG_FILE="$TMP_DATA/smoke.log"
           LANBRIDGE_DATA_DIR="$TMP_DATA" ./dist/LanBridge.app/Contents/MacOS/LanBridge --cli --port 18787 >"$LOG_FILE" 2>&1 &
           PID=$!
@@ -221,6 +229,7 @@ jobs:
         run: |
           TMP_DIR=$(mktemp -d)
           tar -xzf release/LanBridge-${{ steps.meta.outputs.tag }}-linux-${{ matrix.arch }}.tar.gz -C "$TMP_DIR"
+          LANBRIDGE_DATA_DIR="$TMP_DIR/data" "$TMP_DIR/LanBridge/LanBridge" --self-test-updater
           "$TMP_DIR/LanBridge/LanBridge" --cli --port 18787 >"$TMP_DIR/smoke.log" 2>&1 &
           PID=$!
           cleanup() {

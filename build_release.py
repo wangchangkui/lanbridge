@@ -62,6 +62,8 @@ def build_windows(version: str, release_dir: str, dist_dir: str):
         f"{os.path.join(ROOT_DIR, 'templates')}{os.pathsep}templates",
         "--add-data",
         f"{os.path.join(ROOT_DIR, 'static')}{os.pathsep}static",
+        "--collect-data",
+        "certifi",
     ]
     if os.path.isfile(rtc_bin):
         cmd.extend(["--add-binary", f"{rtc_bin}{os.pathsep}bin"])
@@ -200,6 +202,8 @@ def build_macos(version: str, release_dir: str, dist_dir: str, build_dir: str):
         f"{os.path.join(ROOT_DIR, 'templates')}{os.pathsep}templates",
         "--add-data",
         f"{os.path.join(ROOT_DIR, 'static')}{os.pathsep}static",
+        "--collect-data",
+        "certifi",
         os.path.join(ROOT_DIR, "launcher.py"),
     ]
     print(f"Running PyInstaller (macOS {arch}):", " ".join(cmd))
@@ -304,6 +308,8 @@ def build_linux(version: str, release_dir: str, dist_dir: str):
         f"{os.path.join(ROOT_DIR, 'templates')}{os.pathsep}templates",
         "--add-data",
         f"{os.path.join(ROOT_DIR, 'static')}{os.pathsep}static",
+        "--collect-data",
+        "certifi",
         os.path.join(ROOT_DIR, "launcher.py"),
     ]
     print(f"Running PyInstaller (Linux {arch}):", " ".join(cmd))
@@ -398,7 +404,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Build standalone Windows / macOS (.dmg) / Linux release for LanBridge"
     )
-    parser.add_argument("--version", default="v1.9.1", help="Release version tag, e.g. v1.9.1")
+    parser.add_argument("--version", default="v1.9.2", help="Release version tag, e.g. v1.9.2")
     args = parser.parse_args()
     version = args.version.strip()
     _stamp_version_file(version)
