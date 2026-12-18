@@ -343,7 +343,216 @@ class PillToggle(tk.Label):
         self._refresh_image()
 
 
-class SolidPrimaryButton(tk.Label):
+class FlatButton(tk.Label):
+    """
+    Cross-platform flat chip/button built on tk.Label so macOS Cocoa/Aqua, Windows, and Linux
+    render true surface fills, crisp Retina CoreText typography, hover/press feedback, and zero
+    ugly native NSButton rounded-grey bezels.
+    """
+
+    _HOVER_MAP = {
+        "#2563EB": "#1D4ED8",
+        "#EFF6FF": "#DBEAFE",
+        "#DBEAFE": "#BFDBFE",
+        "#E8EDF5": "#DCE3EE",
+        "#F1F5F9": "#E2E8F0",
+        "#F8FAFC": "#EFF6FF",
+        "#FFFFFF": "#EFF6FF",
+        "#F4F6F9": "#E2E8F0",
+        "#DCFCE7": "#BBF7D0",
+        "#FEF2F2": "#FEE2E2",
+        "#64748B": "#475569",
+    }
+
+    def __init__(
+        self,
+        parent,
+        text: str,
+        font,
+        command: Optional[Callable[[], None]] = None,
+        bg: str = "#EFF6FF",
+        fg: str = "#2563EB",
+        hover_bg: Optional[str] = None,
+        hover_fg: Optional[str] = None,
+        disabled_bg: str = "#F1F5F9",
+        disabled_fg: str = "#94A3B8",
+        border_color: Optional[str] = None,
+        hover_border: Optional[str] = None,
+        padx: int = 12,
+        pady: int = 5,
+        anchor: str = "center",
+    ):
+        super().__init__(
+            parent,
+            text=text,
+            font=font,
+            bg=bg,
+            fg=fg,
+            padx=padx,
+            pady=pady,
+            bd=0,
+            highlightthickness=1 if border_color else 0,
+            highlightbackground=border_color or bg,
+            highlightcolor=border_color or bg,
+            cursor="hand2",
+            anchor=anchor,
+        )
+        self._command = command
+        self._normal_bg = bg
+        self._normal_fg = fg
+        self._hover_bg = hover_bg or self._auto_hover_bg(bg)
+        self._hover_fg = hover_fg
+        self._disabled_bg = disabled_bg
+        self._disabled_fg = disabled_fg
+        self._border_color = border_color
+        self._hover_border = hover_border
+        self._enabled = True
+        self._hovered = False
+
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+
+    @classmethod
+    def _darken_hex(cls, hex_color: str, factor: float = 0.92) -> str:
+        h = (hex_color or "#EFF6FF").lstrip("#")
+        if len(h) == 6:
+            try:
+                r = max(0, min(255, int(int(h[0:2], 16) * factor)))
+                g = max(0, min(255, int(int(h[2:4], 16) * factor)))
+                b = max(0, min(255, int(int(h[4:6], 16) * factor)))
+                return f"#{r:02X}{g:02X}{b:02X}"
+            except ValueError:
+                pass
+        return hex_color
+
+    @classmethod
+    def _auto_hover_bg(cls, hex_color: str) -> str:
+        key = (hex_color or "").upper()
+        if key in cls._HOVER_MAP:
+            return cls._HOVER_MAP[key]
+        return cls._darken_hex(hex_color, 0.93)
+
+    def _apply_visual_state(self, pressed: bool = False):
+        if not self._enabled:
+            bg = self._disabled_bg
+            fg = self._disabled_fg
+            cur = "arrow"
+            bdr = self._border_color or bg
+        elif pressed:
+            bg = self._darken_hex(self._hover_bg, 0.94)
+            fg = self._hover_fg or self._normal_fg
+            cur = "hand2"
+            bdr = self._hover_border or self._border_color or bg
+        elif self._hovered:
+            bg = self._hover_bg
+            fg = self._hover_fg or self._normal_fg
+            cur = "hand2"
+            bdr = self._hover_border or self._border_color or bg
+        else:
+            bg = self._normal_bg
+            fg = self._normal_fg
+            cur = "hand2"
+            bdr = self._border_color or bg
+
+        kw = {"bg": bg, "fg": fg, "cursor": cur}
+        if self._border_color:
+            kw["highlightthickness"] = 1
+            kw["highlightbackground"] = bdr
+            kw["highlightcolor"] = bdr
+        else:
+            kw["highlightthickness"] = 0
+        super().configure(**kw)
+
+    def configure(self, cnf=None, **kw):
+        if cnf is None and not kw:
+            return super().configure()
+        opts = dict(cnf or {})
+        opts.update(kw)
+
+        if "command" in opts:
+            self._command = opts.pop("command")
+
+        explicit_hover_bg = False
+        for k in ("hover_bg", "activebackground"):
+            if k in opts:
+                self._hover_bg = opts.pop(k)
+                explicit_hover_bg = True
+
+        explicit_hover_fg = False
+        for k in ("hover_fg", "activeforeground"):
+            if k in opts:
+                self._hover_fg = opts.pop(k)
+                explicit_hover_fg = True
+
+        if "disabledforeground" in opts:
+            self._disabled_fg = opts.pop("disabledforeground")
+        if "disabledbackground" in opts:
+            self._disabled_bg = opts.pop("disabledbackground")
+        if "border_color" in opts:
+            self._border_color = opts.pop("border_color")
+        if "hover_border" in opts:
+            self._hover_border = opts.pop("hover_border")
+
+        for k in ("bg", "background"):
+            if k in opts:
+                self._normal_bg = opts.pop(k)
+                if not explicit_hover_bg:
+                    self._hover_bg = self._auto_hover_bg(self._normal_bg)
+
+        for k in ("fg", "foreground"):
+            if k in opts:
+                self._normal_fg = opts.pop(k)
+                if not explicit_hover_fg:
+                    self._hover_fg = None
+
+        if "state" in opts:
+            st = opts.pop("state")
+            self._enabled = st != "disabled"
+
+        for drop_k in ("relief", "bd", "borderwidth"):
+            opts.pop(drop_k, None)
+
+        if opts:
+            super().configure(**opts)
+        self._apply_visual_state()
+
+    config = configure
+
+    def set_enabled(self, enabled: bool, text: Optional[str] = None):
+        self._enabled = bool(enabled)
+        if text is not None:
+            super().configure(text=text)
+        self._apply_visual_state()
+
+    def _on_enter(self, _event=None):
+        self._hovered = True
+        if self._enabled:
+            self._apply_visual_state()
+
+    def _on_leave(self, _event=None):
+        self._hovered = False
+        if self._enabled:
+            self._apply_visual_state()
+
+    def _on_press(self, _event=None):
+        if self._enabled:
+            self._apply_visual_state(pressed=True)
+
+    def _on_release(self, event=None):
+        if not self._enabled:
+            return
+        inside = True
+        if event is not None:
+            inside = 0 <= event.x <= self.winfo_width() and 0 <= event.y <= self.winfo_height()
+        self._hovered = inside
+        self._apply_visual_state(pressed=False)
+        if inside and self._command:
+            self._command()
+
+
+class SolidPrimaryButton(FlatButton):
     """
     Cross-platform solid primary CTA button that renders true #2563EB blue fill + #FFFFFF text
     on Windows, Linux, AND macOS Cocoa/Aqua (where native tk.Button ignores bg colors).
@@ -361,48 +570,22 @@ class SolidPrimaryButton(tk.Label):
         disabled_bg: str = "#CBD5E1",
         disabled_fg: str = "#64748B",
         pady: int = 9,
+        padx: int = 14,
     ):
         super().__init__(
             parent,
             text=text,
             font=font,
+            command=command,
             bg=bg,
             fg=fg,
+            hover_bg=hover_bg,
+            hover_fg=fg,
+            disabled_bg=disabled_bg,
+            disabled_fg=disabled_fg,
+            padx=padx,
             pady=pady,
-            cursor="hand2",
-            anchor="center",
         )
-        self._command = command
-        self._bg = bg
-        self._hover_bg = hover_bg
-        self._fg = fg
-        self._disabled_bg = disabled_bg
-        self._disabled_fg = disabled_fg
-        self._enabled = True
-        self.bind("<Button-1>", self._on_click)
-        self.bind("<Enter>", self._on_enter)
-        self.bind("<Leave>", self._on_leave)
-
-    def set_enabled(self, enabled: bool, text: Optional[str] = None):
-        self._enabled = bool(enabled)
-        if text is not None:
-            self.configure(text=text)
-        if self._enabled:
-            self.configure(bg=self._bg, fg=self._fg, cursor="hand2")
-        else:
-            self.configure(bg=self._disabled_bg, fg=self._disabled_fg, cursor="arrow")
-
-    def _on_enter(self, _event=None):
-        if self._enabled:
-            self.configure(bg=self._hover_bg)
-
-    def _on_leave(self, _event=None):
-        if self._enabled:
-            self.configure(bg=self._bg)
-
-    def _on_click(self, _event=None):
-        if self._enabled and self._command:
-            self._command()
 
 
 class LanBridgeLauncherApp:
@@ -413,6 +596,14 @@ class LanBridgeLauncherApp:
     """
 
     WIN_WIDTH = 448
+
+    def _fs(self, pt: int) -> int:
+        """Calibrate point size on macOS 72-DPI Cocoa Tk so PingFang SC / Menlo match native HIG legibility."""
+        if not self._is_mac:
+            return pt
+        if pt <= 9:
+            return pt + 2
+        return pt + 1
 
     def __init__(
         self,
@@ -443,6 +634,8 @@ class LanBridgeLauncherApp:
         self._shown_tray_hint = start_silent
         self._is_win = sys.platform == "win32"
         self._is_mac = sys.platform == "darwin"
+        if self._is_mac:
+            self.WIN_WIDTH = 468
         self._current_view = "main"
         self._active_screenshot: Optional[ScreenshotOverlay] = None
         self._ts_info = get_tailscale_info(self.port)
@@ -586,12 +779,13 @@ class LanBridgeLauncherApp:
         brand_left = tk.Frame(top_bar, bg="#F4F6F9")
         brand_left.pack(side="left")
 
-        self._brand_photo = ImageTk.PhotoImage(_render_brand_badge(26))
+        fs = self._fs
+        self._brand_photo = ImageTk.PhotoImage(_render_brand_badge(28 if self._is_mac else 26))
         tk.Label(brand_left, image=self._brand_photo, bg="#F4F6F9", bd=0).pack(side="left", padx=(0, 9))
         tk.Label(
             brand_left,
             text="LanBridge",
-            font=(ui_font, 14, "bold"),
+            font=(ui_font, fs(14), "bold"),
             bg="#F4F6F9",
             fg="#0F172A",
         ).pack(side="left", padx=(0, 10))
@@ -599,10 +793,10 @@ class LanBridgeLauncherApp:
         self.status_badge_lbl = tk.Label(
             brand_left,
             text=" ● 运行中 ",
-            font=(ui_font, 8, "bold"),
+            font=(ui_font, fs(8), "bold"),
             bg="#DCFCE7",
             fg="#15803D",
-            padx=6,
+            padx=7,
             pady=2,
         )
         self.status_badge_lbl.pack(side="left")
@@ -615,36 +809,32 @@ class LanBridgeLauncherApp:
         )
         self.service_switch.pack(side="left", padx=(8, 0))
 
-        settings_btn = tk.Button(
+        settings_btn = FlatButton(
             top_bar,
             text="设置",
-            font=(ui_font, 9, "bold"),
-            bg="#E8EDF5",
+            font=(ui_font, fs(9), "bold"),
+            bg="#FFFFFF",
             fg="#334155",
-            activebackground="#DCE3EE",
-            activeforeground="#0F172A",
-            relief="flat",
-            bd=0,
-            padx=13,
-            pady=4,
-            cursor="hand2",
+            hover_bg="#EFF6FF",
+            hover_fg="#2563EB",
+            border_color="#DCE3EC",
+            hover_border="#BFDBFE",
+            padx=14,
+            pady=5 if self._is_mac else 4,
             command=lambda: self._show_view("settings"),
         )
         settings_btn.pack(side="right")
 
-        self.update_pill_btn = tk.Button(
+        self.update_pill_btn = FlatButton(
             top_bar,
             text="",
-            font=(ui_font, 8, "bold"),
+            font=(ui_font, fs(8), "bold"),
             bg="#DBEAFE",
             fg="#1D4ED8",
-            activebackground="#BFDBFE",
-            activeforeground="#1E40AF",
-            relief="flat",
-            bd=0,
+            hover_bg="#BFDBFE",
+            hover_fg="#1E40AF",
             padx=10,
-            pady=4,
-            cursor="hand2",
+            pady=5 if self._is_mac else 4,
             command=self.open_update_dialog,
         )
 
@@ -665,7 +855,7 @@ class LanBridgeLauncherApp:
         tk.Label(
             url_meta,
             text="局域网访问地址",
-            font=(ui_font, 9, "bold"),
+            font=(ui_font, fs(9), "bold"),
             bg="#FFFFFF",
             fg="#64748B",
         ).pack(side="left")
@@ -675,7 +865,7 @@ class LanBridgeLauncherApp:
             tk.Label(
                 url_meta,
                 text=short_adapter,
-                font=(ui_font, 8),
+                font=(ui_font, fs(8)),
                 bg="#FFFFFF",
                 fg="#94A3B8",
             ).pack(side="right")
@@ -685,30 +875,28 @@ class LanBridgeLauncherApp:
 
         self.lan_entry = tk.Entry(
             url_row,
-            font=(mono_font, 13, "bold"),
+            font=(mono_font, fs(13), "bold"),
             bg="#FFFFFF",
             fg="#0F172A",
             relief="flat",
             bd=0,
+            highlightthickness=0,
             readonlybackground="#FFFFFF",
         )
         self.lan_entry.insert(0, self.primary_url)
         self.lan_entry.configure(state="readonly")
         self.lan_entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
 
-        self.copy_btn = tk.Button(
+        self.copy_btn = FlatButton(
             url_row,
             text="复制",
-            font=(ui_font, 9, "bold"),
+            font=(ui_font, fs(9), "bold"),
             bg="#EFF6FF",
             fg="#2563EB",
-            activebackground="#DBEAFE",
-            activeforeground="#1D4ED8",
-            relief="flat",
-            bd=0,
-            padx=14,
+            hover_bg="#DBEAFE",
+            hover_fg="#1D4ED8",
+            padx=15,
             pady=5,
-            cursor="hand2",
             command=self.copy_lan_url,
         )
         self.copy_btn.pack(side="right")
@@ -727,7 +915,7 @@ class LanBridgeLauncherApp:
         tk.Label(
             ts_bar,
             text="外网直连",
-            font=(ui_font, 9),
+            font=(ui_font, fs(9)),
             bg="#FFFFFF",
             fg="#64748B",
         ).pack(side="left", padx=(0, 10))
@@ -735,7 +923,7 @@ class LanBridgeLauncherApp:
         self.main_ts_value_lbl = tk.Label(
             ts_bar,
             text="",
-            font=(mono_font, 9, "bold"),
+            font=(mono_font, fs(9), "bold"),
             bg="#FFFFFF",
             fg="#0F172A",
             anchor="w",
@@ -745,27 +933,24 @@ class LanBridgeLauncherApp:
         self.main_ts_badge = tk.Label(
             ts_bar,
             text="",
-            font=(ui_font, 8, "bold"),
+            font=(ui_font, fs(8), "bold"),
             bg="#F1F5F9",
             fg="#64748B",
             padx=6,
-            pady=1,
+            pady=2,
         )
         self.main_ts_badge.pack(side="left", padx=(0, 8))
 
-        self.main_ts_btn = tk.Button(
+        self.main_ts_btn = FlatButton(
             ts_bar,
             text="配置",
-            font=(ui_font, 9, "bold"),
-            bg="#FFFFFF",
-            fg="#2563EB",
-            activebackground="#EFF6FF",
-            activeforeground="#1D4ED8",
-            relief="flat",
-            bd=0,
-            padx=6,
-            pady=1,
-            cursor="hand2",
+            font=(ui_font, fs(9), "bold"),
+            bg="#F1F5F9",
+            fg="#334155",
+            hover_bg="#EFF6FF",
+            hover_fg="#2563EB",
+            padx=10,
+            pady=3,
             command=self._on_main_tailscale_action,
         )
         self.main_ts_btn.pack(side="right")
@@ -784,7 +969,7 @@ class LanBridgeLauncherApp:
         tk.Label(
             pin_bar,
             text="远程控制 PIN",
-            font=(ui_font, 9),
+            font=(ui_font, fs(9)),
             bg="#FFFFFF",
             fg="#64748B",
         ).pack(side="left", padx=(0, 10))
@@ -792,7 +977,7 @@ class LanBridgeLauncherApp:
         self.main_pin_value_lbl = tk.Label(
             pin_bar,
             text="",
-            font=(mono_font, 12, "bold"),
+            font=(mono_font, fs(12), "bold"),
             bg="#FFFFFF",
             fg="#0F172A",
             anchor="w",
@@ -802,27 +987,24 @@ class LanBridgeLauncherApp:
         self.main_pin_status_badge = tk.Label(
             pin_bar,
             text="",
-            font=(ui_font, 8, "bold"),
+            font=(ui_font, fs(8), "bold"),
             bg="#DCFCE7",
             fg="#15803D",
             padx=6,
-            pady=1,
+            pady=2,
         )
         self.main_pin_status_badge.pack(side="left", padx=(0, 8))
 
-        self.main_pin_action_btn = tk.Button(
+        self.main_pin_action_btn = FlatButton(
             pin_bar,
             text="刷新",
-            font=(ui_font, 9, "bold"),
-            bg="#FFFFFF",
-            fg="#2563EB",
-            activebackground="#EFF6FF",
-            activeforeground="#1D4ED8",
-            relief="flat",
-            bd=0,
-            padx=6,
-            pady=1,
-            cursor="hand2",
+            font=(ui_font, fs(9), "bold"),
+            bg="#F1F5F9",
+            fg="#334155",
+            hover_bg="#EFF6FF",
+            hover_fg="#2563EB",
+            padx=10,
+            pady=3,
             command=self._on_main_pin_action,
         )
         self.main_pin_action_btn.pack(side="right")
@@ -841,7 +1023,7 @@ class LanBridgeLauncherApp:
         tk.Label(
             dir_bar,
             text="保存目录",
-            font=(ui_font, 9),
+            font=(ui_font, fs(9)),
             bg="#FFFFFF",
             fg="#64748B",
         ).pack(side="left", padx=(0, 10))
@@ -849,25 +1031,22 @@ class LanBridgeLauncherApp:
         tk.Label(
             dir_bar,
             textvariable=self.save_dir_var,
-            font=(mono_font, 9),
+            font=(mono_font, fs(9)),
             bg="#FFFFFF",
             fg="#0F172A",
             anchor="w",
         ).pack(side="left", fill="x", expand=True)
 
-        tk.Button(
+        FlatButton(
             dir_bar,
             text="打开",
-            font=(ui_font, 9, "bold"),
-            bg="#FFFFFF",
-            fg="#2563EB",
-            activebackground="#EFF6FF",
-            activeforeground="#1D4ED8",
-            relief="flat",
-            bd=0,
-            padx=6,
-            pady=1,
-            cursor="hand2",
+            font=(ui_font, fs(9), "bold"),
+            bg="#F1F5F9",
+            fg="#334155",
+            hover_bg="#EFF6FF",
+            hover_fg="#2563EB",
+            padx=10,
+            pady=3,
             command=self.open_save_dir,
         ).pack(side="right")
 
@@ -875,8 +1054,8 @@ class LanBridgeLauncherApp:
         self.open_web_btn = SolidPrimaryButton(
             self.main_frame,
             text="在浏览器打开",
-            font=(ui_font, 10, "bold"),
-            pady=9,
+            font=(ui_font, fs(10), "bold"),
+            pady=10 if self._is_mac else 9,
             command=self.open_browser,
         )
         self.open_web_btn.pack(fill="x", pady=(0, 10))
@@ -884,7 +1063,7 @@ class LanBridgeLauncherApp:
         tk.Label(
             self.main_frame,
             textvariable=self.foot_note_var,
-            font=(ui_font, 8),
+            font=(ui_font, fs(8)),
             bg="#F4F6F9",
             fg="#94A3B8",
         ).pack()
@@ -895,19 +1074,18 @@ class LanBridgeLauncherApp:
         st_header = tk.Frame(self.settings_frame, bg="#F4F6F9")
         st_header.pack(fill="x", pady=(0, 14))
 
-        back_btn = tk.Button(
+        back_btn = FlatButton(
             st_header,
             text="← 返回",
-            font=(ui_font, 9, "bold"),
-            bg="#E8EDF5",
+            font=(ui_font, fs(9), "bold"),
+            bg="#FFFFFF",
             fg="#334155",
-            activebackground="#DCE3EE",
-            activeforeground="#0F172A",
-            relief="flat",
-            bd=0,
-            padx=11,
-            pady=4,
-            cursor="hand2",
+            hover_bg="#EFF6FF",
+            hover_fg="#2563EB",
+            border_color="#DCE3EC",
+            hover_border="#BFDBFE",
+            padx=12,
+            pady=5 if self._is_mac else 4,
             command=lambda: self._show_view("main"),
         )
         back_btn.pack(side="left")
@@ -915,7 +1093,7 @@ class LanBridgeLauncherApp:
         tk.Label(
             st_header,
             text="偏好设置",
-            font=(ui_font, 12, "bold"),
+            font=(ui_font, fs(12), "bold"),
             bg="#F4F6F9",
             fg="#0F172A",
         ).pack(side="left", padx=(12, 0))
@@ -934,7 +1112,7 @@ class LanBridgeLauncherApp:
         tk.Label(
             folder_card,
             text="文件接收保存目录",
-            font=(ui_font, 9, "bold"),
+            font=(ui_font, fs(9), "bold"),
             bg="#FFFFFF",
             fg="#64748B",
             anchor="w",
@@ -946,44 +1124,42 @@ class LanBridgeLauncherApp:
         self.save_dir_entry = tk.Entry(
             folder_row,
             textvariable=self.save_dir_var,
-            font=(mono_font, 9),
-            bg="#F4F6F9",
+            font=(mono_font, fs(9)),
+            bg="#F8FAFC",
             fg="#0F172A",
             relief="flat",
             bd=5,
-            readonlybackground="#F4F6F9",
+            highlightthickness=1,
+            highlightbackground="#E2E8F0",
+            highlightcolor="#2563EB",
+            readonlybackground="#F8FAFC",
         )
         self.save_dir_entry.configure(state="readonly")
         self.save_dir_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
-        tk.Button(
+        FlatButton(
             folder_row,
             text="更改",
-            font=(ui_font, 9, "bold"),
+            font=(ui_font, fs(9), "bold"),
             bg="#EFF6FF",
             fg="#2563EB",
-            activebackground="#DBEAFE",
-            activeforeground="#1D4ED8",
-            relief="flat",
-            bd=0,
-            padx=11,
-            pady=4,
-            cursor="hand2",
+            hover_bg="#DBEAFE",
+            hover_fg="#1D4ED8",
+            padx=12,
+            pady=5,
             command=self.choose_save_dir,
         ).pack(side="left", padx=(0, 6))
 
-        tk.Button(
+        FlatButton(
             folder_row,
             text="打开",
-            font=(ui_font, 9, "bold"),
-            bg="#E8EDF5",
+            font=(ui_font, fs(9), "bold"),
+            bg="#F1F5F9",
             fg="#334155",
-            activebackground="#DCE3EE",
-            relief="flat",
-            bd=0,
-            padx=11,
-            pady=4,
-            cursor="hand2",
+            hover_bg="#E2E8F0",
+            hover_fg="#0F172A",
+            padx=12,
+            pady=5,
             command=self.open_save_dir,
         ).pack(side="right")
 
@@ -1004,7 +1180,7 @@ class LanBridgeLauncherApp:
         tk.Label(
             port_hdr,
             text="服务监听端口",
-            font=(ui_font, 9, "bold"),
+            font=(ui_font, fs(9), "bold"),
             bg="#FFFFFF",
             fg="#64748B",
         ).pack(side="left")
@@ -1012,7 +1188,7 @@ class LanBridgeLauncherApp:
         tk.Label(
             port_hdr,
             text="范围 1024 ~ 65535（默认 8787）",
-            font=(ui_font, 8),
+            font=(ui_font, fs(8)),
             bg="#FFFFFF",
             fg="#94A3B8",
         ).pack(side="right")
@@ -1023,44 +1199,42 @@ class LanBridgeLauncherApp:
         self.port_entry = tk.Entry(
             port_row,
             textvariable=self.port_var,
-            font=(mono_font, 10, "bold"),
-            bg="#F4F6F9",
+            font=(mono_font, fs(10), "bold"),
+            bg="#F8FAFC",
             fg="#0F172A",
             insertbackground="#2563EB",
             relief="flat",
             bd=5,
+            highlightthickness=1,
+            highlightbackground="#E2E8F0",
+            highlightcolor="#2563EB",
         )
         self.port_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.port_entry.bind("<Return>", lambda _e: self.apply_server_port())
 
-        tk.Button(
+        FlatButton(
             port_row,
             text="默认",
-            font=(ui_font, 9, "bold"),
-            bg="#E8EDF5",
+            font=(ui_font, fs(9), "bold"),
+            bg="#F1F5F9",
             fg="#334155",
-            activebackground="#DCE3EE",
-            relief="flat",
-            bd=0,
-            padx=10,
-            pady=4,
-            cursor="hand2",
+            hover_bg="#E2E8F0",
+            hover_fg="#0F172A",
+            padx=11,
+            pady=5,
             command=self.reset_default_port,
         ).pack(side="left", padx=(0, 6))
 
-        self.apply_port_btn = tk.Button(
+        self.apply_port_btn = FlatButton(
             port_row,
             text="应用",
-            font=(ui_font, 9, "bold"),
+            font=(ui_font, fs(9), "bold"),
             bg="#EFF6FF",
             fg="#2563EB",
-            activebackground="#DBEAFE",
-            activeforeground="#1D4ED8",
-            relief="flat",
-            bd=0,
-            padx=12,
-            pady=4,
-            cursor="hand2",
+            hover_bg="#DBEAFE",
+            hover_fg="#1D4ED8",
+            padx=13,
+            pady=5,
             command=self.apply_server_port,
         )
         self.apply_port_btn.pack(side="right")
@@ -1097,7 +1271,7 @@ class LanBridgeLauncherApp:
         tk.Label(
             rc_top,
             text="访问 PIN 码",
-            font=(ui_font, 9, "bold"),
+            font=(ui_font, fs(9), "bold"),
             bg="#FFFFFF",
             fg="#64748B",
         ).pack(side="left")
@@ -1105,7 +1279,7 @@ class LanBridgeLauncherApp:
         tk.Label(
             rc_top,
             text="留空保存为免密直连",
-            font=(ui_font, 8),
+            font=(ui_font, fs(8)),
             bg="#FFFFFF",
             fg="#94A3B8",
         ).pack(side="right")
@@ -1116,49 +1290,45 @@ class LanBridgeLauncherApp:
         self.pin_entry = tk.Entry(
             rc_row,
             textvariable=self.remote_pin_var,
-            font=(mono_font, 10, "bold"),
-            bg="#F4F6F9",
+            font=(mono_font, fs(10), "bold"),
+            bg="#F8FAFC",
             fg="#0F172A",
             disabledbackground="#F1F5F9",
             disabledforeground="#94A3B8",
             insertbackground="#2563EB",
             relief="flat",
             bd=5,
+            highlightthickness=1,
+            highlightbackground="#E2E8F0",
+            highlightcolor="#2563EB",
         )
         self.pin_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.pin_entry.bind("<Return>", lambda _e: self.save_remote_pin())
 
-        self.rand_pin_btn = tk.Button(
+        self.rand_pin_btn = FlatButton(
             rc_row,
             text="随机",
-            font=(ui_font, 9, "bold"),
-            bg="#E8EDF5",
+            font=(ui_font, fs(9), "bold"),
+            bg="#F1F5F9",
             fg="#334155",
-            activebackground="#DCE3EE",
-            disabledforeground="#94A3B8",
-            relief="flat",
-            bd=0,
-            padx=10,
-            pady=4,
-            cursor="hand2",
+            hover_bg="#E2E8F0",
+            hover_fg="#0F172A",
+            padx=11,
+            pady=5,
             command=self.randomize_remote_pin,
         )
         self.rand_pin_btn.pack(side="left", padx=(0, 6))
 
-        self.save_pin_btn = tk.Button(
+        self.save_pin_btn = FlatButton(
             rc_row,
             text="保存",
-            font=(ui_font, 9, "bold"),
+            font=(ui_font, fs(9), "bold"),
             bg="#EFF6FF",
             fg="#2563EB",
-            activebackground="#DBEAFE",
-            activeforeground="#1D4ED8",
-            disabledforeground="#94A3B8",
-            relief="flat",
-            bd=0,
-            padx=12,
-            pady=4,
-            cursor="hand2",
+            hover_bg="#DBEAFE",
+            hover_fg="#1D4ED8",
+            padx=13,
+            pady=5,
             command=self.save_remote_pin,
         )
         self.save_pin_btn.pack(side="right")
@@ -1231,7 +1401,7 @@ class LanBridgeLauncherApp:
         tk.Label(
             ver_card,
             text="软件版本",
-            font=(ui_font, 9),
+            font=(ui_font, fs(9)),
             bg="#FFFFFF",
             fg="#64748B",
         ).pack(side="left", padx=(0, 8))
@@ -1239,7 +1409,7 @@ class LanBridgeLauncherApp:
         tk.Label(
             ver_card,
             text=APP_VERSION,
-            font=(mono_font, 9, "bold"),
+            font=(mono_font, fs(9), "bold"),
             bg="#FFFFFF",
             fg="#0F172A",
         ).pack(side="left", padx=(0, 8))
@@ -1247,27 +1417,24 @@ class LanBridgeLauncherApp:
         self.settings_ver_badge = tk.Label(
             ver_card,
             text="",
-            font=(ui_font, 8, "bold"),
+            font=(ui_font, fs(8), "bold"),
             bg="#FFFFFF",
             fg="#64748B",
             padx=6,
-            pady=1,
+            pady=2,
         )
         self.settings_ver_badge.pack(side="left")
 
-        self.check_upd_btn = tk.Button(
+        self.check_upd_btn = FlatButton(
             ver_card,
             text="检查更新",
-            font=(ui_font, 9, "bold"),
+            font=(ui_font, fs(9), "bold"),
             bg="#EFF6FF",
             fg="#2563EB",
-            activebackground="#DBEAFE",
-            activeforeground="#1D4ED8",
-            relief="flat",
-            bd=0,
-            padx=11,
-            pady=3,
-            cursor="hand2",
+            hover_bg="#DBEAFE",
+            hover_fg="#1D4ED8",
+            padx=12,
+            pady=4,
             command=self._on_settings_update_click,
         )
         self.check_upd_btn.pack(side="right")
@@ -1276,17 +1443,17 @@ class LanBridgeLauncherApp:
         self._refresh_tailscale_ui()
 
         if self._is_mac:
-            tk.Button(
+            FlatButton(
                 self.settings_frame,
                 text="退出 LanBridge 服务",
-                font=(ui_font, 9, "bold"),
+                font=(ui_font, fs(9), "bold"),
                 bg="#FEF2F2",
                 fg="#DC2626",
-                activebackground="#FEE2E2",
-                relief="flat",
-                bd=0,
-                pady=7,
-                cursor="hand2",
+                hover_bg="#FEE2E2",
+                hover_fg="#B91C1C",
+                border_color="#FECACA",
+                hover_border="#FCA5A5",
+                pady=8,
                 command=self.quit_app,
             ).pack(fill="x", pady=(12, 0))
 
@@ -1308,7 +1475,7 @@ class LanBridgeLauncherApp:
         tk.Label(
             text_col,
             text=title,
-            font=(self._ui_font, 9, "bold"),
+            font=(self._ui_font, self._fs(9), "bold"),
             bg="#FFFFFF",
             fg="#0F172A",
             anchor="w",
@@ -1317,7 +1484,7 @@ class LanBridgeLauncherApp:
         tk.Label(
             text_col,
             text=subtitle,
-            font=(self._ui_font, 8),
+            font=(self._ui_font, self._fs(8)),
             bg="#FFFFFF",
             fg="#64748B",
             anchor="w",
@@ -1409,6 +1576,7 @@ class LanBridgeLauncherApp:
 
         ui_font = self._ui_font
         mono_font = self._mono_font
+        fs = self._fs
 
         wrap = tk.Frame(win, bg="#F4F6F9", padx=20, pady=18)
         wrap.pack(fill="both", expand=True)
@@ -1420,7 +1588,7 @@ class LanBridgeLauncherApp:
         tk.Label(
             hdr,
             text=f"发现新版本 {info['latest_version']}",
-            font=(ui_font, 13, "bold"),
+            font=(ui_font, fs(13), "bold"),
             bg="#F4F6F9",
             fg="#0F172A",
         ).pack(anchor="w")
@@ -1428,7 +1596,7 @@ class LanBridgeLauncherApp:
         tk.Label(
             hdr,
             text=f"当前版本 {info['current_version']}  ·  原地覆盖升级，自动保留全部剪贴板与配置",
-            font=(ui_font, 8),
+            font=(ui_font, fs(8)),
             bg="#F4F6F9",
             fg="#64748B",
         ).pack(anchor="w", pady=(3, 0))
@@ -1447,7 +1615,7 @@ class LanBridgeLauncherApp:
         tk.Label(
             notes_card,
             text=f"更新说明 ({info.get('asset_name', '')})",
-            font=(ui_font, 8, "bold"),
+            font=(ui_font, fs(8), "bold"),
             bg="#FFFFFF",
             fg="#64748B",
         ).pack(anchor="w", pady=(0, 6))
@@ -1456,11 +1624,14 @@ class LanBridgeLauncherApp:
             notes_card,
             height=6,
             width=46,
-            font=(ui_font, 9),
+            font=(ui_font, fs(9)),
             bg="#F8FAFC",
             fg="#1E293B",
             relief="flat",
             bd=6,
+            highlightthickness=1,
+            highlightbackground="#E2E8F0",
+            highlightcolor="#E2E8F0",
             wrap="word",
         )
         raw_notes = (info.get("release_notes") or "").strip() or f"LanBridge {info['latest_version']} 正式版更新。"
@@ -1482,7 +1653,7 @@ class LanBridgeLauncherApp:
         tk.Label(
             route_card,
             text="下载线路（国内免 VPN 智能测速切换 + 官方 SHA-256 强校验）",
-            font=(ui_font, 8, "bold"),
+            font=(ui_font, fs(8), "bold"),
             bg="#FFFFFF",
             fg="#64748B",
         ).pack(anchor="w", pady=(0, 7))
@@ -1513,7 +1684,7 @@ class LanBridgeLauncherApp:
             b = tk.Label(
                 route_row,
                 text=rlabel,
-                font=(ui_font, 8, "bold"),
+                font=(ui_font, fs(8), "bold"),
                 bg="#DBEAFE" if rid == "auto" else "#F1F5F9",
                 fg="#1D4ED8" if rid == "auto" else "#475569",
                 padx=9,
@@ -1528,7 +1699,7 @@ class LanBridgeLauncherApp:
         prog_wrap = tk.Frame(wrap, bg="#F4F6F9")
         prog_wrap.pack(fill="x", pady=(0, 12))
 
-        bar_width = 396
+        bar_width = 416 if self._is_mac else 396
         bar_canvas = tk.Canvas(
             prog_wrap,
             width=bar_width,
@@ -1544,7 +1715,7 @@ class LanBridgeLauncherApp:
         tk.Label(
             prog_wrap,
             textvariable=status_var,
-            font=(mono_font, 8),
+            font=(mono_font, fs(8)),
             bg="#F4F6F9",
             fg="#475569",
             anchor="w",
@@ -1571,9 +1742,7 @@ class LanBridgeLauncherApp:
             self._upd_downloading = True
             cancel_evt = threading.Event()
             self._upd_cancel_evt = cancel_evt
-            start_btn.configure(bg="#64748B", text="取消下载")
-            start_btn._bg = "#64748B"
-            start_btn._hover_bg = "#475569"
+            start_btn.configure(bg="#64748B", hover_bg="#475569", text="取消下载")
             chosen_route = self._upd_route_var.get()
 
             def _on_prog(ev: dict):
@@ -1602,8 +1771,7 @@ class LanBridgeLauncherApp:
                             self.root.after(250, self.quit_app)
                         else:
                             _set_progress(100.0, "更新包已准备完成", "#16A34A")
-                            start_btn._bg = "#2563EB"
-                            start_btn._hover_bg = "#1D4ED8"
+                            start_btn.configure(bg="#2563EB", hover_bg="#1D4ED8")
                             start_btn.set_enabled(True, "已完成")
                             if messagebox is not None:
                                 messagebox.showinfo("更新已就绪", msg, parent=win)
@@ -1615,8 +1783,7 @@ class LanBridgeLauncherApp:
                         if not win.winfo_exists():
                             return
                         _set_progress(0.0, "已取消下载，可重新点击开始或切换线路")
-                        start_btn._bg = "#2563EB"
-                        start_btn._hover_bg = "#1D4ED8"
+                        start_btn.configure(bg="#2563EB", hover_bg="#1D4ED8")
                         start_btn.set_enabled(True, "一键下载并覆盖更新")
 
                     self._ui_cb_queue.put(_on_cancel)
@@ -1628,8 +1795,7 @@ class LanBridgeLauncherApp:
                         if not win.winfo_exists():
                             return
                         _set_progress(100.0, f"下载或校验未通过：{err_txt[:60]}", "#DC2626")
-                        start_btn._bg = "#2563EB"
-                        start_btn._hover_bg = "#1D4ED8"
+                        start_btn.configure(bg="#2563EB", hover_bg="#1D4ED8")
                         start_btn.set_enabled(True, "重试下载并覆盖更新")
                         if messagebox is not None:
                             messagebox.showwarning(
@@ -1645,8 +1811,8 @@ class LanBridgeLauncherApp:
         start_btn = SolidPrimaryButton(
             btn_col,
             text="一键下载并覆盖更新",
-            font=(ui_font, 10, "bold"),
-            pady=9,
+            font=(ui_font, fs(10), "bold"),
+            pady=10 if self._is_mac else 9,
             command=_start_or_cancel_download,
         )
         start_btn.pack(fill="x", pady=(0, 8))
@@ -1654,16 +1820,16 @@ class LanBridgeLauncherApp:
         bottom_links = tk.Frame(btn_col, bg="#F4F6F9")
         bottom_links.pack(fill="x")
 
-        tk.Button(
+        FlatButton(
             bottom_links,
             text="浏览器手动下载 (GitHub Release)",
-            font=(ui_font, 8, "bold"),
+            font=(ui_font, fs(8), "bold"),
             bg="#F4F6F9",
             fg="#2563EB",
-            activebackground="#EFF6FF",
-            relief="flat",
-            bd=0,
-            cursor="hand2",
+            hover_bg="#EFF6FF",
+            hover_fg="#1D4ED8",
+            padx=8,
+            pady=4,
             command=lambda: webbrowser.open(info["release_url"]),
         ).pack(side="left")
 
@@ -1673,22 +1839,22 @@ class LanBridgeLauncherApp:
             self._upd_downloading = False
             win.destroy()
 
-        tk.Button(
+        FlatButton(
             bottom_links,
             text="稍后更新",
-            font=(ui_font, 8),
+            font=(ui_font, fs(8)),
             bg="#F4F6F9",
             fg="#64748B",
-            activebackground="#E2E8F0",
-            relief="flat",
-            bd=0,
-            cursor="hand2",
+            hover_bg="#E2E8F0",
+            hover_fg="#0F172A",
+            padx=10,
+            pady=4,
             command=_on_close_upd,
         ).pack(side="right")
 
         win.protocol("WM_DELETE_WINDOW", _on_close_upd)
         win.update_idletasks()
-        w = 436
+        w = 456 if self._is_mac else 436
         req_h = win.winfo_reqheight()
         rx = self.root.winfo_x() + max(0, (self.WIN_WIDTH - w) // 2)
         ry = max(20, self.root.winfo_y() - 20)
@@ -1744,22 +1910,28 @@ class LanBridgeLauncherApp:
 
         if st == "running" and ts_url:
             self.main_ts_value_lbl.configure(
-                text=ts_url, font=(self._mono_font, 9, "bold"), fg="#0F172A"
+                text=ts_url, font=(self._mono_font, self._fs(9), "bold"), fg="#0F172A"
             )
             self.main_ts_badge.configure(text=" P2P 已连通 ", bg="#DCFCE7", fg="#15803D")
-            self.main_ts_btn.configure(text="复制", bg="#FFFFFF", fg="#2563EB")
+            self.main_ts_btn.configure(
+                text="复制", bg="#EFF6FF", fg="#2563EB", hover_bg="#DBEAFE", hover_fg="#1D4ED8"
+            )
         elif st in ("stopped", "needs_login"):
             self.main_ts_value_lbl.configure(
-                text="Tailscale 未连接", font=(self._ui_font, 9), fg="#64748B"
+                text="Tailscale 未连接", font=(self._ui_font, self._fs(9)), fg="#64748B"
             )
             self.main_ts_badge.configure(text=" 待登录 ", bg="#FEF3C7", fg="#B45309")
-            self.main_ts_btn.configure(text="启动", bg="#FFFFFF", fg="#2563EB")
+            self.main_ts_btn.configure(
+                text="启动", bg="#EFF6FF", fg="#2563EB", hover_bg="#DBEAFE", hover_fg="#1D4ED8"
+            )
         else:
             self.main_ts_value_lbl.configure(
-                text="Tailscale 异地组网", font=(self._ui_font, 9), fg="#64748B"
+                text="Tailscale 异地组网", font=(self._ui_font, self._fs(9)), fg="#64748B"
             )
             self.main_ts_badge.configure(text=" 未开启 ", bg="#F1F5F9", fg="#64748B")
-            self.main_ts_btn.configure(text="配置", bg="#FFFFFF", fg="#2563EB")
+            self.main_ts_btn.configure(
+                text="配置", bg="#F1F5F9", fg="#334155", hover_bg="#EFF6FF", hover_fg="#2563EB"
+            )
 
         if self._ts_guide_win is not None and self._ts_guide_win.winfo_exists():
             self._update_guide_status_labels()
@@ -1772,7 +1944,7 @@ class LanBridgeLauncherApp:
                 self.root.clipboard_clear()
                 self.root.clipboard_append(ts_url)
                 self.root.update()
-                self.main_ts_btn.configure(text="已复制", fg="#15803D")
+                self.main_ts_btn.configure(text="已复制", bg="#DCFCE7", fg="#15803D")
                 self.root.after(1600, self._refresh_tailscale_ui)
             except Exception:
                 pass
@@ -1780,7 +1952,7 @@ class LanBridgeLauncherApp:
 
         if st in ("stopped", "needs_login"):
             if launch_tailscale_client():
-                self.main_ts_btn.configure(text="启动中...", fg="#64748B")
+                self.main_ts_btn.configure(text="启动中...", bg="#F1F5F9", fg="#64748B")
                 self.root.after(2200, self._manual_refresh_tailscale)
                 return
 
@@ -1815,10 +1987,11 @@ class LanBridgeLauncherApp:
         hdr = tk.Frame(box, bg="#F4F6F9")
         hdr.pack(fill="x", pady=(0, 12))
 
+        fs = self._fs
         tk.Label(
             hdr,
             text="Tailscale 异地外网 P2P 直连",
-            font=(self._ui_font, 12, "bold"),
+            font=(self._ui_font, fs(12), "bold"),
             bg="#F4F6F9",
             fg="#0F172A",
         ).pack(side="left")
@@ -1826,7 +1999,7 @@ class LanBridgeLauncherApp:
         self._guide_badge = tk.Label(
             hdr,
             text="",
-            font=(self._ui_font, 8, "bold"),
+            font=(self._ui_font, fs(8), "bold"),
             bg="#F1F5F9",
             fg="#64748B",
             padx=7,
@@ -1853,7 +2026,7 @@ class LanBridgeLauncherApp:
             tk.Label(
                 steps_card,
                 text=st_title,
-                font=(self._ui_font, 9, "bold"),
+                font=(self._ui_font, fs(9), "bold"),
                 bg="#FFFFFF",
                 fg="#0F172A",
                 anchor="w",
@@ -1861,7 +2034,7 @@ class LanBridgeLauncherApp:
             tk.Label(
                 steps_card,
                 text=st_desc,
-                font=(self._ui_font, 8),
+                font=(self._ui_font, fs(8)),
                 bg="#FFFFFF",
                 fg="#64748B",
                 anchor="w",
@@ -1870,7 +2043,7 @@ class LanBridgeLauncherApp:
         self._guide_status_lbl = tk.Label(
             box,
             text="",
-            font=(self._ui_font, 9),
+            font=(self._ui_font, fs(9)),
             bg="#F4F6F9",
             fg="#334155",
             anchor="w",
@@ -1886,66 +2059,62 @@ class LanBridgeLauncherApp:
 
         has_winget = self._is_win and bool(shutil.which("winget"))
         if has_winget and not self._ts_info.get("installed"):
-            self._winget_btn = tk.Button(
+            self._winget_btn = FlatButton(
                 btn_row,
                 text="一键安装 Tailscale",
-                font=(self._ui_font, 9, "bold"),
+                font=(self._ui_font, fs(9), "bold"),
                 bg="#2563EB",
                 fg="#FFFFFF",
-                activebackground="#1D4ED8",
-                activeforeground="#FFFFFF",
-                relief="flat",
-                bd=0,
+                hover_bg="#1D4ED8",
+                hover_fg="#FFFFFF",
                 padx=14,
                 pady=7,
-                cursor="hand2",
                 command=self._install_tailscale_via_winget,
             )
             self._winget_btn.pack(side="left", padx=(0, 8))
 
-        dl_bg = "#EFF6FF" if (has_winget and not self._ts_info.get("installed")) else "#2563EB"
-        dl_fg = "#2563EB" if (has_winget and not self._ts_info.get("installed")) else "#FFFFFF"
-        tk.Button(
+        is_sec_dl = has_winget and not self._ts_info.get("installed")
+        dl_bg = "#EFF6FF" if is_sec_dl else "#2563EB"
+        dl_fg = "#2563EB" if is_sec_dl else "#FFFFFF"
+        dl_hbg = "#DBEAFE" if is_sec_dl else "#1D4ED8"
+        FlatButton(
             btn_row,
             text="前往官网下载",
-            font=(self._ui_font, 9, "bold"),
+            font=(self._ui_font, fs(9), "bold"),
             bg=dl_bg,
             fg=dl_fg,
-            relief="flat",
-            bd=0,
+            hover_bg=dl_hbg,
+            hover_fg=dl_fg,
             padx=14,
             pady=7,
-            cursor="hand2",
             command=lambda: webbrowser.open("https://tailscale.com/download"),
         ).pack(side="left", padx=(0, 8))
 
-        tk.Button(
+        FlatButton(
             btn_row,
             text="刷新检测",
-            font=(self._ui_font, 9, "bold"),
-            bg="#E8EDF5",
+            font=(self._ui_font, fs(9), "bold"),
+            bg="#FFFFFF",
             fg="#334155",
-            activebackground="#DCE3EE",
-            relief="flat",
-            bd=0,
+            hover_bg="#EFF6FF",
+            hover_fg="#2563EB",
+            border_color="#DCE3EC",
+            hover_border="#BFDBFE",
             padx=12,
             pady=7,
-            cursor="hand2",
             command=self._manual_refresh_tailscale,
         ).pack(side="left")
 
-        tk.Button(
+        FlatButton(
             btn_row,
             text="关闭",
-            font=(self._ui_font, 9, "bold"),
+            font=(self._ui_font, fs(9), "bold"),
             bg="#E8EDF5",
             fg="#334155",
-            activebackground="#DCE3EE",
-            relief="flat",
-            bd=0,
+            hover_bg="#DCE3EE",
+            hover_fg="#0F172A",
             padx=12,
             pady=7,
-            cursor="hand2",
             command=win.destroy,
         ).pack(side="right")
 
@@ -2309,21 +2478,25 @@ class LanBridgeLauncherApp:
         if rc_on:
             if pin:
                 self.main_pin_value_lbl.configure(
-                    text=pin, font=(self._mono_font, 12, "bold"), fg="#0F172A"
+                    text=pin, font=(self._mono_font, self._fs(12), "bold"), fg="#0F172A"
                 )
                 self.main_pin_status_badge.configure(text=" 已开启 ", bg="#DCFCE7", fg="#15803D")
             else:
                 self.main_pin_value_lbl.configure(
-                    text="免密直连", font=(self._ui_font, 9, "bold"), fg="#0F172A"
+                    text="免密直连", font=(self._ui_font, self._fs(9), "bold"), fg="#0F172A"
                 )
                 self.main_pin_status_badge.configure(text=" 已开启 ", bg="#DCFCE7", fg="#15803D")
-            self.main_pin_action_btn.configure(text="刷新")
+            self.main_pin_action_btn.configure(
+                text="刷新", bg="#F1F5F9", fg="#334155", hover_bg="#EFF6FF", hover_fg="#2563EB"
+            )
         else:
             self.main_pin_value_lbl.configure(
-                text="未开启", font=(self._ui_font, 9, "bold"), fg="#94A3B8"
+                text="未开启", font=(self._ui_font, self._fs(9), "bold"), fg="#94A3B8"
             )
             self.main_pin_status_badge.configure(text=" 已关闭 ", bg="#F1F5F9", fg="#64748B")
-            self.main_pin_action_btn.configure(text="去设置")
+            self.main_pin_action_btn.configure(
+                text="去设置", bg="#EFF6FF", fg="#2563EB", hover_bg="#DBEAFE", hover_fg="#1D4ED8"
+            )
 
         # 2. Enable/disable PIN inputs in Settings card
         entry_state = "normal" if rc_on else "disabled"
@@ -2344,6 +2517,8 @@ class LanBridgeLauncherApp:
             self._show_view("settings")
             return
         self.randomize_remote_pin()
+        self.main_pin_action_btn.configure(text="已刷新", bg="#DCFCE7", fg="#15803D")
+        self.root.after(1200, self._refresh_remote_ui_state)
 
     def toggle_remote_control(self):
         enabled = bool(self.remote_ctrl_var.get())
