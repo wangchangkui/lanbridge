@@ -57,6 +57,13 @@ from net_utils import get_lan_addresses, get_tailscale_info, launch_tailscale_cl
 from paths import get_app_dir, get_data_dir, get_default_save_dir, get_resource_dir, is_frozen
 from screenshot_tool import GlobalHotkeyManager, ScreenshotOverlay
 from tray import WindowsSystemTray, ensure_tray_icon_file
+from updater import (
+    apply_verified_update_and_relaunch,
+    check_for_updates,
+    cleanup_stale_updates,
+    download_and_verify_update,
+)
+from version import APP_VERSION
 
 DEFAULT_PORT = int(os.environ.get("LANBRIDGE_PORT", "8787"))
 ICON_PATH = os.path.join(get_resource_dir(), "static", "lanbridge.ico")
@@ -442,6 +449,11 @@ class LanBridgeLauncherApp:
         self._ts_queue: "queue.Queue[dict]" = queue.Queue()
         self._ui_cb_queue: "queue.Queue[Callable[[], None]]" = queue.Queue()
         self._ts_guide_win: Optional[tk.Toplevel] = None
+        self._upd_win: Optional[tk.Toplevel] = None
+        self._upd_info: Optional[dict] = None
+        self._upd_checking = False
+        self._upd_downloading = False
+        self._upd_cancel_evt: Optional[threading.Event] = None
         self.hotkey_mgr = GlobalHotkeyManager(on_trigger=self.schedule_screenshot)
 
         ico = ensure_tray_icon_file(ICON_PATH)
@@ -459,6 +471,7 @@ class LanBridgeLauncherApp:
         self._build_ui()
         self._show_view("main", center=True)
         self._start_tailscale_watcher()
+        self.root.after(4500, lambda: self.trigger_update_check(manual=False))
 
         self.root.bind("<Escape>", self._on_escape)
 
@@ -618,6 +631,22 @@ class LanBridgeLauncherApp:
             command=lambda: self._show_view("settings"),
         )
         settings_btn.pack(side="right")
+
+        self.update_pill_btn = tk.Button(
+            top_bar,
+            text="",
+            font=(ui_font, 8, "bold"),
+            bg="#DBEAFE",
+            fg="#1D4ED8",
+            activebackground="#BFDBFE",
+            activeforeground="#1E40AF",
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            command=self.open_update_dialog,
+        )
 
         # Hero Card: LAN Access URL
         url_card = tk.Frame(
@@ -1188,6 +1217,61 @@ class LanBridgeLauncherApp:
             show_divider=False,
         )
 
+        # Settings Section 3: Compact Version & One-Click Update Check Bar
+        ver_card = tk.Frame(
+            self.settings_frame,
+            bg="#FFFFFF",
+            highlightbackground="#E2E8F0",
+            highlightthickness=1,
+            padx=16,
+            pady=10,
+        )
+        ver_card.pack(fill="x", pady=(12, 0))
+
+        tk.Label(
+            ver_card,
+            text="软件版本",
+            font=(ui_font, 9),
+            bg="#FFFFFF",
+            fg="#64748B",
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Label(
+            ver_card,
+            text=APP_VERSION,
+            font=(mono_font, 9, "bold"),
+            bg="#FFFFFF",
+            fg="#0F172A",
+        ).pack(side="left", padx=(0, 8))
+
+        self.settings_ver_badge = tk.Label(
+            ver_card,
+            text="",
+            font=(ui_font, 8, "bold"),
+            bg="#FFFFFF",
+            fg="#64748B",
+            padx=6,
+            pady=1,
+        )
+        self.settings_ver_badge.pack(side="left")
+
+        self.check_upd_btn = tk.Button(
+            ver_card,
+            text="检查更新",
+            font=(ui_font, 9, "bold"),
+            bg="#EFF6FF",
+            fg="#2563EB",
+            activebackground="#DBEAFE",
+            activeforeground="#1D4ED8",
+            relief="flat",
+            bd=0,
+            padx=11,
+            pady=3,
+            cursor="hand2",
+            command=self._on_settings_update_click,
+        )
+        self.check_upd_btn.pack(side="right")
+
         self._refresh_remote_ui_state()
         self._refresh_tailscale_ui()
 
@@ -1244,6 +1328,367 @@ class LanBridgeLauncherApp:
 
         if show_divider:
             tk.Frame(parent, height=1, bg="#F1F5F9").pack(fill="x")
+
+    # ==================== Self-Update (China No-VPN Multi-Mirror + SHA-256) ====================
+
+    def _on_settings_update_click(self):
+        if self._upd_info and self._upd_info.get("has_update"):
+            self.open_update_dialog()
+            return
+        self.trigger_update_check(manual=True)
+
+    def trigger_update_check(self, manual: bool = False):
+        if self._upd_checking or self._closing:
+            return
+        self._upd_checking = True
+        if manual:
+            self.check_upd_btn.configure(text="检查中...", state="disabled")
+
+        def _worker():
+            res = check_for_updates(APP_VERSION)
+
+            def _apply():
+                self._upd_checking = False
+                self.check_upd_btn.configure(state="normal")
+                if not res.get("ok"):
+                    self.check_upd_btn.configure(text="检查更新", bg="#EFF6FF", fg="#2563EB")
+                    if manual and messagebox is not None:
+                        messagebox.showwarning("检查更新失败", res.get("error") or "网络连接异常，请稍后再试")
+                    return
+
+                self._upd_info = res
+                if res.get("has_update"):
+                    new_ver = res["latest_version"]
+                    self.update_pill_btn.configure(text=f"↑ 新版 {new_ver}")
+                    if not self.update_pill_btn.winfo_ismapped():
+                        self.update_pill_btn.pack(side="right", padx=(0, 8))
+                    self.settings_ver_badge.configure(
+                        text=f" 可升级 {new_ver} ", bg="#DBEAFE", fg="#1D4ED8"
+                    )
+                    self.check_upd_btn.configure(text="立即更新", bg="#DBEAFE", fg="#1D4ED8")
+                    if manual:
+                        self.open_update_dialog()
+                else:
+                    if self.update_pill_btn.winfo_ismapped():
+                        self.update_pill_btn.pack_forget()
+                    self.settings_ver_badge.configure(
+                        text=" 已是最新 ", bg="#DCFCE7", fg="#15803D"
+                    )
+                    self.check_upd_btn.configure(text="检查更新", bg="#EFF6FF", fg="#2563EB")
+
+            self._ui_cb_queue.put(_apply)
+
+        threading.Thread(target=_worker, name="LanBridgeUpdateCheck", daemon=True).start()
+
+    def open_update_dialog(self):
+        info = self._upd_info
+        if not info or not info.get("has_update"):
+            self.trigger_update_check(manual=True)
+            return
+
+        if self._upd_win is not None and self._upd_win.winfo_exists():
+            self._upd_win.lift()
+            self._upd_win.focus_force()
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title(f"LanBridge 在线更新 · {info['latest_version']}")
+        win.configure(bg="#F4F6F9")
+        win.resizable(False, False)
+        win.transient(self.root)
+        if self._is_win:
+            try:
+                win.iconbitmap(ensure_tray_icon_file(ICON_PATH))
+            except Exception:
+                pass
+        self._upd_win = win
+
+        ui_font = self._ui_font
+        mono_font = self._mono_font
+
+        wrap = tk.Frame(win, bg="#F4F6F9", padx=20, pady=18)
+        wrap.pack(fill="both", expand=True)
+
+        # Header
+        hdr = tk.Frame(wrap, bg="#F4F6F9")
+        hdr.pack(fill="x", pady=(0, 12))
+
+        tk.Label(
+            hdr,
+            text=f"发现新版本 {info['latest_version']}",
+            font=(ui_font, 13, "bold"),
+            bg="#F4F6F9",
+            fg="#0F172A",
+        ).pack(anchor="w")
+
+        tk.Label(
+            hdr,
+            text=f"当前版本 {info['current_version']}  ·  原地覆盖升级，自动保留全部剪贴板与配置",
+            font=(ui_font, 8),
+            bg="#F4F6F9",
+            fg="#64748B",
+        ).pack(anchor="w", pady=(3, 0))
+
+        # Release Notes Card
+        notes_card = tk.Frame(
+            wrap,
+            bg="#FFFFFF",
+            highlightbackground="#E2E8F0",
+            highlightthickness=1,
+            padx=12,
+            pady=10,
+        )
+        notes_card.pack(fill="x", pady=(0, 10))
+
+        tk.Label(
+            notes_card,
+            text=f"更新说明 ({info.get('asset_name', '')})",
+            font=(ui_font, 8, "bold"),
+            bg="#FFFFFF",
+            fg="#64748B",
+        ).pack(anchor="w", pady=(0, 6))
+
+        notes_txt = tk.Text(
+            notes_card,
+            height=6,
+            width=46,
+            font=(ui_font, 9),
+            bg="#F8FAFC",
+            fg="#1E293B",
+            relief="flat",
+            bd=6,
+            wrap="word",
+        )
+        raw_notes = (info.get("release_notes") or "").strip() or f"LanBridge {info['latest_version']} 正式版更新。"
+        notes_txt.insert("1.0", raw_notes[:1800])
+        notes_txt.configure(state="disabled")
+        notes_txt.pack(fill="x")
+
+        # Download Route Selector (China No-VPN Acceleration)
+        route_card = tk.Frame(
+            wrap,
+            bg="#FFFFFF",
+            highlightbackground="#E2E8F0",
+            highlightthickness=1,
+            padx=12,
+            pady=10,
+        )
+        route_card.pack(fill="x", pady=(0, 12))
+
+        tk.Label(
+            route_card,
+            text="下载线路（国内免 VPN 智能测速切换 + 官方 SHA-256 强校验）",
+            font=(ui_font, 8, "bold"),
+            bg="#FFFFFF",
+            fg="#64748B",
+        ).pack(anchor="w", pady=(0, 7))
+
+        route_row = tk.Frame(route_card, bg="#FFFFFF")
+        route_row.pack(fill="x")
+
+        self._upd_route_var = tk.StringVar(value="auto")
+        route_opts = [
+            ("auto", "智能加速"),
+            ("ghfast", "国内镜像 1"),
+            ("gh_proxy", "国内镜像 2"),
+            ("github_sysproxy", "GitHub 官方"),
+        ]
+        route_btns: dict = {}
+
+        def _select_route(rid: str):
+            if self._upd_downloading:
+                return
+            self._upd_route_var.set(rid)
+            for k, b in route_btns.items():
+                if k == rid:
+                    b.configure(bg="#DBEAFE", fg="#1D4ED8")
+                else:
+                    b.configure(bg="#F1F5F9", fg="#475569")
+
+        for rid, rlabel in route_opts:
+            b = tk.Label(
+                route_row,
+                text=rlabel,
+                font=(ui_font, 8, "bold"),
+                bg="#DBEAFE" if rid == "auto" else "#F1F5F9",
+                fg="#1D4ED8" if rid == "auto" else "#475569",
+                padx=9,
+                pady=4,
+                cursor="hand2",
+            )
+            b.pack(side="left", padx=(0, 6))
+            b.bind("<Button-1>", lambda _e, r=rid: _select_route(r))
+            route_btns[rid] = b
+
+        # Progress Bar & Live Speed Label
+        prog_wrap = tk.Frame(wrap, bg="#F4F6F9")
+        prog_wrap.pack(fill="x", pady=(0, 12))
+
+        bar_width = 396
+        bar_canvas = tk.Canvas(
+            prog_wrap,
+            width=bar_width,
+            height=8,
+            bg="#E2E8F0",
+            highlightthickness=0,
+            bd=0,
+        )
+        bar_canvas.pack(fill="x", pady=(0, 6))
+        bar_fill = bar_canvas.create_rectangle(0, 0, 0, 8, fill="#2563EB", width=0)
+
+        status_var = tk.StringVar(value="准备就绪 · 下载完成后自动校验 SHA-256 并原地覆盖重启")
+        tk.Label(
+            prog_wrap,
+            textvariable=status_var,
+            font=(mono_font, 8),
+            bg="#F4F6F9",
+            fg="#475569",
+            anchor="w",
+        ).pack(fill="x")
+
+        def _set_progress(pct: float, msg: str, color: str = "#2563EB"):
+            if not win.winfo_exists():
+                return
+            px = int(max(0.0, min(100.0, pct)) / 100.0 * bar_width)
+            bar_canvas.coords(bar_fill, 0, 0, px, 8)
+            bar_canvas.itemconfigure(bar_fill, fill=color)
+            status_var.set(msg)
+
+        # Action Buttons
+        btn_col = tk.Frame(wrap, bg="#F4F6F9")
+        btn_col.pack(fill="x")
+
+        def _start_or_cancel_download():
+            if self._upd_downloading:
+                if self._upd_cancel_evt:
+                    self._upd_cancel_evt.set()
+                return
+
+            self._upd_downloading = True
+            cancel_evt = threading.Event()
+            self._upd_cancel_evt = cancel_evt
+            start_btn.configure(bg="#64748B", text="取消下载")
+            start_btn._bg = "#64748B"
+            start_btn._hover_bg = "#475569"
+            chosen_route = self._upd_route_var.get()
+
+            def _on_prog(ev: dict):
+                pct = float(ev.get("percent") or 0.0)
+                detail = str(ev.get("detail") or "")
+                self._ui_cb_queue.put(lambda p=pct, d=detail: _set_progress(p, d))
+
+            def _dl_worker():
+                try:
+                    pkg_path = download_and_verify_update(
+                        info,
+                        preferred_route_id=chosen_route,
+                        on_progress=_on_prog,
+                        cancel_event=cancel_evt,
+                    )
+
+                    def _apply_now():
+                        self._upd_downloading = False
+                        if not win.winfo_exists():
+                            return
+                        _set_progress(100.0, "SHA-256 校验通过！正在原地覆盖并重启新版...", "#16A34A")
+                        start_btn.set_enabled(False, "正在重启应用更新...")
+                        win.update_idletasks()
+                        should_quit, msg = apply_verified_update_and_relaunch(pkg_path)
+                        if should_quit:
+                            self.root.after(250, self.quit_app)
+                        else:
+                            _set_progress(100.0, "更新包已准备完成", "#16A34A")
+                            start_btn._bg = "#2563EB"
+                            start_btn._hover_bg = "#1D4ED8"
+                            start_btn.set_enabled(True, "已完成")
+                            if messagebox is not None:
+                                messagebox.showinfo("更新已就绪", msg, parent=win)
+
+                    self._ui_cb_queue.put(_apply_now)
+                except InterruptedError:
+                    def _on_cancel():
+                        self._upd_downloading = False
+                        if not win.winfo_exists():
+                            return
+                        _set_progress(0.0, "已取消下载，可重新点击开始或切换线路")
+                        start_btn._bg = "#2563EB"
+                        start_btn._hover_bg = "#1D4ED8"
+                        start_btn.set_enabled(True, "一键下载并覆盖更新")
+
+                    self._ui_cb_queue.put(_on_cancel)
+                except Exception as err:
+                    err_txt = str(err)
+
+                    def _on_err():
+                        self._upd_downloading = False
+                        if not win.winfo_exists():
+                            return
+                        _set_progress(100.0, f"下载或校验未通过：{err_txt[:60]}", "#DC2626")
+                        start_btn._bg = "#2563EB"
+                        start_btn._hover_bg = "#1D4ED8"
+                        start_btn.set_enabled(True, "重试下载并覆盖更新")
+                        if messagebox is not None:
+                            messagebox.showwarning(
+                                "在线更新失败",
+                                f"{err_txt}\n\n你也可以切换上方其他下载线路重试，或点击「浏览器手动下载」。",
+                                parent=win,
+                            )
+
+                    self._ui_cb_queue.put(_on_err)
+
+            threading.Thread(target=_dl_worker, name="LanBridgeUpdateDownload", daemon=True).start()
+
+        start_btn = SolidPrimaryButton(
+            btn_col,
+            text="一键下载并覆盖更新",
+            font=(ui_font, 10, "bold"),
+            pady=9,
+            command=_start_or_cancel_download,
+        )
+        start_btn.pack(fill="x", pady=(0, 8))
+
+        bottom_links = tk.Frame(btn_col, bg="#F4F6F9")
+        bottom_links.pack(fill="x")
+
+        tk.Button(
+            bottom_links,
+            text="浏览器手动下载 (GitHub Release)",
+            font=(ui_font, 8, "bold"),
+            bg="#F4F6F9",
+            fg="#2563EB",
+            activebackground="#EFF6FF",
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+            command=lambda: webbrowser.open(info["release_url"]),
+        ).pack(side="left")
+
+        def _on_close_upd():
+            if self._upd_downloading and self._upd_cancel_evt:
+                self._upd_cancel_evt.set()
+            self._upd_downloading = False
+            win.destroy()
+
+        tk.Button(
+            bottom_links,
+            text="稍后更新",
+            font=(ui_font, 8),
+            bg="#F4F6F9",
+            fg="#64748B",
+            activebackground="#E2E8F0",
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+            command=_on_close_upd,
+        ).pack(side="right")
+
+        win.protocol("WM_DELETE_WINDOW", _on_close_upd)
+        win.update_idletasks()
+        w = 436
+        req_h = win.winfo_reqheight()
+        rx = self.root.winfo_x() + max(0, (self.WIN_WIDTH - w) // 2)
+        ry = max(20, self.root.winfo_y() - 20)
+        win.geometry(f"{w}x{req_h}+{rx}+{ry}")
 
     # ==================== Tailscale WAN P2P Integration ====================
 
@@ -2165,6 +2610,7 @@ def main():
     args, _ = parser.parse_known_args()
 
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
+    cleanup_stale_updates()
 
     if args.port is not None:
         preferred_port = int(args.port)

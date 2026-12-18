@@ -33,6 +33,7 @@ from net_utils import get_lan_addresses, get_tailscale_info
 from paths import get_data_dir, get_resource_dir
 from remote_control import RawWebSocket, RemoteDesktopManager, compute_ws_accept_key
 from upload_manager import ResumableUploadManager
+from version import APP_VERSION
 
 RESOURCE_DIR = get_resource_dir()
 DATA_DIR = get_data_dir()
@@ -160,6 +161,7 @@ def create_app(port: int = 8787, start_watcher: bool = True):
         ts_info = get_tailscale_info(p)
         return jsonify(
             {
+                "version": APP_VERSION,
                 "hostname": socket.gethostname(),
                 "platform": sys.platform,
                 "clipboard_backend": getattr(watcher, "backend_name", "none"),

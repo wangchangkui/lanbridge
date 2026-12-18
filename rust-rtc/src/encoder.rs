@@ -241,8 +241,9 @@ mod win_mf {
                     }];
                     let mut status = 0u32;
                     let res = self.mft.ProcessOutput(0, &mut out_data, &mut status);
-                    let sample_res = std::mem::ManuallyDrop::into_inner(out_data[0].pSample.clone());
-                    let _ = std::mem::ManuallyDrop::into_inner(out_data[0].pEvents.clone());
+                    // CRITICAL: Use ManuallyDrop::take (NOT .clone()!) so we take ownership without COM AddRef!
+                    let sample_res = std::mem::ManuallyDrop::take(&mut out_data[0].pSample);
+                    let _ = std::mem::ManuallyDrop::take(&mut out_data[0].pEvents);
 
                     match res {
                         Ok(()) => {

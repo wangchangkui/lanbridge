@@ -386,13 +386,22 @@ echo "Check status with: systemctl --user status lanbridge.service"
     return tar_path, tar_name
 
 
+def _stamp_version_file(version: str):
+    ver_tag = version if version.startswith("v") else f"v{version}"
+    ver_file = os.path.join(ROOT_DIR, "version.py")
+    content = f'APP_VERSION = "{ver_tag}"\nGITHUB_REPO = "wangchangkui/lanbridge"\n'
+    with open(ver_file, "w", encoding="utf-8") as f:
+        f.write(content)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Build standalone Windows / macOS (.dmg) / Linux release for LanBridge"
     )
-    parser.add_argument("--version", default="v1.8.1", help="Release version tag, e.g. v1.8.1")
+    parser.add_argument("--version", default="v1.9.0", help="Release version tag, e.g. v1.9.0")
     args = parser.parse_args()
     version = args.version.strip()
+    _stamp_version_file(version)
 
     dist_dir = os.path.join(ROOT_DIR, "dist")
     build_dir = os.path.join(ROOT_DIR, "build")

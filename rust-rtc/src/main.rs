@@ -76,10 +76,16 @@ impl QualityTier {
     }
 }
 
+struct PeerEntry {
+    pc: Arc<webrtc::peer_connection::RTCPeerConnection>,
+    counted: Arc<AtomicBool>,
+    last_seen: Arc<Mutex<Instant>>,
+}
+
 struct EngineContext {
     video_track: Arc<TrackLocalStaticSample>,
     webrtc_api: webrtc::api::API,
-    peers: Mutex<HashMap<u64, Arc<webrtc::peer_connection::RTCPeerConnection>>>,
+    peers: Mutex<HashMap<u64, PeerEntry>>,
     next_peer_id: AtomicU64,
     active_peers: AtomicU32,
     monitor_id: AtomicI32,
@@ -114,7 +120,7 @@ impl EngineContext {
         if counted.swap(false, Ordering::AcqRel) {
             self.active_peers.fetch_sub(1, Ordering::AcqRel);
         }
-        self.peers.lock().unwrap().remove(&peer_id)
+        self.peers.lock().unwrap().remove(&peer_id).map(|e| e.pc)
     }
 
     fn active_monitor(&self) -> MonitorDescriptor {
@@ -261,16 +267,11 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
                         let force_key = ctx.force_idr.swap(false, Ordering::AcqRel);
                         if let Ok(nal_packets) = enc.encode_nv12(&nv12_buf, force_key) {
                             for packet in nal_packets {
-                                let track = ctx.video_track.clone();
-                                rt_handle.spawn(async move {
-                                    let _ = track
-                                        .write_sample(&Sample {
-                                            data: packet,
-                                            duration: frame_budget,
-                                            ..Default::default()
-                                        })
-                                        .await;
-                                });
+                                let _ = rt_handle.block_on(ctx.video_track.write_sample(&Sample {
+                                    data: packet,
+                                    duration: frame_budget,
+                                    ..Default::default()
+                                }));
                             }
                         }
                     }
@@ -303,9 +304,10 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
         .expect("Failed to spawn DXGI H.264 media worker");
 }
 
-fn wire_data_channel(ctx: Arc<EngineContext>, dc: Arc<RTCDataChannel>) {
+fn wire_data_channel(ctx: Arc<EngineContext>, dc: Arc<RTCDataChannel>, last_seen: Arc<Mutex<Instant>>) {
     let dc_reply = dc.clone();
     dc.on_message(Box::new(move |msg: DataChannelMessage| {
+        *last_seen.lock().unwrap() = Instant::now();
         let ctx_inner = ctx.clone();
         let dc_out = dc_reply.clone();
         Box::pin(async move {
@@ -433,13 +435,23 @@ async fn offer_handler(
 
     let peer_id = ctx.next_peer_id.fetch_add(1, Ordering::Relaxed);
     let counted = Arc::new(AtomicBool::new(true));
-    ctx.peers.lock().unwrap().insert(peer_id, Arc::clone(&pc));
+    let last_seen = Arc::new(Mutex::new(Instant::now()));
+    ctx.peers.lock().unwrap().insert(
+        peer_id,
+        PeerEntry {
+            pc: Arc::clone(&pc),
+            counted: Arc::clone(&counted),
+            last_seen: Arc::clone(&last_seen),
+        },
+    );
     ctx.active_peers.fetch_add(1, Ordering::AcqRel);
     ctx.force_idr.store(true, Ordering::Release);
 
     let ctx_dc = ctx.clone();
     let counted_dc = counted.clone();
+    let seen_dc = last_seen.clone();
     pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
+        *seen_dc.lock().unwrap() = Instant::now();
         if dc.label() == "reliable" {
             let ctx_close = ctx_dc.clone();
             let counted_close = counted_dc.clone();
@@ -453,7 +465,7 @@ async fn offer_handler(
                 })
             }));
         }
-        wire_data_channel(ctx_dc.clone(), dc);
+        wire_data_channel(ctx_dc.clone(), dc, seen_dc.clone());
         Box::pin(async {})
     }));
 
@@ -478,7 +490,7 @@ async fn offer_handler(
                         let guard = ctx_s.peers.lock().unwrap();
                         guard
                             .get(&peer_id)
-                            .map(|p| p.connection_state() == RTCPeerConnectionState::Disconnected)
+                            .map(|e| e.pc.connection_state() == RTCPeerConnectionState::Disconnected)
                             .unwrap_or(false)
                     };
                     if should_close {
@@ -552,7 +564,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let t_start = Instant::now();
         let mut encoded_frames = 0usize;
         let mut total_bytes = 0usize;
-        for i in 0..60 {
+        for i in 0..600 {
             if cap.capture_nv12(20, &mut buf).unwrap_or(false) {
                 let pkts = enc.encode_nv12(&buf, i == 0).expect("H264 encode failed");
                 for p in &pkts {
@@ -563,10 +575,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let dt = t_start.elapsed();
         println!(
-            "BENCH 60 loops ({ow}x{oh}): encoded_nals={encoded_frames}, total_bytes={total_bytes}, total_ms={:.1}, avg_ms_per_frame={:.2} (max theoretical FPS={:.1})",
+            "BENCH 600 loops ({ow}x{oh}): encoded_nals={encoded_frames}, total_bytes={total_bytes}, total_ms={:.1}, avg_ms_per_frame={:.2} (max theoretical FPS={:.1})",
             dt.as_secs_f64() * 1000.0,
-            dt.as_secs_f64() * 1000.0 / 60.0,
-            60.0 / dt.as_secs_f64()
+            dt.as_secs_f64() * 1000.0 / 600.0,
+            600.0 / dt.as_secs_f64()
         );
         return Ok(());
     }
@@ -663,6 +675,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     spawn_media_worker(ctx.clone(), tokio::runtime::Handle::current());
+
+    // Zombie peer heartbeat reaper: if an iPad/iPhone locks screen or drops silently without
+    // sending any DataChannel ping/input for 20s, release the peer so GPU/CPU drops back to 0%.
+    let ctx_reaper = ctx.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            interval.tick().await;
+            let stale_ids: Vec<(u64, Arc<AtomicBool>)> = {
+                let guard = ctx_reaper.peers.lock().unwrap();
+                guard
+                    .iter()
+                    .filter_map(|(&pid, entry)| {
+                        if entry.last_seen.lock().unwrap().elapsed() > Duration::from_secs(20) {
+                            Some((pid, Arc::clone(&entry.counted)))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
+            for (pid, counted_flag) in stale_ids {
+                if let Some(old_pc) = ctx_reaper.release_peer(pid, &counted_flag) {
+                    let _ = old_pc.close().await;
+                }
+            }
+        }
+    });
 
     let app = Router::new()
         .route("/health", get(health_handler))

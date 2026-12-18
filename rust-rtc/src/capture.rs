@@ -400,15 +400,14 @@ mod win_dxgi {
                 ppFutureSurfacesRight: ptr::null_mut(),
             };
 
-            self.video_ctx
-                .VideoProcessorBlt(
-                    &self.vp,
-                    &self.nv12_out_view,
-                    0,
-                    std::slice::from_ref(&stream),
-                )
-                .map_err(|e| format!("VideoProcessorBlt failed: {e}"))?;
+            let blt_res = self.video_ctx.VideoProcessorBlt(
+                &self.vp,
+                &self.nv12_out_view,
+                0,
+                std::slice::from_ref(&stream),
+            );
             let _ = ManuallyDrop::into_inner(stream.pInputSurface);
+            blt_res.map_err(|e| format!("VideoProcessorBlt failed: {e}"))?;
 
             self.context.CopyResource(&self.nv12_staging, &self.nv12_rt);
 
