@@ -158,14 +158,15 @@ def get_lan_addresses() -> List[Dict[str, str]]:
     except Exception:
         pass
 
-    # Fallback via hostname
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            ip = info[4][0]
-            if not ip.startswith("127.") and not ip.startswith("169.254.") and ip not in candidates:
-                candidates[ip] = "Host Adapter"
-    except Exception:
-        pass
+    # Fallback via hostname only when OS interface tools returned nothing (avoids 5s .local mDNS delay on macOS)
+    if not candidates:
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                ip = info[4][0]
+                if not ip.startswith("127.") and not ip.startswith("169.254.") and ip not in candidates:
+                    candidates[ip] = "Host Adapter"
+        except Exception:
+            pass
 
     ranked = [
         {"ip": ip, "adapter": adapter, "score": _score_ip(ip, adapter)}

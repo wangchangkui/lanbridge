@@ -96,21 +96,31 @@ jobs:
         run: |
           file dist/LanBridge.app/Contents/MacOS/LanBridge
           TMP_DATA=$(mktemp -d)
-          LANBRIDGE_DATA_DIR="$TMP_DATA" ./dist/LanBridge.app/Contents/MacOS/LanBridge --cli --port 18787 &
+          LOG_FILE="$TMP_DATA/smoke.log"
+          LANBRIDGE_DATA_DIR="$TMP_DATA" ./dist/LanBridge.app/Contents/MacOS/LanBridge --cli --port 18787 >"$LOG_FILE" 2>&1 &
           PID=$!
+          cleanup() {
+            kill "$PID" 2>/dev/null || true
+            wait "$PID" 2>/dev/null || true
+            rm -rf "$TMP_DATA"
+          }
+          trap cleanup EXIT
           READY=0
-          for i in $(seq 1 20); do
-            if curl -fsS http://127.0.0.1:18787/api/info 2>/dev/null | grep -Eq '"platform":[[:space:]]*"darwin"'; then
+          for i in $(seq 1 45); do
+            INFO_JSON=$(curl -fsS --max-time 3 http://127.0.0.1:18787/api/info 2>/dev/null || true)
+            if printf '%s' "$INFO_JSON" | grep -Eq '"platform":[[:space:]]*"darwin"'; then
               READY=1
               break
             fi
             sleep 1
           done
-          test "$READY" -eq 1
-          curl -fsS http://127.0.0.1:18787/ | grep -q 'LanBridge'
-          kill "$PID" || true
-          wait "$PID" || true
-          rm -rf "$TMP_DATA"
+          if [ "$READY" -ne 1 ]; then
+            echo "macOS smoke test timed out; process log:"
+            cat "$LOG_FILE" || true
+            exit 1
+          fi
+          curl -fsS --max-time 5 http://127.0.0.1:18787/ -o "$TMP_DATA/index.html"
+          grep -q 'LanBridge' "$TMP_DATA/index.html"
           test -s "release/LanBridge-${{ steps.meta.outputs.tag }}-macos-${{ matrix.arch }}.dmg"
 
       - name: Upload macOS (${{ matrix.arch }}) artifact
@@ -164,14 +174,26 @@ jobs:
         run: |
           TMP_DIR=$(mktemp -d)
           tar -xzf release/LanBridge-${{ steps.meta.outputs.tag }}-linux-${{ matrix.arch }}.tar.gz -C "$TMP_DIR"
-          "$TMP_DIR/LanBridge/LanBridge" --cli --port 18787 &
+          "$TMP_DIR/LanBridge/LanBridge" --cli --port 18787 >"$TMP_DIR/smoke.log" 2>&1 &
           PID=$!
-          sleep 3
-          curl -fsS http://127.0.0.1:18787/api/info | grep -Eq '"port":[[:space:]]*18787'
-          curl -fsS http://127.0.0.1:18787/ | grep -q 'LanBridge'
-          kill "$PID" || true
-          wait "$PID" || true
-          rm -rf "$TMP_DIR"
+          cleanup() {
+            kill "$PID" 2>/dev/null || true
+            wait "$PID" 2>/dev/null || true
+            rm -rf "$TMP_DIR"
+          }
+          trap cleanup EXIT
+          READY=0
+          for i in $(seq 1 25); do
+            INFO_JSON=$(curl -fsS --max-time 3 http://127.0.0.1:18787/api/info 2>/dev/null || true)
+            if printf '%s' "$INFO_JSON" | grep -Eq '"port":[[:space:]]*18787'; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          test "$READY" -eq 1
+          curl -fsS --max-time 5 http://127.0.0.1:18787/ -o "$TMP_DIR/index.html"
+          grep -q 'LanBridge' "$TMP_DIR/index.html"
 
       - name: Upload Linux (${{ matrix.arch }}) artifact
         uses: actions/upload-artifact@v4

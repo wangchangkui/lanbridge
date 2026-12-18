@@ -115,8 +115,6 @@ class LinuxClipboardWatcher:
         if self._thread and self._thread.is_alive():
             return
         self._stop_event.clear()
-        # Seed initial hash so existing clipboard isn't re-emitted on startup
-        self._seed_initial_hash()
         self._thread = threading.Thread(
             target=self._run, name="LinuxClipboardWatcher", daemon=True
         )
@@ -208,6 +206,7 @@ class LinuxClipboardWatcher:
         return False
 
     def _run(self):
+        self._seed_initial_hash()
         while not self._stop_event.is_set():
             try:
                 settings = self.db.get_settings()
@@ -654,7 +653,6 @@ class MacClipboardWatcher:
         if self._thread and self._thread.is_alive():
             return
         self._stop_event.clear()
-        self._seed_initial_state()
         self._thread = threading.Thread(
             target=self._run, name="MacClipboardWatcher", daemon=True
         )
@@ -732,6 +730,7 @@ class MacClipboardWatcher:
         return False
 
     def _run(self):
+        self._seed_initial_state()
         while not self._stop_event.is_set():
             try:
                 settings = self.db.get_settings()
