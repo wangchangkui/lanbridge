@@ -3,7 +3,16 @@ name = "lanbridge-rtc"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "High-performance 60fps DXGI + H.264 + WebRTC UDP remote desktop engine for LanBridge"
+description = "High-performance 60fps H.264 + WebRTC UDP remote desktop engine for LanBridge"
+
+[lib]
+name = "lanbridge_rtc_lib"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "lanbridge-rtc"
+path = "src/main.rs"
 
 [dependencies]
 axum = "0.7"

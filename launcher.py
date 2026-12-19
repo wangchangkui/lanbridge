@@ -56,6 +56,7 @@ from db import Database
 from net_utils import get_lan_addresses, get_tailscale_info, launch_tailscale_client
 from paths import get_app_dir, get_data_dir, get_default_save_dir, get_resource_dir, is_frozen
 from remote_control import (
+    RustRtcSidecar,
     load_macos_sck_dylib,
     macos_has_accessibility_access,
     macos_has_screen_capture_access,
@@ -2969,16 +2970,33 @@ def main():
         res["ssl_ca_stats"] = ca_stats
         res["urllib_native_tls_ok"] = urllib_ok
         mac_sck_ok = True
+        mac_rtc_ok = True
         if sys.platform == "darwin":
             sck_lib = load_macos_sck_dylib()
-            mac_sck_ok = bool(sck_lib is not None and int(sck_lib.lb_sck_available()) == 1)
+            mac_sck_ok = bool(
+                sck_lib is not None
+                and int(sck_lib.lb_sck_available()) == 1
+                and hasattr(sck_lib, "lb_h264_start")
+            )
+            rtc_dylib_path = RustRtcSidecar.find_macos_rtc_dylib()
+            if rtc_dylib_path:
+                try:
+                    rtc_cdll = ctypes.CDLL(rtc_dylib_path)
+                    mac_rtc_ok = hasattr(rtc_cdll, "lb_rtc_start_macos_inproc")
+                except Exception as exc:
+                    mac_rtc_ok = False
+                    res["macos_rtc_dylib_err"] = str(exc)
+            else:
+                mac_rtc_ok = False
             res["macos_sck_dylib_ok"] = mac_sck_ok
+            res["macos_rtc_dylib_ok"] = mac_rtc_ok
         payload = "UPDATER_SELF_TEST: " + json.dumps(res, ensure_ascii=False)
         if sys.stdout is not None:
             print(payload, flush=True)
         ok_all = bool(
             urllib_ok
             and mac_sck_ok
+            and mac_rtc_ok
             and ca_stats.get("x509_ca", 0) >= 10
             and res.get("ok")
             and res.get("has_update")

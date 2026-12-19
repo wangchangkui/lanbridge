@@ -427,6 +427,8 @@ def load_macos_sck_dylib():
                             "-framework",
                             "ScreenCaptureKit",
                             "-framework",
+                            "VideoToolbox",
+                            "-framework",
                             "CoreMedia",
                             "-framework",
                             "CoreVideo",
@@ -475,6 +477,26 @@ def load_macos_sck_dylib():
 
                 lib.lb_sck_stop.argtypes = []
                 lib.lb_sck_stop.restype = None
+
+                if hasattr(lib, "lb_h264_start"):
+                    lib.lb_h264_start.argtypes = [
+                        ctypes.c_uint32,
+                        ctypes.c_int32,
+                        ctypes.c_int32,
+                        ctypes.c_int32,
+                        ctypes.c_int32,
+                    ]
+                    lib.lb_h264_start.restype = ctypes.c_int32
+                    lib.lb_h264_request_idr.argtypes = []
+                    lib.lb_h264_request_idr.restype = None
+                    lib.lb_h264_pop_packet.argtypes = [
+                        ctypes.POINTER(ctypes.c_ubyte),
+                        ctypes.c_int32,
+                        ctypes.c_int32,
+                    ]
+                    lib.lb_h264_pop_packet.restype = ctypes.c_int32
+                    lib.lb_h264_stop.argtypes = []
+                    lib.lb_h264_stop.restype = None
 
                 if hasattr(lib, "lb_mac_request_accessibility"):
                     lib.lb_mac_request_accessibility.argtypes = []
@@ -1651,15 +1673,27 @@ class RawWebSocket:
 
 class RustRtcSidecar:
     """
-    Supervises the native `lanbridge-rtc` binary (DXGI zero-copy GPU capture +
-    Media Foundation H.264 + WebRTC UDP mux) over loopback `127.0.0.1:18789`.
+    Supervises the native 60 FPS WebRTC H.264 engine over loopback `127.0.0.1:18789`:
+      - Windows: `lanbridge-rtc.exe` sidecar (DXGI zero-copy GPU + Media Foundation H.264 + WebRTC UDP)
+      - macOS  : in-process `liblanbridge_rtc_lib.dylib` + `liblanbridge_sck.dylib`
+                 (ScreenCaptureKit zero-copy NV12 + VideoToolbox hardware H.264 + WebRTC UDP,
+                  running in-process so 100% of TCC permissions bind to `LanBridge.app`!)
     """
 
-    def __init__(self, ctrl_port: int = 18789, udp_port: int = 18788):
+    def __init__(
+        self,
+        ctrl_port: int = 18789,
+        udp_port: int = 18788,
+        injector: Optional[HostInputInjector] = None,
+    ):
         self.ctrl_port = ctrl_port
         self.udp_port = udp_port
+        self._injector = injector
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
+        self._mac_rtc_lib: Any = None
+        self._mac_cb_refs: List[Any] = []
+        self._mac_inproc_started = False
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         atexit.register(self.stop)
 
@@ -1679,7 +1713,33 @@ class RustRtcSidecar:
                 return p
         return None
 
+    @staticmethod
+    def find_macos_rtc_dylib() -> Optional[str]:
+        if sys.platform != "darwin":
+            return None
+        res_dir = get_resource_dir()
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        here = os.path.dirname(os.path.abspath(__file__))
+        for dylib_name in ("liblanbridge_rtc_lib.dylib", "liblanbridge_rtc.dylib"):
+            for p in (
+                os.path.join(res_dir, "bin", dylib_name),
+                os.path.join(res_dir, dylib_name),
+                os.path.join(exe_dir, dylib_name),
+                os.path.join(here, "bin", dylib_name),
+                os.path.join(here, "rust-rtc", "target", "release", dylib_name),
+            ):
+                if os.path.isfile(p):
+                    return p
+        return None
+
     def is_available(self) -> bool:
+        if sys.platform == "darwin":
+            sck = load_macos_sck_dylib()
+            return (
+                self.find_macos_rtc_dylib() is not None
+                and sck is not None
+                and hasattr(sck, "lb_h264_start")
+            )
         return self.find_binary() is not None
 
     def _health_ok(self) -> bool:
@@ -1691,7 +1751,113 @@ class RustRtcSidecar:
         except Exception:
             return False
 
+    def _ensure_started_macos_inproc(self) -> bool:
+        if self._health_ok():
+            return True
+        sck_lib = load_macos_sck_dylib()
+        rtc_path = self.find_macos_rtc_dylib()
+        if sck_lib is None or not rtc_path or not hasattr(sck_lib, "lb_h264_start"):
+            return False
+
+        with self._lock:
+            if self._health_ok():
+                return True
+            if not self._mac_inproc_started:
+                try:
+                    rtc_lib = ctypes.CDLL(rtc_path)
+                    EnumMonsFn = ctypes.CFUNCTYPE(
+                        ctypes.c_int32, ctypes.POINTER(ctypes.c_ubyte), ctypes.c_int32
+                    )
+                    InputJsonFn = ctypes.CFUNCTYPE(
+                        None, ctypes.c_int32, ctypes.POINTER(ctypes.c_ubyte), ctypes.c_int32
+                    )
+
+                    def _on_enum_mons(dst_buf, dst_cap) -> int:
+                        try:
+                            raw = json.dumps(list_host_monitors(), ensure_ascii=False).encode("utf-8")
+                            if len(raw) <= int(dst_cap):
+                                ctypes.memmove(dst_buf, raw, len(raw))
+                                return len(raw)
+                        except Exception:
+                            pass
+                        return 0
+
+                    def _on_input_json(monitor_id: int, json_ptr, json_len: int) -> None:
+                        if self._injector is None or int(json_len) <= 0:
+                            return
+                        try:
+                            raw = ctypes.string_at(json_ptr, int(json_len))
+                            msg = json.loads(raw.decode("utf-8"))
+                            mtype = msg.get("t")
+                            if mtype == "mouse":
+                                mons = list_host_monitors()
+                                target_mon = next(
+                                    (m for m in mons if m["id"] == int(monitor_id)),
+                                    mons[0] if mons else {"x": 0, "y": 0, "w": 1440, "h": 900},
+                                )
+                                self._injector.inject_mouse(target_mon, msg)
+                            elif mtype == "key":
+                                self._injector.inject_key(msg)
+                            elif mtype == "text":
+                                self._injector.inject_text(
+                                    str(msg.get("v") or ""),
+                                    via_clipboard_paste=bool(msg.get("paste", False)),
+                                )
+                            elif mtype == "hotkey":
+                                self._injector.inject_hotkey(str(msg.get("id") or ""))
+                        except Exception:
+                            pass
+
+                    cb_enum = EnumMonsFn(_on_enum_mons)
+                    cb_input = InputJsonFn(_on_input_json)
+                    self._mac_cb_refs = [cb_enum, cb_input]
+
+                    ptr_start = ctypes.cast(sck_lib.lb_h264_start, ctypes.c_void_p).value
+                    ptr_pop = ctypes.cast(sck_lib.lb_h264_pop_packet, ctypes.c_void_p).value
+                    ptr_idr = ctypes.cast(sck_lib.lb_h264_request_idr, ctypes.c_void_p).value
+                    ptr_stop = ctypes.cast(sck_lib.lb_h264_stop, ctypes.c_void_p).value
+
+                    rtc_lib.lb_rtc_start_macos_inproc.argtypes = [
+                        ctypes.c_uint16,
+                        ctypes.c_uint16,
+                        ctypes.c_void_p,
+                        ctypes.c_void_p,
+                        ctypes.c_void_p,
+                        ctypes.c_void_p,
+                        EnumMonsFn,
+                        InputJsonFn,
+                    ]
+                    rtc_lib.lb_rtc_start_macos_inproc.restype = ctypes.c_int32
+
+                    rc = int(
+                        rtc_lib.lb_rtc_start_macos_inproc(
+                            int(self.ctrl_port),
+                            int(self.udp_port),
+                            ptr_start,
+                            ptr_pop,
+                            ptr_idr,
+                            ptr_stop,
+                            cb_enum,
+                            cb_input,
+                        )
+                    )
+                    if rc != 1:
+                        return False
+                    self._mac_rtc_lib = rtc_lib
+                    self._mac_inproc_started = True
+                except Exception:
+                    return False
+
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if self._health_ok():
+                    return True
+                time.sleep(0.05)
+            return self._health_ok()
+
     def ensure_started(self) -> bool:
+        if sys.platform == "darwin":
+            return self._ensure_started_macos_inproc()
         bin_path = self.find_binary()
         if not bin_path:
             return False
@@ -1746,6 +1912,13 @@ class RustRtcSidecar:
             return json.loads(resp.read().decode("utf-8"))
 
     def stop(self):
+        if sys.platform == "darwin":
+            sck = load_macos_sck_dylib()
+            if sck is not None and hasattr(sck, "lb_h264_stop"):
+                try:
+                    sck.lb_h264_stop()
+                except Exception:
+                    pass
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
                 try:
@@ -1781,7 +1954,7 @@ class RemoteDesktopManager:
         self._active_sessions = 0
         self._sessions_lock = threading.Lock()
         self.injector = HostInputInjector(write_clipboard_fn=write_clipboard_fn)
-        self.sidecar = RustRtcSidecar()
+        self.sidecar = RustRtcSidecar(injector=self.injector)
 
     @property
     def active_count(self) -> int:
@@ -1796,11 +1969,14 @@ class RemoteDesktopManager:
         all_mons = list_host_monitors()
         monitors = [m for m in all_mons if m["id"] >= 0] if rtc_ok else all_mons
         sck_ok = sys.platform == "darwin" and load_macos_sck_dylib() is not None
-        engine_name = (
-            "rust-webrtc-h264"
-            if rtc_ok
-            else ("mac-sck-60fps" if sck_ok else "ws-dirty-jpeg")
-        )
+        if rtc_ok:
+            engine_name = (
+                "mac-webrtc-videotoolbox-h264"
+                if sys.platform == "darwin"
+                else "rust-webrtc-h264"
+            )
+        else:
+            engine_name = "mac-sck-60fps" if sck_ok else "ws-dirty-jpeg"
         return {
             "enabled": enabled,
             "pin_required": bool(pin),

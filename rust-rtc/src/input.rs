@@ -1,4 +1,6 @@
+#[cfg(windows)]
 use crate::capture::MonitorDescriptor;
+#[cfg(windows)]
 use serde_json::Value;
 
 #[cfg(windows)]

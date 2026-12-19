@@ -1,8 +1,10 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitorDescriptor {
     pub id: i32,
+    #[serde(default)]
+    pub cg_display_id: u32,
     pub name: String,
     pub x: i32,
     pub y: i32,
@@ -92,6 +94,7 @@ mod win_dxgi {
                 };
                 MonitorDescriptor {
                     id: idx as i32,
+                    cg_display_id: 0,
                     name: label,
                     x,
                     y,

@@ -189,7 +189,7 @@ def build_macos(version: str, release_dir: str, dist_dir: str, build_dir: str):
     if os.path.isfile(sck_swift):
         os.makedirs(os.path.dirname(sck_dylib), exist_ok=True)
         target_triple = f"{arch}-apple-macos12.3"
-        print(f"Compiling native macOS 60FPS ScreenCaptureKit engine ({target_triple})...")
+        print(f"Compiling native macOS 60FPS ScreenCaptureKit + VideoToolbox H.264 engine ({target_triple})...")
         subprocess.check_call(
             [
                 "swiftc",
@@ -201,6 +201,8 @@ def build_macos(version: str, release_dir: str, dist_dir: str, build_dir: str):
                 target_triple,
                 "-framework",
                 "ScreenCaptureKit",
+                "-framework",
+                "VideoToolbox",
                 "-framework",
                 "CoreMedia",
                 "-framework",
@@ -218,6 +220,21 @@ def build_macos(version: str, release_dir: str, dist_dir: str, build_dir: str):
             cwd=ROOT_DIR,
         )
         subprocess.check_call(["codesign", "--force", "--sign", "-", sck_dylib])
+
+    rtc_dylib = os.path.join(ROOT_DIR, "bin", "liblanbridge_rtc_lib.dylib")
+    rtc_manifest = os.path.join(ROOT_DIR, "rust-rtc", "Cargo.toml")
+    if not os.path.isfile(rtc_dylib) and os.path.isfile(rtc_manifest):
+        os.makedirs(os.path.dirname(rtc_dylib), exist_ok=True)
+        print(f"Compiling native macOS in-process Rust WebRTC engine ({arch})...")
+        subprocess.check_call(
+            ["cargo", "build", "--release", "--lib", "--manifest-path", rtc_manifest],
+            cwd=ROOT_DIR,
+        )
+        built_rtc = os.path.join(ROOT_DIR, "rust-rtc", "target", "release", "liblanbridge_rtc_lib.dylib")
+        if os.path.isfile(built_rtc):
+            shutil.copy2(built_rtc, rtc_dylib)
+    if os.path.isfile(rtc_dylib):
+        subprocess.check_call(["codesign", "--force", "--sign", "-", rtc_dylib])
 
     cmd = [
         sys.executable,
@@ -240,6 +257,8 @@ def build_macos(version: str, release_dir: str, dist_dir: str, build_dir: str):
     ]
     if os.path.isfile(sck_dylib):
         cmd.extend(["--add-binary", f"{sck_dylib}{os.pathsep}bin"])
+    if os.path.isfile(rtc_dylib):
+        cmd.extend(["--add-binary", f"{rtc_dylib}{os.pathsep}bin"])
     cmd.extend([
         "--collect-data",
         "certifi",
@@ -443,7 +462,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Build standalone Windows / macOS (.dmg) / Linux release for LanBridge"
     )
-    parser.add_argument("--version", default="v1.9.5", help="Release version tag, e.g. v1.9.5")
+    parser.add_argument("--version", default="v1.9.6", help="Release version tag, e.g. v1.9.6")
     args = parser.parse_args()
     version = args.version.strip()
     _stamp_version_file(version)

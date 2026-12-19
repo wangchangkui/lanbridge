@@ -513,6 +513,16 @@
       updateTelemetryBadge();
       if (wasReconnecting && rState.active) {
         notifyToast("远程桌面已自动恢复连接");
+      } else if (
+        transportMode === "webrtc" &&
+        rState.status &&
+        rState.status.platform === "darwin"
+      ) {
+        if (rState.status.screen_permission === false) {
+          notifyToast("Mac 端尚未开启「屏幕录制」权限，请在 Mac 面板点击「授权录屏」");
+        } else if (rState.status.input_permission === false) {
+          notifyToast("Mac 端尚未开启「辅助功能」权限，当前无法点击操控，请在 Mac 面板点击「授权操控」");
+        }
       }
     }
   }
