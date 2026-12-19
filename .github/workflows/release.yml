@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release version tag (e.g. v1.9.4)"
+        description: "Release version tag (e.g. v1.9.5)"
         required: true
-        default: "v1.9.4"
+        default: "v1.9.5"
 
 permissions:
   contents: write
@@ -176,6 +176,9 @@ jobs:
           fi
           curl -fsS --max-time 5 http://127.0.0.1:18787/ -o "$TMP_DATA/index.html"
           grep -q 'LanBridge' "$TMP_DATA/index.html"
+          REMOTE_ST=$(curl -fsS --max-time 5 http://127.0.0.1:18787/api/remote/status)
+          echo "macOS remote status: $REMOTE_ST"
+          printf '%s' "$REMOTE_ST" | grep -q '"mac-sck-60fps"'
           test -s "release/LanBridge-${{ steps.meta.outputs.tag }}-macos-${{ matrix.arch }}.dmg"
 
       - name: Upload macOS (${{ matrix.arch }}) artifact

@@ -56,9 +56,12 @@ from db import Database
 from net_utils import get_lan_addresses, get_tailscale_info, launch_tailscale_client
 from paths import get_app_dir, get_data_dir, get_default_save_dir, get_resource_dir, is_frozen
 from remote_control import (
+    load_macos_sck_dylib,
     macos_has_accessibility_access,
     macos_has_screen_capture_access,
+    macos_open_accessibility_settings,
     macos_open_screen_capture_settings,
+    macos_request_accessibility_access,
     macos_request_screen_capture_access,
     macos_reset_tcc_permissions,
 )
@@ -639,6 +642,7 @@ class LanBridgeLauncherApp:
         self._upd_downloading = False
         self._upd_cancel_evt: Optional[threading.Event] = None
         self._mac_screen_ok = macos_has_screen_capture_access() if self._is_mac else True
+        self._mac_ax_ok = macos_has_accessibility_access() if self._is_mac else True
         self._mac_perm_ticks = 0
         self.hotkey_mgr = GlobalHotkeyManager(on_trigger=self.schedule_screenshot)
 
@@ -1325,7 +1329,7 @@ class LanBridgeLauncherApp:
 
             tk.Label(
                 mac_perm_row,
-                text="macOS 录屏权限",
+                text="macOS 远控权限",
                 font=(ui_font, fs(9)),
                 bg="#FFFFFF",
                 fg="#64748B",
@@ -1923,11 +1927,13 @@ class LanBridgeLauncherApp:
             pass
         if self._is_mac:
             self._mac_perm_ticks += 1
-            if self._mac_perm_ticks >= 30:
+            if self._mac_perm_ticks >= 25:
                 self._mac_perm_ticks = 0
-                cur_ok = macos_has_screen_capture_access()
-                if cur_ok != self._mac_screen_ok:
-                    self._mac_screen_ok = cur_ok
+                cur_scr = macos_has_screen_capture_access()
+                cur_ax = macos_has_accessibility_access()
+                if cur_scr != self._mac_screen_ok or cur_ax != self._mac_ax_ok:
+                    self._mac_screen_ok = cur_scr
+                    self._mac_ax_ok = cur_ax
                     self._refresh_remote_ui_state()
         self.root.after(60, self._poll_tailscale_queue)
 
@@ -2514,6 +2520,7 @@ class LanBridgeLauncherApp:
         has_screen = macos_has_screen_capture_access()
         has_ax = macos_has_accessibility_access()
         self._mac_screen_ok = has_screen
+        self._mac_ax_ok = has_ax
 
         if curr_sig != prev_sig:
             if self.db:
@@ -2527,9 +2534,13 @@ class LanBridgeLauncherApp:
                     reset_accessibility=(not has_ax),
                 )
                 self._mac_screen_ok = macos_has_screen_capture_access()
+                self._mac_ax_ok = macos_has_accessibility_access()
                 self._refresh_remote_ui_state()
-                if bool(self.remote_ctrl_var.get()) and not self._mac_screen_ok:
-                    self.root.after(250, self._prompt_macos_screen_after_reset)
+                if bool(self.remote_ctrl_var.get()):
+                    if not self._mac_screen_ok:
+                        self.root.after(250, self._prompt_macos_screen_after_reset)
+                    if not self._mac_ax_ok:
+                        self.root.after(550, self._prompt_macos_ax_after_reset)
                     return
 
         self._refresh_remote_ui_state()
@@ -2541,22 +2552,60 @@ class LanBridgeLauncherApp:
         self._mac_screen_ok = bool(granted or macos_has_screen_capture_access())
         self._refresh_remote_ui_state()
 
+    def _prompt_macos_ax_after_reset(self):
+        if self._closing or not self._is_mac:
+            return
+        granted = macos_request_accessibility_access()
+        self._mac_ax_ok = bool(granted or macos_has_accessibility_access())
+        self._refresh_remote_ui_state()
+
     def reauthorize_macos_permissions(self):
         if not self._is_mac:
             return
+        has_scr = macos_has_screen_capture_access()
         has_ax = macos_has_accessibility_access()
-        macos_reset_tcc_permissions(reset_screen=True, reset_accessibility=(not has_ax))
-        granted = macos_request_screen_capture_access()
-        self._mac_screen_ok = bool(granted or macos_has_screen_capture_access())
+
+        # Case 1: Screen Recording missing -> reset stale ScreenCapture & guide user there first
+        if not has_scr:
+            macos_reset_tcc_permissions(reset_screen=True, reset_accessibility=(not has_ax))
+            granted = macos_request_screen_capture_access()
+            self._mac_screen_ok = bool(granted or macos_has_screen_capture_access())
+            if not has_ax:
+                macos_request_accessibility_access()
+                self._mac_ax_ok = macos_has_accessibility_access()
+            self._refresh_remote_ui_state()
+            if not self._mac_screen_ok:
+                macos_open_screen_capture_settings()
+            return
+
+        # Case 2: Screen Recording OK, Accessibility (`辅助功能`) missing -> reset & open Accessibility!
+        if not has_ax:
+            macos_reset_tcc_permissions(reset_screen=False, reset_accessibility=True)
+            granted_ax = macos_request_accessibility_access()
+            self._mac_ax_ok = bool(granted_ax or macos_has_accessibility_access())
+            self._refresh_remote_ui_state()
+            if not self._mac_ax_ok:
+                macos_open_accessibility_settings()
+            return
+
+        # Case 3: Both currently granted -> full reset & re-prompt on manual click
+        macos_reset_tcc_permissions(reset_screen=True, reset_accessibility=True)
+        macos_request_screen_capture_access()
+        macos_request_accessibility_access()
+        self._mac_screen_ok = macos_has_screen_capture_access()
+        self._mac_ax_ok = macos_has_accessibility_access()
         self._refresh_remote_ui_state()
         if not self._mac_screen_ok:
             macos_open_screen_capture_settings()
+        elif not self._mac_ax_ok:
+            macos_open_accessibility_settings()
 
     def _refresh_remote_ui_state(self):
         rc_on = bool(self.remote_ctrl_var.get())
         pin = (self.remote_pin_var.get() or "").strip()
         if self._is_mac:
             self._mac_screen_ok = macos_has_screen_capture_access()
+            self._mac_ax_ok = macos_has_accessibility_access()
 
         # 1. Update Main View PIN row
         if rc_on:
@@ -2572,7 +2621,12 @@ class LanBridgeLauncherApp:
             if self._is_mac and not self._mac_screen_ok:
                 self.main_pin_status_badge.configure(text=" 待授权录屏 ", bg="#FEF3C7", fg="#B45309")
                 self.main_pin_action_btn.configure(
-                    text="授权", bg="#EFF6FF", fg="#2563EB", hover_bg="#DBEAFE", hover_fg="#1D4ED8"
+                    text="授权录屏", bg="#EFF6FF", fg="#2563EB", hover_bg="#DBEAFE", hover_fg="#1D4ED8"
+                )
+            elif self._is_mac and not self._mac_ax_ok:
+                self.main_pin_status_badge.configure(text=" 待授权操控 ", bg="#FEF3C7", fg="#B45309")
+                self.main_pin_action_btn.configure(
+                    text="授权操控", bg="#EFF6FF", fg="#2563EB", hover_bg="#DBEAFE", hover_fg="#1D4ED8"
                 )
             else:
                 self.main_pin_status_badge.configure(text=" 已开启 ", bg="#DCFCE7", fg="#15803D")
@@ -2589,15 +2643,20 @@ class LanBridgeLauncherApp:
             )
 
         if self._is_mac and hasattr(self, "mac_perm_badge"):
-            if self._mac_screen_ok:
-                self.mac_perm_badge.configure(text=" 已授权 ", bg="#DCFCE7", fg="#15803D")
+            if self._mac_screen_ok and self._mac_ax_ok:
+                self.mac_perm_badge.configure(text=" 录屏+操控已授权 ", bg="#DCFCE7", fg="#15803D")
                 self.mac_perm_btn.configure(
                     text="重置权限", bg="#F1F5F9", fg="#334155", hover_bg="#EFF6FF", hover_fg="#2563EB"
                 )
-            else:
-                self.mac_perm_badge.configure(text=" 未授权 / 失效 ", bg="#FEF3C7", fg="#B45309")
+            elif not self._mac_screen_ok:
+                self.mac_perm_badge.configure(text=" 缺录屏权限 ", bg="#FEF3C7", fg="#B45309")
                 self.mac_perm_btn.configure(
-                    text="重置并授权", bg="#EFF6FF", fg="#2563EB", hover_bg="#DBEAFE", hover_fg="#1D4ED8"
+                    text="授权录屏", bg="#EFF6FF", fg="#2563EB", hover_bg="#DBEAFE", hover_fg="#1D4ED8"
+                )
+            else:
+                self.mac_perm_badge.configure(text=" 缺辅助功能(操控) ", bg="#FEF3C7", fg="#B45309")
+                self.mac_perm_btn.configure(
+                    text="授权操控", bg="#EFF6FF", fg="#2563EB", hover_bg="#DBEAFE", hover_fg="#1D4ED8"
                 )
 
         # 2. Enable/disable PIN inputs in Settings card
@@ -2618,7 +2677,7 @@ class LanBridgeLauncherApp:
         if not bool(self.remote_ctrl_var.get()):
             self._show_view("settings")
             return
-        if self._is_mac and not macos_has_screen_capture_access():
+        if self._is_mac and (not macos_has_screen_capture_access() or not macos_has_accessibility_access()):
             self.reauthorize_macos_permissions()
             return
         self.randomize_remote_pin()
@@ -2909,11 +2968,17 @@ def main():
         res = check_for_updates("v1.0.0")
         res["ssl_ca_stats"] = ca_stats
         res["urllib_native_tls_ok"] = urllib_ok
+        mac_sck_ok = True
+        if sys.platform == "darwin":
+            sck_lib = load_macos_sck_dylib()
+            mac_sck_ok = bool(sck_lib is not None and int(sck_lib.lb_sck_available()) == 1)
+            res["macos_sck_dylib_ok"] = mac_sck_ok
         payload = "UPDATER_SELF_TEST: " + json.dumps(res, ensure_ascii=False)
         if sys.stdout is not None:
             print(payload, flush=True)
         ok_all = bool(
             urllib_ok
+            and mac_sck_ok
             and ca_stats.get("x509_ca", 0) >= 10
             and res.get("ok")
             and res.get("has_update")

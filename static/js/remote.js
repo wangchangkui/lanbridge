@@ -939,6 +939,13 @@
       renderMonitorButtons();
       syncQualityButtons();
       fitCanvasLayout();
+      if (msg.platform === "darwin") {
+        if (msg.screen_permission === false) {
+          notifyToast("Mac 端尚未开启「屏幕录制」权限，请在 Mac 面板点击「授权录屏」");
+        } else if (msg.input_permission === false) {
+          notifyToast("Mac 端尚未开启「辅助功能」权限，当前无法点击操控，请在 Mac 面板点击「授权操控」");
+        }
+      }
     } else if (msg.type === "error") {
       notifyToast(msg.message || "远控会话已中断");
       disconnectRemote({ manual: true });
@@ -1493,7 +1500,8 @@
       }
       e.preventDefault();
       const mods = [];
-      if (e.ctrlKey || (e.metaKey && /Mac/i.test(navigator.platform || ""))) mods.push("ctrl");
+      if (e.metaKey) mods.push("meta");
+      if (e.ctrlKey) mods.push("ctrl");
       if (e.shiftKey) mods.push("shift");
       if (e.altKey) mods.push("alt");
       sendWsJson({ t: "key", a: "tap", k: e.key, mods });

@@ -76,10 +76,36 @@ FRAME_TYPE_DIRTY_JPEG = 0x02
 _DIRTY_DIFF_LUT = [0] * 7 + [255] * 249
 
 QUALITY_PRESETS: Dict[str, Dict[str, int]] = {
-    "original": {"max_width": 2560, "jpeg_quality": 85, "default_fps": 30},
-    "hd": {"max_width": 1600, "jpeg_quality": 72, "default_fps": 35},
-    "smooth": {"max_width": 1280, "jpeg_quality": 58, "default_fps": 42},
+    "original": {"max_width": 2560, "jpeg_quality": 84, "default_fps": 45},
+    "hd": {"max_width": 1600, "jpeg_quality": 72, "default_fps": 60},
+    "smooth": {"max_width": 1280, "jpeg_quality": 58, "default_fps": 60},
 }
+
+# Standard Browser KeyboardEvent.key -> macOS Carbon/Quartz kVK_* Virtual-Key mapping
+MAC_VK_MAP: Dict[str, int] = {
+    "a": 0x00, "s": 0x01, "d": 0x02, "f": 0x03, "h": 0x04, "g": 0x05, "z": 0x06, "x": 0x07,
+    "c": 0x08, "v": 0x09, "b": 0x0B, "q": 0x0C, "w": 0x0D, "e": 0x0E, "r": 0x0F, "y": 0x10,
+    "t": 0x11, "1": 0x12, "2": 0x13, "3": 0x14, "4": 0x15, "6": 0x16, "5": 0x17, "=": 0x18,
+    "9": 0x19, "7": 0x1A, "-": 0x1B, "8": 0x1C, "0": 0x1D, "]": 0x1E, "o": 0x1F, "u": 0x20,
+    "[": 0x21, "i": 0x22, "p": 0x23, "return": 0x24, "enter": 0x24, "l": 0x25, "j": 0x26,
+    "'": 0x27, "k": 0x28, ";": 0x29, "\\": 0x2A, ",": 0x2B, "/": 0x2C, "n": 0x2D, "m": 0x2E,
+    ".": 0x2F, "tab": 0x30, "space": 0x31, " ": 0x31, "`": 0x32, "backspace": 0x33,
+    "escape": 0x35, "esc": 0x35, "meta": 0x37, "win": 0x37, "os": 0x37, "command": 0x37,
+    "shift": 0x38, "capslock": 0x39, "alt": 0x3A, "option": 0x3A, "control": 0x3B, "ctrl": 0x3B,
+    "f5": 0x60, "f6": 0x61, "f7": 0x62, "f3": 0x63, "f8": 0x64, "f9": 0x65, "f11": 0x67,
+    "f10": 0x6D, "f12": 0x6F, "home": 0x73, "pageup": 0x74, "delete": 0x75, "del": 0x75,
+    "f4": 0x76, "end": 0x77, "f2": 0x78, "pagedown": 0x79, "f1": 0x7A,
+    "arrowleft": 0x7B, "left": 0x7B, "arrowright": 0x7C, "right": 0x7C,
+    "arrowdown": 0x7D, "down": 0x7D, "arrowup": 0x7E, "up": 0x7E,
+}
+
+# Common Windows Ctrl+<key> shortcuts mapped ergonomically to macOS Command+<key>
+MAC_CTRL_TO_CMD_KEYS = {"c", "v", "x", "z", "a", "s", "f", "w", "t", "r"}
+
+K_CG_EVENT_FLAG_SHIFT = 0x00020000
+K_CG_EVENT_FLAG_CONTROL = 0x00040000
+K_CG_EVENT_FLAG_ALTERNATE = 0x00080000
+K_CG_EVENT_FLAG_COMMAND = 0x00100000
 
 # Standard Browser KeyboardEvent.key / code -> Win32 Virtual-Key mapping
 WIN_VK_MAP: Dict[str, int] = {
@@ -352,6 +378,117 @@ def macos_request_screen_capture_access() -> bool:
     return False
 
 
+_MACOS_SCK_LIB_LOCK = threading.Lock()
+_MACOS_SCK_LIB: Any = None
+
+
+def load_macos_sck_dylib():
+    """
+    Load bundled in-process `liblanbridge_sck.dylib` (ScreenCaptureKit 60FPS GPU stream + AX helper).
+    Running in-process ensures 100% of macOS TCC permissions bind directly to `LanBridge.app`.
+    """
+    global _MACOS_SCK_LIB
+    if sys.platform != "darwin":
+        return None
+    if _MACOS_SCK_LIB is not None:
+        return _MACOS_SCK_LIB or None
+
+    with _MACOS_SCK_LIB_LOCK:
+        if _MACOS_SCK_LIB is not None:
+            return _MACOS_SCK_LIB or None
+
+        res_dir = get_resource_dir()
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        here_dir = os.path.dirname(os.path.abspath(__file__))
+        candidates = [
+            os.path.join(res_dir, "bin", "liblanbridge_sck.dylib"),
+            os.path.join(res_dir, "liblanbridge_sck.dylib"),
+            os.path.join(exe_dir, "liblanbridge_sck.dylib"),
+            os.path.join(here_dir, "bin", "liblanbridge_sck.dylib"),
+        ]
+
+        dylib_path = next((p for p in candidates if os.path.isfile(p)), None)
+
+        # Auto-compile on the fly if running from raw git source on a Mac with Xcode / CommandLineTools
+        if dylib_path is None:
+            swift_src = os.path.join(here_dir, "mac_sck.swift")
+            swiftc_bin = shutil.which("swiftc")
+            if os.path.isfile(swift_src) and swiftc_bin:
+                out_p = os.path.join(here_dir, "bin", "liblanbridge_sck.dylib")
+                try:
+                    os.makedirs(os.path.dirname(out_p), exist_ok=True)
+                    subprocess.check_call(
+                        [
+                            swiftc_bin,
+                            "-O",
+                            "-swift-version",
+                            "5",
+                            "-emit-library",
+                            "-framework",
+                            "ScreenCaptureKit",
+                            "-framework",
+                            "CoreMedia",
+                            "-framework",
+                            "CoreVideo",
+                            "-framework",
+                            "CoreGraphics",
+                            "-framework",
+                            "ApplicationServices",
+                            "-framework",
+                            "Foundation",
+                            swift_src,
+                            "-o",
+                            out_p,
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=45.0,
+                    )
+                    if os.path.isfile(out_p):
+                        dylib_path = out_p
+                except Exception:
+                    pass
+
+        if dylib_path:
+            try:
+                lib = ctypes.CDLL(dylib_path)
+                lib.lb_sck_available.argtypes = []
+                lib.lb_sck_available.restype = ctypes.c_int32
+
+                lib.lb_sck_start.argtypes = [
+                    ctypes.c_uint32,
+                    ctypes.c_int32,
+                    ctypes.c_int32,
+                    ctypes.c_int32,
+                ]
+                lib.lb_sck_start.restype = ctypes.c_int32
+
+                lib.lb_sck_grab_bgra.argtypes = [
+                    ctypes.POINTER(ctypes.c_ubyte),
+                    ctypes.c_int32,
+                    ctypes.c_uint64,
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.POINTER(ctypes.c_uint64),
+                ]
+                lib.lb_sck_grab_bgra.restype = ctypes.c_int32
+
+                lib.lb_sck_stop.argtypes = []
+                lib.lb_sck_stop.restype = None
+
+                if hasattr(lib, "lb_mac_request_accessibility"):
+                    lib.lb_mac_request_accessibility.argtypes = []
+                    lib.lb_mac_request_accessibility.restype = ctypes.c_int32
+
+                _MACOS_SCK_LIB = lib
+                return lib
+            except Exception:
+                pass
+
+        _MACOS_SCK_LIB = False
+        return None
+
+
 def macos_has_accessibility_access() -> bool:
     if sys.platform != "darwin":
         return True
@@ -362,6 +499,72 @@ def macos_has_accessibility_access() -> bool:
         except Exception:
             return True
     return True
+
+
+def macos_request_accessibility_access() -> bool:
+    """
+    Trigger official macOS Accessibility (`辅助功能`) consent prompt via
+    `AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: true})`.
+    """
+    if sys.platform != "darwin":
+        return True
+    lib = load_macos_sck_dylib()
+    if lib is not None and hasattr(lib, "lb_mac_request_accessibility"):
+        try:
+            return bool(lib.lb_mac_request_accessibility() == 1)
+        except Exception:
+            pass
+
+    # Pure ctypes CoreFoundation fallback
+    try:
+        cf = ctypes.cdll.LoadLibrary(
+            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+        )
+        ax = _get_macos_app_services()
+        if ax is not None and hasattr(ax, "AXIsProcessTrustedWithOptions"):
+            ax.AXIsProcessTrustedWithOptions.argtypes = [ctypes.c_void_p]
+            ax.AXIsProcessTrustedWithOptions.restype = ctypes.c_bool
+            cf.CFDictionaryCreate.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_long,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            cf.CFDictionaryCreate.restype = ctypes.c_void_p
+            cf.CFRelease.argtypes = [ctypes.c_void_p]
+            cf.CFRelease.restype = None
+
+            prompt_key = ctypes.c_void_p.in_dll(ax, "kAXTrustedCheckOptionPrompt")
+            cf_true = ctypes.c_void_p.in_dll(cf, "kCFBooleanTrue")
+            key_cb = ctypes.c_void_p.in_dll(cf, "kCFTypeDictionaryKeyCallBacks")
+            val_cb = ctypes.c_void_p.in_dll(cf, "kCFTypeDictionaryValueCallBacks")
+            keys = (ctypes.c_void_p * 1)(prompt_key)
+            vals = (ctypes.c_void_p * 1)(cf_true)
+            opts = cf.CFDictionaryCreate(
+                None, keys, vals, 1, ctypes.byref(key_cb), ctypes.byref(val_cb)
+            )
+            if opts:
+                res = bool(ax.AXIsProcessTrustedWithOptions(opts))
+                cf.CFRelease(opts)
+                return res
+    except Exception:
+        pass
+    return macos_has_accessibility_access()
+
+
+def macos_open_accessibility_settings() -> None:
+    if sys.platform != "darwin":
+        return
+    try:
+        subprocess.Popen(
+            ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
 
 
 def macos_reset_tcc_permissions(
@@ -517,6 +720,7 @@ def list_host_monitors() -> List[Dict[str, Any]]:
                             h = max(1, int(cg.CGDisplayPixelsHigh(did)))
                         mac_mons.append(
                             {
+                                "cg_display_id": did,
                                 "x": x,
                                 "y": y,
                                 "w": w,
@@ -528,6 +732,7 @@ def list_host_monitors() -> List[Dict[str, Any]]:
                     return [
                         {
                             "id": idx,
+                            "cg_display_id": m["cg_display_id"],
                             "name": f"{'主屏幕' if m['primary'] else f'副屏 {idx + 1}'} ({m['w']}×{m['h']})",
                             "x": m["x"],
                             "y": m["y"],
@@ -548,6 +753,133 @@ def list_host_monitors() -> List[Dict[str, Any]]:
         return [{"id": 0, "name": f"主屏幕 ({w}×{h})", "x": 0, "y": 0, "w": w, "h": h, "primary": True}]
     except Exception:
         return [{"id": 0, "name": "主屏幕", "x": 0, "y": 0, "w": 1920, "h": 1080, "primary": True}]
+
+
+class _MacScreenCaptureKitGrabber:
+    """
+    In-process 60 FPS macOS ScreenCaptureKit (`SCStream`) GPU screen grabber backed by
+    `liblanbridge_sck.dylib`. Eliminates `/usr/sbin/screencapture` disk/PNG bottlenecks
+    (jumping from ~6 FPS to 50-60 FPS) while keeping TCC bound directly to `LanBridge.app`.
+    """
+
+    def __init__(self):
+        self._lib = load_macos_sck_dylib()
+        self._buf: Any = None
+        self._cap = 0
+        self._last_seq = 0
+        self._active_cfg: Optional[Tuple[int, int, int, int]] = None
+
+    @property
+    def available(self) -> bool:
+        return self._lib is not None
+
+    def grab_frame(
+        self,
+        cg_display_id: int,
+        target_w: int,
+        target_h: int,
+        target_fps: int,
+        need_keyframe: bool,
+    ) -> Tuple[Optional[Image.Image], bool]:
+        """
+        Returns `(pil_image_or_None, sck_ok)`.
+        `sck_ok == True` with `pil_image == None` means stream is healthy and frame is unchanged.
+        `sck_ok == False` means SCStream could not start (e.g. ScreenCapture permission missing).
+        """
+        if self._lib is None:
+            return None, False
+
+        tw = max(64, int(target_w) & ~1)
+        th = max(64, int(target_h) & ~1)
+        fps = max(5, min(60, int(target_fps)))
+        cfg = (int(cg_display_id), tw, th, fps)
+
+        if self._active_cfg != cfg:
+            ok = int(self._lib.lb_sck_start(int(cg_display_id), tw, th, fps))
+            if ok != 1:
+                self._active_cfg = None
+                return None, False
+            self._active_cfg = cfg
+            self._last_seq = 0
+
+        needed = tw * th * 4
+        if self._buf is None or self._cap < needed:
+            self._buf = (ctypes.c_ubyte * needed)()
+            self._cap = needed
+
+        out_w = ctypes.c_int32(0)
+        out_h = ctypes.c_int32(0)
+        out_seq = ctypes.c_uint64(0)
+        query_seq = 0 if need_keyframe else self._last_seq
+
+        rc = int(
+            self._lib.lb_sck_grab_bgra(
+                self._buf,
+                self._cap,
+                ctypes.c_uint64(query_seq),
+                ctypes.byref(out_w),
+                ctypes.byref(out_h),
+                ctypes.byref(out_seq),
+            )
+        )
+        if rc == -2:
+            real_need = max(needed, int(out_w.value) * int(out_h.value) * 4)
+            self._buf = (ctypes.c_ubyte * real_need)()
+            self._cap = real_need
+            rc = int(
+                self._lib.lb_sck_grab_bgra(
+                    self._buf,
+                    self._cap,
+                    ctypes.c_uint64(query_seq),
+                    ctypes.byref(out_w),
+                    ctypes.byref(out_h),
+                    ctypes.byref(out_seq),
+                )
+            )
+
+        if rc == -1:
+            self._active_cfg = None
+            return None, False
+
+        if rc == 0:
+            # First frame right after stream start may take ~12-20ms to arrive from WindowServer
+            if out_seq.value == 0:
+                for _ in range(10):
+                    time.sleep(0.004)
+                    rc = int(
+                        self._lib.lb_sck_grab_bgra(
+                            self._buf,
+                            self._cap,
+                            ctypes.c_uint64(0),
+                            ctypes.byref(out_w),
+                            ctypes.byref(out_h),
+                            ctypes.byref(out_seq),
+                        )
+                    )
+                    if rc == 1:
+                        break
+            if rc != 1:
+                return None, True
+
+        w_val = int(out_w.value)
+        h_val = int(out_h.value)
+        if rc == 1 and w_val > 0 and h_val > 0:
+            self._last_seq = int(out_seq.value)
+            im = Image.frombuffer("RGB", (w_val, h_val), self._buf, "raw", "BGRX", 0, 1).copy()
+            if (w_val, h_val) != (tw, th):
+                im = im.resize((tw, th), Image.Resampling.BILINEAR)
+            return im, True
+
+        return None, True
+
+    @staticmethod
+    def stop_global_stream():
+        lib = load_macos_sck_dylib()
+        if lib is not None:
+            try:
+                lib.lb_sck_stop()
+            except Exception:
+                pass
 
 
 class _Win32DibCapturer:
@@ -719,6 +1051,9 @@ class HostInputInjector:
     def __init__(self, write_clipboard_fn: Optional[Callable[[str], bool]] = None):
         self._write_clipboard_fn = write_clipboard_fn
         self._mac_cg = self._load_macos_quartz() if sys.platform == "darwin" else None
+        self._mac_pressed_btn: Optional[str] = None
+        self._mac_last_click: Tuple[float, int, int, int] = (0.0, -999, -999, 0)
+        self._mac_lock = threading.Lock()
 
     @staticmethod
     def _load_macos_quartz():
@@ -737,8 +1072,45 @@ class HostInputInjector:
                 ctypes.c_uint32,
             ]
             cg.CGEventCreateMouseEvent.restype = ctypes.c_void_p
+
+            cg.CGEventSetIntegerValueField.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_int64,
+            ]
+            cg.CGEventSetIntegerValueField.restype = None
+
+            # Non-variadic scroll wheel constructor (safe on both Apple Silicon arm64 & Intel x86_64!)
+            cg.CGEventCreateScrollWheelEvent2.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+            ]
+            cg.CGEventCreateScrollWheelEvent2.restype = ctypes.c_void_p
+
+            cg.CGEventCreateKeyboardEvent.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint16,
+                ctypes.c_bool,
+            ]
+            cg.CGEventCreateKeyboardEvent.restype = ctypes.c_void_p
+
+            cg.CGEventSetFlags.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+            cg.CGEventSetFlags.restype = None
+
+            cg.CGEventKeyboardSetUnicodeString.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_ulong,
+                ctypes.POINTER(ctypes.c_uint16),
+            ]
+            cg.CGEventKeyboardSetUnicodeString.restype = None
+
             cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
             cg.CGEventPost.restype = None
+
             cg.CFRelease.argtypes = [ctypes.c_void_p]
             cg.CFRelease.restype = None
             return (cg, CGPoint)
@@ -759,7 +1131,7 @@ class HostInputInjector:
         if sys.platform == "win32" and user32 is not None:
             self._win_mouse(action, sx, sy, btn, payload)
         elif sys.platform == "darwin" and self._mac_cg is not None:
-            self._mac_mouse(action, sx, sy, btn)
+            self._mac_mouse(action, sx, sy, btn, payload)
         elif sys.platform.startswith("linux"):
             self._linux_mouse(action, sx, sy, btn, payload)
 
@@ -816,33 +1188,84 @@ class HostInputInjector:
             arr[idx].u.mi = MOUSEINPUT(mx, my, mdata, flags, 0, 0)
         user32.SendInput(len(events), ctypes.byref(arr), ctypes.sizeof(INPUT))
 
-    def _mac_mouse(self, action: str, sx: int, sy: int, btn: str):
+    def _mac_mouse(self, action: str, sx: int, sy: int, btn: str, payload: Dict[str, Any]):
         cg, CGPoint = self._mac_cg
         pt = CGPoint(float(sx), float(sy))
-        # kCGEventMouseMoved=5, LeftDown=1, LeftUp=2, RightDown=3, RightUp=4
-        is_right = btn == "right"
-        down_t, up_t, btn_num = (3, 4, 1) if is_right else (1, 2, 0)
 
-        def _post(ev_type: int):
-            ev = cg.CGEventCreateMouseEvent(None, ev_type, pt, btn_num)
+        # Event types: LeftDown=1, LeftUp=2, RightDown=3, RightUp=4, Moved=5,
+        # LeftDragged=6, RightDragged=7, OtherDown=25, OtherUp=26, OtherDragged=27
+        if btn == "right":
+            down_t, up_t, btn_num = 3, 4, 1
+        elif btn == "middle":
+            down_t, up_t, btn_num = 25, 26, 2
+        else:
+            down_t, up_t, btn_num = 1, 2, 0
+
+        def _post(ev_type: int, b_num: int = btn_num, click_state: int = 0):
+            ev = cg.CGEventCreateMouseEvent(None, ev_type, pt, b_num)
             if ev:
+                if click_state > 0:
+                    # kCGMouseEventClickState == 1
+                    cg.CGEventSetIntegerValueField(ev, 1, int(click_state))
                 cg.CGEventPost(0, ev)
                 cg.CFRelease(ev)
 
-        if action == "move":
-            _post(5)
-        elif action == "down":
-            _post(down_t)
-        elif action == "up":
-            _post(up_t)
-        elif action == "click":
-            _post(down_t)
-            _post(up_t)
-        elif action == "dblclick":
-            _post(down_t)
-            _post(up_t)
-            _post(down_t)
-            _post(up_t)
+        with self._mac_lock:
+            if action == "move":
+                if self._mac_pressed_btn == "left":
+                    _post(6, 0)
+                elif self._mac_pressed_btn == "right":
+                    _post(7, 1)
+                elif self._mac_pressed_btn == "middle":
+                    _post(27, 2)
+                else:
+                    _post(5, 0)
+            elif action == "down":
+                now = time.monotonic()
+                last_ts, lx, ly, lcnt = self._mac_last_click
+                if (now - last_ts) < 0.45 and abs(sx - lx) <= 8 and abs(sy - ly) <= 8:
+                    cnt = (lcnt % 3) + 1
+                else:
+                    cnt = 1
+                self._mac_last_click = (now, sx, sy, cnt)
+                self._mac_pressed_btn = btn
+                _post(down_t, btn_num, cnt)
+            elif action == "up":
+                cnt = max(1, self._mac_last_click[3])
+                self._mac_pressed_btn = None
+                _post(up_t, btn_num, cnt)
+            elif action == "click":
+                now = time.monotonic()
+                last_ts, lx, ly, lcnt = self._mac_last_click
+                if (now - last_ts) < 0.45 and abs(sx - lx) <= 8 and abs(sy - ly) <= 8:
+                    cnt = (lcnt % 3) + 1
+                else:
+                    cnt = 1
+                self._mac_last_click = (now, sx, sy, cnt)
+                self._mac_pressed_btn = None
+                _post(5, 0)
+                _post(down_t, btn_num, cnt)
+                _post(up_t, btn_num, cnt)
+            elif action == "dblclick":
+                self._mac_pressed_btn = None
+                self._mac_last_click = (0.0, sx, sy, 0)
+                _post(5, 0)
+                _post(down_t, btn_num, 1)
+                _post(up_t, btn_num, 1)
+                _post(down_t, btn_num, 2)
+                _post(up_t, btn_num, 2)
+            elif action == "wheel":
+                dy = int(payload.get("dy", 0))
+                dx = int(payload.get("dx", 0))
+                _post(5, 0)
+                px_y = int(round(dy * 0.45))
+                px_x = int(round(dx * 0.45))
+                if px_y != 0 or px_x != 0:
+                    # units=0 (kCGScrollEventUnitPixel), wheelCount=2
+                    ev = cg.CGEventCreateScrollWheelEvent2(None, 0, 2, px_y, px_x, 0)
+                    if ev:
+                        cg.CGEventPost(0, ev)
+                        cg.CFRelease(ev)
 
     def _linux_mouse(self, action: str, sx: int, sy: int, btn: str, payload: Dict[str, Any]):
         btn_code = {"left": "1", "middle": "2", "right": "3"}.get(btn, "1")
@@ -870,6 +1293,9 @@ class HostInputInjector:
     # ---------------- Keyboard & Text & System Hotkeys ----------------
 
     def inject_key(self, payload: Dict[str, Any]):
+        if sys.platform == "darwin" and self._mac_cg is not None:
+            self._mac_key(payload)
+            return
         if sys.platform != "win32" or user32 is None:
             return
         action = str(payload.get("a") or "tap")
@@ -911,6 +1337,100 @@ class HostInputInjector:
 
         self._send_win_vk_sequence(seq)
 
+    def _mac_send_key_combo(self, vk: int, flags: int = 0, action: str = "tap"):
+        if self._mac_cg is None:
+            return
+        cg, _ = self._mac_cg
+        steps: List[bool] = []
+        if action == "down":
+            steps = [True]
+        elif action == "up":
+            steps = [False]
+        else:
+            steps = [True, False]
+
+        with self._mac_lock:
+            for is_down in steps:
+                ev = cg.CGEventCreateKeyboardEvent(None, int(vk) & 0xFFFF, bool(is_down))
+                if ev:
+                    cg.CGEventSetFlags(ev, int(flags) if is_down else 0)
+                    cg.CGEventPost(0, ev)
+                    cg.CFRelease(ev)
+
+    def _mac_key(self, payload: Dict[str, Any]):
+        action = str(payload.get("a") or "tap")
+        key_raw = str(payload.get("k") or "")
+        mods_set = {str(m).lower() for m in (payload.get("mods") or [])}
+        if not key_raw:
+            return
+
+        key_lower = key_raw.lower()
+        # Ignore standalone modifier keydowns; modifiers are attached as CGEventFlags on the chord
+        if key_lower in ("shift", "control", "ctrl", "alt", "option", "meta", "win", "os", "command"):
+            return
+
+        non_shift_mods = mods_set - {"shift"}
+        # Single printable character without Command/Ctrl/Alt -> type exact Unicode glyph directly!
+        if len(key_raw) == 1 and not non_shift_mods and key_raw not in (" ", "\t", "\r", "\n"):
+            if action in ("tap", "down"):
+                self._mac_unicode_text(key_raw)
+            return
+
+        vk = MAC_VK_MAP.get(key_lower)
+        if vk is None:
+            if len(key_raw) == 1 and action in ("tap", "down"):
+                self._mac_unicode_text(key_raw)
+            return
+
+        flags = 0
+        if "shift" in mods_set:
+            flags |= K_CG_EVENT_FLAG_SHIFT
+        if "alt" in mods_set or "option" in mods_set:
+            flags |= K_CG_EVENT_FLAG_ALTERNATE
+        if "meta" in mods_set or "command" in mods_set or "win" in mods_set:
+            flags |= K_CG_EVENT_FLAG_COMMAND
+        if "ctrl" in mods_set or "control" in mods_set:
+            # Ergonomic Windows->Mac bridge: Ctrl+C/V/X/Z/A/S/F/W/T/R without Shift triggers Command
+            if (
+                key_lower in MAC_CTRL_TO_CMD_KEYS
+                and "shift" not in mods_set
+                and "meta" not in mods_set
+            ):
+                flags |= K_CG_EVENT_FLAG_COMMAND
+            else:
+                flags |= K_CG_EVENT_FLAG_CONTROL
+
+        self._mac_send_key_combo(vk, flags=flags, action=action)
+
+    def _mac_unicode_text(self, text: str):
+        if not text or self._mac_cg is None:
+            return
+        cg, _ = self._mac_cg
+        # Split on newlines so Enter triggers actual Return key events
+        parts = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        for idx, segment in enumerate(parts):
+            if segment:
+                utf16_bytes = segment.encode("utf-16-le")
+                total_units = len(utf16_bytes) // 2
+                # Chunk into 16 UTF-16 code units per CGEvent (Apple Quartz limit is ~20 UniChars/event)
+                offset = 0
+                with self._mac_lock:
+                    while offset < total_units:
+                        chunk_len = min(16, total_units - offset)
+                        arr = (ctypes.c_uint16 * chunk_len).from_buffer_copy(
+                            utf16_bytes[offset * 2 : (offset + chunk_len) * 2]
+                        )
+                        for is_down in (True, False):
+                            ev = cg.CGEventCreateKeyboardEvent(None, 0, is_down)
+                            if ev:
+                                cg.CGEventSetFlags(ev, 0)
+                                cg.CGEventKeyboardSetUnicodeString(ev, chunk_len, arr)
+                                cg.CGEventPost(0, ev)
+                                cg.CFRelease(ev)
+                        offset += chunk_len
+            if idx < len(parts) - 1:
+                self._mac_send_key_combo(0x24, flags=0, action="tap")
+
     def inject_text(self, text: str, via_clipboard_paste: bool = False):
         if not text:
             return
@@ -922,6 +1442,10 @@ class HostInputInjector:
                     return
             except Exception:
                 pass
+
+        if sys.platform == "darwin" and self._mac_cg is not None:
+            self._mac_unicode_text(text)
+            return
 
         if sys.platform != "win32" or user32 is None:
             return
@@ -958,9 +1482,29 @@ class HostInputInjector:
             user32.SendInput(out_idx, ctypes.byref(arr), ctypes.sizeof(INPUT))
 
     def inject_hotkey(self, hotkey_id: str):
+        hid = (hotkey_id or "").lower()
+        if sys.platform == "darwin" and self._mac_cg is not None:
+            mac_combos: Dict[str, Tuple[int, int]] = {
+                "ctrl_c": (0x08, K_CG_EVENT_FLAG_COMMAND),
+                "ctrl_v": (0x09, K_CG_EVENT_FLAG_COMMAND),
+                "ctrl_x": (0x07, K_CG_EVENT_FLAG_COMMAND),
+                "ctrl_z": (0x06, K_CG_EVENT_FLAG_COMMAND),
+                "ctrl_a": (0x00, K_CG_EVENT_FLAG_COMMAND),
+                "alt_tab": (0x30, K_CG_EVENT_FLAG_COMMAND),
+                "win": (0x7E, K_CG_EVENT_FLAG_CONTROL),  # Mission Control (Ctrl + Up)
+                "win_d": (0x67, 0),  # Show Desktop (F11)
+                "task_mgr": (0x35, K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_ALTERNATE),  # Cmd+Opt+Esc
+                "alt_f4": (0x0C, K_CG_EVENT_FLAG_COMMAND),  # Cmd+Q
+                "lock": (0x0C, K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_CONTROL),  # Ctrl+Cmd+Q
+                "esc": (0x35, 0),
+            }
+            combo = mac_combos.get(hid)
+            if combo:
+                self._mac_send_key_combo(combo[0], flags=combo[1], action="tap")
+            return
+
         if sys.platform != "win32" or user32 is None:
             return
-        hid = (hotkey_id or "").lower()
         if hid == "lock":
             try:
                 user32.LockWorkStation()
@@ -1251,12 +1795,20 @@ class RemoteDesktopManager:
         rtc_ok = self.sidecar.is_available()
         all_mons = list_host_monitors()
         monitors = [m for m in all_mons if m["id"] >= 0] if rtc_ok else all_mons
+        sck_ok = sys.platform == "darwin" and load_macos_sck_dylib() is not None
+        engine_name = (
+            "rust-webrtc-h264"
+            if rtc_ok
+            else ("mac-sck-60fps" if sck_ok else "ws-dirty-jpeg")
+        )
         return {
             "enabled": enabled,
             "pin_required": bool(pin),
             "platform": sys.platform,
             "webrtc_available": rtc_ok,
-            "engine": "rust-webrtc-h264" if rtc_ok else "ws-dirty-jpeg",
+            "engine": engine_name,
+            "screen_permission": macos_has_screen_capture_access(),
+            "input_permission": macos_has_accessibility_access(),
             "monitors": monitors,
             "active_sessions": self.active_count,
         }
@@ -1389,6 +1941,7 @@ class RemoteDesktopManager:
 
         def _capture_loop():
             win_grabber = _Win32DibCapturer() if (sys.platform == "win32" and user32 and gdi32) else None
+            mac_grabber = _MacScreenCaptureKitGrabber() if sys.platform == "darwin" else None
             prev_sig: Optional[Tuple[int, int, int]] = None
             prev_full_im: Optional[Image.Image] = None
             last_push_time = 0.0
@@ -1406,6 +1959,9 @@ class RemoteDesktopManager:
                         "screen_w": active_mon["w"],
                         "screen_h": active_mon["h"],
                         "quality": session_cfg["quality"],
+                        "platform": sys.platform,
+                        "screen_permission": macos_has_screen_capture_access(),
+                        "input_permission": macos_has_accessibility_access(),
                     }
                 )
 
@@ -1431,9 +1987,9 @@ class RemoteDesktopManager:
                     preset = QUALITY_PRESETS.get(q_name, QUALITY_PRESETS["hd"])
                     frame_interval = 1.0 / float(target_fps)
 
-                    # Windowed flow control: allow up to 6 frames in flight so high-RTT WAN/5G links keep streaming smoothly
-                    if in_flight >= 6 and (now - last_push_time) < 0.45:
-                        stop_evt.wait(0.008)
+                    # Windowed flow control: allow up to 10 frames in flight so 60 FPS streams saturate LAN/WAN smoothly
+                    if in_flight >= 10 and (now - last_push_time) < 0.45:
+                        stop_evt.wait(0.004)
                         continue
 
                     active_mon = _resolve_active_monitor(local_mons, mon_id)
@@ -1444,7 +2000,7 @@ class RemoteDesktopManager:
                         tw = max(64, int(round(sw * scale)) & ~1)
                         th = max(64, int(round(sh * scale)) & ~1)
                     else:
-                        tw, th = sw, sh
+                        tw, th = sw & ~1, sh & ~1
 
                     need_keyframe = (
                         force_keyframe.is_set()
@@ -1457,12 +2013,18 @@ class RemoteDesktopManager:
                         prev_sig = None
 
                     pil_im: Optional[Image.Image] = None
+                    used_mac_sck = False
                     try:
                         if win_grabber is not None:
                             pil_im, prev_sig = win_grabber.grab_frame(
                                 active_mon["x"], active_mon["y"], sw, sh, tw, th, None if need_keyframe else prev_sig
                             )
-                        else:
+                        elif mac_grabber is not None and mac_grabber.available:
+                            cg_did = int(active_mon.get("cg_display_id") or 0)
+                            pil_im, used_mac_sck = mac_grabber.grab_frame(
+                                cg_did, tw, th, target_fps, need_keyframe
+                            )
+                        if not used_mac_sck and win_grabber is None:
                             raw = ImageGrab.grab(
                                 bbox=(
                                     active_mon["x"],
@@ -1471,7 +2033,7 @@ class RemoteDesktopManager:
                                     active_mon["y"] + sh,
                                 )
                             ).convert("RGB")
-                            if (tw, th) != (sw, sh):
+                            if raw.size != (tw, th):
                                 raw = raw.resize((tw, th), Image.Resampling.BILINEAR)
                             sig_val = zlib.adler32(raw.tobytes()[::256])
                             new_sig = (sig_val, 0, 0)
@@ -1479,7 +2041,7 @@ class RemoteDesktopManager:
                                 pil_im = raw
                                 prev_sig = new_sig
                     except Exception:
-                        stop_evt.wait(0.12)
+                        stop_evt.wait(0.10)
                         continue
 
                     if pil_im is not None:
@@ -1533,9 +2095,13 @@ class RemoteDesktopManager:
                             last_push_time = now
 
                     elapsed = time.perf_counter() - t_loop
-                    rem = frame_interval - elapsed
-                    if rem > 0.002:
-                        stop_evt.wait(rem)
+                    if used_mac_sck and pil_im is None:
+                        # Poll non-blocking SCK ring buffer with low jitter so new 60Hz VSync frames push immediately
+                        stop_evt.wait(0.003)
+                    else:
+                        rem = frame_interval - elapsed
+                        if rem > 0.002:
+                            stop_evt.wait(rem)
             except Exception:
                 pass
             finally:
@@ -1603,6 +2169,9 @@ class RemoteDesktopManager:
                             "screen_w": mon["w"],
                             "screen_h": mon["h"],
                             "quality": q_cur,
+                            "platform": sys.platform,
+                            "screen_permission": macos_has_screen_capture_access(),
+                            "input_permission": macos_has_accessibility_access(),
                         }
                     )
         except Exception:
@@ -1611,8 +2180,12 @@ class RemoteDesktopManager:
             stop_evt.set()
             ws.close()
             cap_thread.join(timeout=1.0)
+            no_more = False
             with self._sessions_lock:
                 self._active_sessions = max(0, self._active_sessions - 1)
+                no_more = self._active_sessions == 0
+            if no_more and sys.platform == "darwin":
+                _MacScreenCaptureKitGrabber.stop_global_stream()
 
 
 def compute_ws_accept_key(sec_ws_key: str) -> str:

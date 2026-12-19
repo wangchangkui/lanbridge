@@ -184,6 +184,41 @@ def build_macos(version: str, release_dir: str, dist_dir: str, build_dir: str):
     os.makedirs(build_dir, exist_ok=True)
     icns_path = _generate_macos_icns(build_dir)
 
+    sck_swift = os.path.join(ROOT_DIR, "mac_sck.swift")
+    sck_dylib = os.path.join(ROOT_DIR, "bin", "liblanbridge_sck.dylib")
+    if os.path.isfile(sck_swift):
+        os.makedirs(os.path.dirname(sck_dylib), exist_ok=True)
+        target_triple = f"{arch}-apple-macos12.3"
+        print(f"Compiling native macOS 60FPS ScreenCaptureKit engine ({target_triple})...")
+        subprocess.check_call(
+            [
+                "swiftc",
+                "-O",
+                "-swift-version",
+                "5",
+                "-emit-library",
+                "-target",
+                target_triple,
+                "-framework",
+                "ScreenCaptureKit",
+                "-framework",
+                "CoreMedia",
+                "-framework",
+                "CoreVideo",
+                "-framework",
+                "CoreGraphics",
+                "-framework",
+                "ApplicationServices",
+                "-framework",
+                "Foundation",
+                sck_swift,
+                "-o",
+                sck_dylib,
+            ],
+            cwd=ROOT_DIR,
+        )
+        subprocess.check_call(["codesign", "--force", "--sign", "-", sck_dylib])
+
     cmd = [
         sys.executable,
         "-m",
@@ -202,10 +237,14 @@ def build_macos(version: str, release_dir: str, dist_dir: str, build_dir: str):
         f"{os.path.join(ROOT_DIR, 'templates')}{os.pathsep}templates",
         "--add-data",
         f"{os.path.join(ROOT_DIR, 'static')}{os.pathsep}static",
+    ]
+    if os.path.isfile(sck_dylib):
+        cmd.extend(["--add-binary", f"{sck_dylib}{os.pathsep}bin"])
+    cmd.extend([
         "--collect-data",
         "certifi",
         os.path.join(ROOT_DIR, "launcher.py"),
-    ]
+    ])
     print(f"Running PyInstaller (macOS {arch}):", " ".join(cmd))
     subprocess.check_call(cmd, cwd=ROOT_DIR)
 
@@ -404,7 +443,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Build standalone Windows / macOS (.dmg) / Linux release for LanBridge"
     )
-    parser.add_argument("--version", default="v1.9.4", help="Release version tag, e.g. v1.9.4")
+    parser.add_argument("--version", default="v1.9.5", help="Release version tag, e.g. v1.9.5")
     args = parser.parse_args()
     version = args.version.strip()
     _stamp_version_file(version)
