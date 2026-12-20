@@ -2623,6 +2623,8 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
 
 /* Live AI operation history stays at the bottom of the mobile command bar. */
 .ai-operation-log {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   flex: none;
   width: 100%;
   max-width: 860px;
@@ -2644,6 +2646,7 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
   background: transparent;
   font-size: 13px;
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .ai-operation-log-list[hidden] {
@@ -2729,6 +2732,115 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
 .ai-operation-log-entry[data-kind="completed"] { color: #86EFAC; }
 .ai-operation-log-entry[data-kind="error"] { color: #FCA5A5; }
 .ai-operation-log-entry:is([data-kind="retry"], [data-kind="stopped"]) { color: #FCD34D; }
+
+.ai-model-head,
+.ai-model-list { border-left: 1px solid var(--stage-border); }
+.ai-model-head span + span { margin-left: auto; color: #7DD3FC; font-size: 12px; font-weight: 400; }
+.ai-model-head:disabled { opacity: 1; color: #94A3B8; }
+.ai-model-head:disabled :is(span + span, svg) { visibility: hidden; }
+.ai-model-list { list-style: none; }
+.ai-model-list:empty::before { content: "等待模型返回操作指令"; }
+.ai-model-list button {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 3ch minmax(0, 1fr);
+  gap: 2px 8px;
+  padding: 6px 0;
+  text-align: left;
+  line-height: 1.45;
+  color: #E2E8F0;
+  font-size: 13px;
+}
+.ai-model-list button:active { background: #38BDF819; }
+.ai-model-preview {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.ai-model-tag {
+  grid-column: 2;
+  font: 11px/1.5 var(--font-mono);
+  color: #7DD3FC;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.ai-model-dialog {
+  width: min(620px, calc(100vw - 20px));
+  max-width: none;
+  height: min(76vh, 650px);
+  height: min(76dvh, 650px);
+  padding: 0;
+  background: #0F172A;
+  color: #E2E8F0;
+  border: 1px solid #334155;
+  border-radius: 16px;
+  box-shadow: 0 20px 64px #02061788;
+  overflow: hidden;
+}
+.ai-model-dialog[open] { display: flex; flex-direction: column; }
+.ai-model-dialog::backdrop { background: #02061796; }
+.ai-model-dialog header, .ai-model-dialog nav {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+}
+.ai-model-dialog header strong { margin-right: auto; padding-left: 5px; }
+.ai-model-dialog nav { border-bottom: 1px solid #334155; padding-top: 0; }
+.ai-model-dialog button, .ai-model-dialog select {
+  min-height: 36px;
+  padding: 0 8px;
+  font-size: 13px;
+  color: #BAE6FD;
+  border-radius: 8px;
+  white-space: nowrap;
+}
+.ai-model-dialog select { flex: 1; min-width: 0; color: #F8FAFC; background: #1E293B; border: 1px solid #475569; }
+.ai-model-dialog button[aria-pressed="true"] { color: #7DD3FC; background: #0EA5E922; }
+#aiModelStop { color: #FCA5A5; }
+.ai-model-body {
+  flex: 1;
+  min-height: 0;
+  padding: 12px 16px 20px;
+  font-size: 14px;
+  line-height: 1.55;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.ai-model-body h4 { margin: 12px 0 3px; color: #7DD3FC; font-size: 12px; font-weight: 500; }
+.ai-model-body p { white-space: pre-wrap; margin: 0; }
+.ai-model-body .ai-model-meta { font-size: 12px; color: #94A3B8; }
+.ai-model-body pre {
+  padding: 10px;
+  margin: 6px 0;
+  border-radius: 8px;
+  background: #020617A8;
+  font: 12px/1.6 var(--font-mono);
+  white-space: pre-wrap;
+}
+@media (max-width: 740px) {
+  .ai-operation-log-head { gap: 4px; padding: 0 8px; font-size: 12px; }
+  .ai-operation-log-count { margin-left: auto; font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+  .ai-operation-log-toggle, .ai-operation-log-entry time { display: none; }
+  .ai-operation-log-list { padding-inline: 7px; }
+  .ai-operation-log-entry, .ai-model-list button {
+    grid-template-columns: 2.7ch minmax(0, 1fr);
+    column-gap: 4px;
+    font-size: 12px;
+  }
+  .ai-operation-log-step { font-size: 11px; line-height: 17px; }
+}
+@media (max-width: 370px) {
+  .ai-model-dialog button, .ai-model-dialog select { padding-inline: 4px; font-size: 12px; }
+  .ai-operation-log-dot { display: none; }
+}
 
 @media (max-height: 500px) {
   .ai-operation-log-list { height: 54px; height: clamp(40px, 14dvh, 64px); }

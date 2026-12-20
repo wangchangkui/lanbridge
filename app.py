@@ -358,7 +358,11 @@ def create_app(port: int = 8787, start_watcher: bool = True):
     def api_ai_status():
         if not _verify_ai_access():
             return jsonify({"ok": False, "error": "未授权"}), 403
-        return jsonify({"ok": True, "task": ai_mgr.get_status()})
+        snapshot = ai_mgr.get_status(model_task=request.args.get("model_task", ""),
+                                     model_after=request.args.get("model_after", 0, type=int))
+        response = jsonify({"ok": True, "task": snapshot})
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.route("/api/ai/capabilities", methods=["GET"])
     def api_ai_capabilities():

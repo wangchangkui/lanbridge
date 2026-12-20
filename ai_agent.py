@@ -25,6 +25,7 @@ from agent_context import MAX_IMAGE_SIDE, TaskMemory, detail_frame, full_frame, 
 from agent_skills import CLICK_ACTIONS, ClickHistory, TaskSkills, observation_prompt
 from control_tree import comparable_controls
 from desktop_context import app_key, focus_window, foreground_matches, observe_desktop, read_desktop
+from model_trace import model_entry
 
 from net_utils import get_lan_addresses
 from remote_control import (
@@ -491,7 +492,7 @@ def _build_system_prompt(os_name: str, img_w: int, img_h: int, coord_mode: str, 
         '  "observation": "当前画面中上一步的实际结果或发现，无法核实时写未确认，勿记录隐私或推理过程",\n'
         '  "finding": "可选，仅记录后面会用到的已核实信息，禁止记录口令、验证码和隐私",\n'
         '  "expected": "动作执行后应看到的可验证变化",\n'
-        '  "thought": "简短一句话说明当前观察与下一步意图（不超过35字）",\n'
+        '  "thought": "给用户看的本步操作意图，简述目标和选择依据，35字内，不写推理过程、输入内容或隐私",\n'
         '  "action": "click | double_click | right_click | move | drag | scroll | inspect | recall | find_control | type | hotkey | open_url | focus_window | open_app | wait | ask_confirm | done | fail",\n'
         '  "window_id": "本次后台列表中的编号",\n'
         '  "x": 500,\n'
@@ -544,7 +545,7 @@ wait()
 finished(content='xxx')
 
 ## Note
-- Use Chinese in `Thought` part.
+- In Thought, give only a short public Chinese action summary. Omit private reasoning and input text.
 """
 
 
@@ -769,6 +770,7 @@ class ComputerUseAgentManager:
             "summary": "",
             "error": "",
             "steps_log": [],
+            "model_log": [],
             "updated_at": time.time(),
         }
 
@@ -1140,10 +1142,15 @@ class ComputerUseAgentManager:
 
     # ---------------- Task Lifecycle & Telemetry ----------------
 
-    def get_status(self) -> Dict[str, Any]:
+    def get_status(self, *, model_task="", model_after=0) -> Dict[str, Any]:
         with self._lock:
             snap = dict(self._task_state)
             snap["steps_log"] = list(self._task_state.get("steps_log") or [])
+            # Entries are append-only. Phones only need the new decisions since the last poll.
+            entries = self._task_state["model_log"]
+            start = model_after if model_task == snap["task_id"] and 0 <= model_after <= len(entries) else 0
+            snap["model_from"] = start
+            snap["model_log"] = entries[start:]
             return snap
 
     def open_ai_browser(self):
@@ -1224,6 +1231,21 @@ class ComputerUseAgentManager:
             self._task_state["updated_at"] = time.time()
         self._notify_task()
 
+    def _record_model_output(self, step, parsed, desktop, started, image_size, mon, coord_mode, points, private):
+        source = "无可用控件"
+        if self.ui_executor.browser.active:
+            source = "Playwright"
+        elif desktop.controls:
+            source = "Windows UIA" if sys.platform == "win32" else "macOS 辅助功能"
+        entry = model_entry(step, parsed, desktop, source, round((time.monotonic() - started) * 1000),
+                            image_size, mon, coord_mode, points, private)
+        with self._lock:
+            if self._stop_evt.is_set():
+                raise _TaskStopped()
+            self._task_state["model_log"].append(entry)
+            self._task_state["updated_at"] = time.time()
+        self._notify_task()
+
     def stop_task(self, reason: str = "已手动停止并接管控制权") -> Dict[str, Any]:
         with self._lock:
             if self._task_state.get("state") not in ("thinking", "aiming", "acting", "waiting_confirm", "transcribing"):
@@ -1298,6 +1320,7 @@ class ComputerUseAgentManager:
                 "summary": "",
                 "error": "",
                 "steps_log": [],
+                "model_log": [],
                 "updated_at": time.time(),
             }
             snap = self.get_status()
@@ -1351,7 +1374,7 @@ class ComputerUseAgentManager:
             raw = _open_http_request(req, timeout=45.0)
             resp = json.loads(raw.decode("utf-8"))
             parts = (((resp.get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
-            return "\n".join(str(p.get("text") or "") for p in parts if p.get("text")).strip()
+            return "\n".join(str(p["text"]) for p in parts if p.get("text") and not p.get("thought")).strip()
 
         if proto == "anthropic":
             url = f"{base_url}/messages"
@@ -1425,7 +1448,8 @@ class ComputerUseAgentManager:
         msg = ((resp.get("choices") or [{}])[0]).get("message") or {}
         content = msg.get("content")
         if isinstance(content, list):
-            text_out = "\n".join(str(c.get("text") or "") for c in content if isinstance(c, dict)).strip()
+            text_out = "\n".join(str(c.get("text") or "") for c in content if isinstance(c, dict)
+                                 and c.get("type") in (None, "text", "output_text")).strip()
         else:
             text_out = str(content or "").strip()
         # A truncated reasoning block may contain hypothetical actions. Never execute it.
@@ -1690,6 +1714,7 @@ class ComputerUseAgentManager:
                         "涉及实际操作时必须核实执行结果。仅在仍缺信息或操作时根据最新全屏截图决定下一步。"
                     )
                     try:
+                        model_started = time.monotonic()
                         raw_reply = self._call_vision_model(prof, sys_prompt, user_prompt, jpeg_bytes)
                         break
                     except RuntimeError as exc:
@@ -1707,6 +1732,8 @@ class ComputerUseAgentManager:
                 try:
                     parsed = _parse_agent_response(raw_reply)
                 except ValueError as ve:
+                    self._record_model_output(step_idx, {}, desktop, model_started, (img_w, img_h),
+                                              mon, coord_mode, ((None, None), None), memory.private)
                     if format_retries < 2:
                         format_retries += 1
                         self._append_step_log(step_idx, "模型指令格式有误，正在重试", kind="retry")
@@ -1717,6 +1744,13 @@ class ComputerUseAgentManager:
                     raise
                 act = str(parsed.get("action") or "").strip().lower()
                 thought = str(parsed.get("thought") or "").strip()[:140]
+                uses_ref = act in (*CLICK_ACTIONS, "type") and bool(parsed.get("ref"))
+                try:
+                    points = ((None, None), None) if uses_ref else _action_points(parsed, img_w, img_h, coord_mode)
+                except (TypeError, ValueError, OverflowError):
+                    points = None
+                self._record_model_output(step_idx, parsed, desktop, model_started, (img_w, img_h),
+                                          mon, coord_mode, points, memory.private)
 
                 # Model latency can span a foreground switch. Never replay stale input.
                 if act not in ("fail", "wait") and not foreground_matches(desktop.front):
@@ -1726,7 +1760,7 @@ class ComputerUseAgentManager:
                     memory.record(msg)
                     continue
 
-                if act in (*CLICK_ACTIONS, "type") and parsed.get("ref"):
+                if uses_ref:
                     selected = next((c for c in desktop.controls if c.get("ref") == parsed["ref"]), None)
                     if selected is None:
                         if format_retries >= 2:
@@ -1742,9 +1776,7 @@ class ComputerUseAgentManager:
                     parsed.pop("x", None)
                     parsed.pop("y", None)
 
-                try:
-                    (nx, ny), drag_end = _action_points(parsed, img_w, img_h, coord_mode)
-                except (TypeError, ValueError, OverflowError):
+                if points is None:
                     if format_retries >= 2:
                         raise ValueError("模型多次返回无效坐标，已停止以免误点")
                     format_retries += 1
@@ -1753,6 +1785,7 @@ class ComputerUseAgentManager:
                     memory.record(msg)
                     continue
 
+                (nx, ny), drag_end = points
                 memory.evidence(parsed)
                 if act in ("recall", "inspect", "find_control"):
                     approved_draft = None

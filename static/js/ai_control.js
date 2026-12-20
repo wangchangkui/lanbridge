@@ -9,6 +9,8 @@
   const aiState = {
     aiMode: false,
     task: null,
+    modelIndex: 0,
+    followModel: true,
     topPillOverride: null,
     lastErrorToastKey: "",
     lastSubmittedPrompt: "",
@@ -86,6 +88,9 @@
     dom.aiOperationLogCount = qs("aiOperationLogCount");
     dom.aiOperationLogToggle = qs("aiOperationLogToggle");
     dom.aiOperationLogToggleLabel = qs("aiOperationLogToggleLabel");
+    for (const name of ["LogList", "Open", "Dialog", "Body", "Stop", "Close", "Prev", "Next", "Step", "Latest"]) {
+      dom["aiModel" + name] = qs("aiModel" + name);
+    }
 
     // Viewport Overlays
     dom.aiTargetReticle = qs("aiTargetReticle");
@@ -156,6 +161,7 @@
     const isAi = Boolean(enableAi);
     const persist = !opts || opts.persist !== false;
     aiState.aiMode = isAi;
+    if (!isAi && dom.aiModelDialog?.open) dom.aiModelDialog.close();
 
     if (persist) {
       try {
@@ -185,6 +191,7 @@
       // A status update may already have arrived while the drawer was hidden.
       const list = dom.aiOperationLogList;
       if (list) list.scrollTop = list.scrollHeight;
+      if (dom.aiModelLogList) dom.aiModelLogList.scrollTop = dom.aiModelLogList.scrollHeight;
       if (window.LanBridgeRemote?.isConnected()) onRemoteConnected();
       if (window.LanBridgeRemote && typeof window.LanBridgeRemote.closeManualDrawers === "function") {
         window.LanBridgeRemote.closeManualDrawers();
@@ -627,7 +634,11 @@
     }
     fetchingTask = true;
     try {
-      const res = await aiFetchJson("/api/ai/status");
+      const task = aiState.task;
+      const query = task?.task_id ? "?" + new URLSearchParams({
+        model_task: task.task_id, model_after: String(task.model_log?.length || 0),
+      }) : "";
+      const res = await aiFetchJson("/api/ai/status" + query);
       if (res.task && window.LanBridgeRemote.isConnected()) onTaskEvent(res.task);
     } catch (_) {
       // Polling and the next connection event retry a missed update.
@@ -720,13 +731,135 @@
     if (follow) list.scrollTop = list.scrollHeight;
   }
 
+  function modelText(tag, text, className) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    node.textContent = text;
+    return node;
+  }
+
+  function modelTiming(entry) {
+    return (entry.elapsed_ms / 1000).toFixed(1) + " 秒";
+  }
+
+  function renderModelDetail() {
+    const task = aiState.task;
+    const log = task?.model_log || [];
+    if (!dom.aiModelDialog.open || !log.length) return;
+    if (aiState.followModel) aiState.modelIndex = log.length - 1;
+    const index = aiState.modelIndex;
+    const entry = log[index];
+    if (!entry) return;
+    const out = entry.output;
+    const body = dom.aiModelBody;
+    const sameStep = Number(body.dataset.step) === entry.step;
+    const scroll = sameStep ? body.scrollTop : 0;
+    dom.aiModelStep.value = String(index);
+    dom.aiModelPrev.disabled = index === 0;
+    dom.aiModelNext.disabled = index === log.length - 1;
+    dom.aiModelLatest.setAttribute("aria-pressed", String(aiState.followModel));
+    dom.aiModelStop.hidden = !ACTIVE_STATES.has(task.state);
+    const result = (task.steps_log || []).filter(row => row.step === entry.step);
+    const current = entry.step === task.step && ACTIVE_STATES.has(task.state);
+    const feedback = result.map(row => row.action);
+    if (current && !result.some(row => row.kind === "action")) feedback.push(stateLabels[task.state]);
+    const resultText = feedback.join("\n") || "未记录执行结果";
+    const nextObservation = log[index + 1]?.output.observation || "";
+    // Polling should not lose text selection or scroll position on earlier steps.
+    if (sameStep && body.dataset.feedback === resultText && body.dataset.next === nextObservation) return;
+    body.dataset.step = String(entry.step);
+    body.dataset.feedback = resultText;
+    body.dataset.next = nextObservation;
+    body.replaceChildren();
+    function field(name, value, tag = "p") {
+      if (value) body.append(modelText("h4", name), modelText(tag, value));
+    }
+    body.append(modelText("p", [task.model, modelTiming(entry), entry.source,
+      entry.control_count + " 个控件"].filter(Boolean).join(" · "), "ai-model-meta"));
+    field("模型观察", out.observation);
+    field("操作意图", out.thought || out.notice || out.summary || entry.error || "模型未提供本步说明");
+    field("计划", Array.isArray(out.plan) ? out.plan.join(" → ") : out.plan);
+    field("预期结果", out.expected);
+    if (entry.control) {
+      const c = entry.control;
+      const checked = typeof c.checked === "boolean" ? (c.checked ? "已选中" : "未选中") : "";
+      field("编号对应的控件", [out.ref, c.role, c.target, c.scope, checked].filter(Boolean).join(" · "));
+    }
+    if (entry.points) {
+      const units = {norm_1000: "0–1000", norm_1: "0–1", pixel: "截图像素"};
+      const info = entry.points.map(p => p.percent.join("% × ") + "% → (" + p.pixel.join(", ") + ")");
+      field("坐标换算", "模型截图 " + entry.image.join("×") + " · " + (units[entry.coord_mode] || entry.coord_mode) +
+        "\n桌面 " + entry.screen.join("×") + " · 预计像素\n" + info.join("\n"));
+    }
+    if (entry.error && out.action) field("定位提示", entry.error);
+    field("电脑执行记录", resultText);
+    field("下一步模型观察", nextObservation);
+    if (out.action) field("模型指令 · 已脱敏", JSON.stringify(out, null, 2), "pre");
+    body.scrollTop = scroll;
+  }
+
+  function showModel(index, follow = false) {
+    const log = aiState.task?.model_log || [];
+    if (!log.length) return;
+    aiState.modelIndex = Math.max(0, Math.min(index, log.length - 1));
+    aiState.followModel = follow;
+    if (!dom.aiModelDialog.open) {
+      dom.aiModelDialog.showModal();
+      dom.aiModelBody.dataset.step = "";
+    }
+    renderModelDetail();
+  }
+
+  function renderModelLog(snap, reset) {
+    const list = dom.aiModelLogList;
+    if (!list) return;
+    const log = snap.model_log || [];
+    const follow = reset || list.scrollHeight - list.clientHeight - list.scrollTop <= 4;
+    if (reset) {
+      list.replaceChildren();
+      dom.aiModelStep.replaceChildren();
+      if (dom.aiModelDialog.open) dom.aiModelDialog.close();
+      dom.aiModelBody.replaceChildren();
+      dom.aiModelBody.removeAttribute("data-feedback");
+      dom.aiModelBody.removeAttribute("data-next");
+      dom.aiModelBody.removeAttribute("data-step");
+    }
+    dom.aiModelOpen.disabled = !log.length;
+    for (let i = list.childElementCount; i < log.length; i++) {
+      const entry = log[i];
+      const out = entry.output;
+      const row = document.createElement("li");
+      const button = document.createElement("button");
+      button.type = "button";
+      button.setAttribute("aria-haspopup", "dialog");
+      const summary = out.thought || out.observation || out.summary || entry.error || out.notice || "未提供操作意图";
+      const tag = [out.action, out.ref, modelTiming(entry)].filter(Boolean).join(" · ");
+      button.append(modelText("span", String(entry.step), "ai-operation-log-step"),
+        modelText("span", summary, "ai-model-preview"), modelText("span", tag, "ai-model-tag"));
+      button.addEventListener("click", () => showModel(i));
+      row.append(button);
+      list.append(row);
+      dom.aiModelStep.add(new Option("第 " + entry.step + " 步", String(i)));
+    }
+    if (follow) list.scrollTop = list.scrollHeight;
+    renderModelDetail();
+  }
+
   function onTaskEvent(snap) {
     if (!snap || (aiState.task?.updated_at && snap.updated_at <= aiState.task.updated_at)) return;
+    const prior = aiState.task;
+    const reset = prior?.task_id !== snap.task_id;
+    if (snap.model_from) {
+      if (reset || snap.model_from > (prior.model_log?.length || 0)) return;
+      snap.model_log = prior.model_log.slice(0, snap.model_from).concat(snap.model_log);
+    }
     aiState.task = snap;
     const st = snap.state || "idle";
     const running = ACTIVE_STATES.has(st);
     ensureTaskPoll(running);
     renderOperationLog(snap);
+    if (st === "waiting_confirm" && prior?.state !== st && dom.aiModelDialog?.open) dom.aiModelDialog.close();
+    renderModelLog(snap, reset);
 
     if (aiState.hudHideTimer) {
       clearTimeout(aiState.hudHideTimer);
@@ -855,6 +988,16 @@
   // ==================== Event Wiring ====================
 
   function bindEvents() {
+    dom.aiModelOpen.addEventListener("click", () => showModel(0, true));
+    dom.aiModelPrev.addEventListener("click", () => showModel(aiState.modelIndex - 1));
+    dom.aiModelNext.addEventListener("click", () => showModel(aiState.modelIndex + 1));
+    dom.aiModelStep.addEventListener("change", () => showModel(Number(dom.aiModelStep.value)));
+    dom.aiModelLatest.addEventListener("click", () => showModel(aiState.modelIndex, !aiState.followModel));
+    dom.aiModelClose.addEventListener("click", () => dom.aiModelDialog.close());
+    dom.aiModelStop.addEventListener("click", () => {
+      dom.aiModelDialog.close();
+      stopAiTask("已从模型输出面板停止任务");
+    });
     if (dom.aiOpenBrowser) dom.aiOpenBrowser.addEventListener("click", openAiBrowser);
     if (dom.ctrlModeManualBtn) {
       dom.ctrlModeManualBtn.addEventListener("click", () => setControlMode(false));
@@ -924,8 +1067,10 @@
       dom.aiOperationLogToggle.addEventListener("click", () => {
         const collapsed = dom.aiOperationLogList.hidden;
         dom.aiOperationLogList.hidden = !collapsed;
+        dom.aiModelLogList.hidden = !collapsed;
         dom.aiOperationLogToggleLabel.textContent = collapsed ? "收起" : "展开";
         if (collapsed) dom.aiOperationLogList.scrollTop = dom.aiOperationLogList.scrollHeight;
+        if (collapsed) dom.aiModelLogList.scrollTop = dom.aiModelLogList.scrollHeight;
         dom.aiOperationLogToggle.setAttribute("aria-expanded", collapsed ? "true" : "false");
       });
     }
@@ -943,8 +1088,8 @@
     if (!dom.remoteAiDrawer) return;
     bindEvents();
     renderOperationLog({state: "idle", task_id: ""});
-    if (window.ResizeObserver && dom.aiOperationLogList) {
-      const list = dom.aiOperationLogList;
+    for (const list of [dom.aiOperationLogList, dom.aiModelLogList]) {
+      if (!window.ResizeObserver || !list) continue;
       let oldHeight = 0;
       new ResizeObserver(() => {
         if (!list.clientHeight) return;

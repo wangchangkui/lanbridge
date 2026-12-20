@@ -433,3 +433,77 @@ class AgentTaskTests(unittest.TestCase):
         self.assertTrue(self.bus.publish.called)
         for call in self.bus.publish.call_args_list:
             self.assertEqual(call.args, ("ai_task_update", {}))
+
+    def test_public_trace_preserves_proposal_separately_from_selected_control(self):
+        front = Window(1, 2, "Orders")
+        item = dict(ref="w8-4", role="checkbox", target="Select", scope="Part B", checked=False)
+        self.observe_desktop.return_value = Desktop(front, controls=[item])
+        self.manager.ui_executor.execute = Mock(return_value=UIActionResult(True, "windows-uia", "Select"))
+        task = self.run_task([
+            {"action": "click", "thought": "选择第二行", "observation": "两行同名",
+             "plan": ["查找", "选择"], "expected": "第二项已勾选", "ref": "w8-4", "checked": True,
+             "x": 123, "y": 456, "reasoning_content": "provider-private"},
+            {"action": "done", "observation": "第二项已勾选"},
+        ])
+        entry = task["model_log"][0]
+        self.assertEqual(entry["step"], 1)
+        self.assertEqual(entry["output"]["x"], 123)
+        self.assertNotIn("points", entry)
+        self.assertNotIn("target", entry["output"])
+        self.assertEqual(entry["output"]["thought"], "选择第二行")
+        self.assertEqual(entry["control"]["scope"], "Part B")
+        self.assertFalse(entry["control"]["checked"])
+        self.assertTrue(entry["output"]["checked"])
+        self.assertNotIn("provider-private", str(task))
+        self.assertIn("windows-uia", task["steps_log"][1]["action"])
+
+    def test_coordinate_trace_matches_injector_and_rejects_non_finite_json(self):
+        self.uia.ControlFromPoint.return_value = None
+        task = self.run_task([
+            {"action": "click", "x": 250, "y": 700, "coord_mode": "norm_1000"},
+            {"action": "click", "x": float("nan"), "y": 1},
+            {"action": "done"},
+        ])
+        first, invalid, done = task["model_log"]
+        self.assertEqual(first["points"][0]["pixel"], (25, 70))
+        self.assertEqual(first["points"][0]["percent"], [25, 70])
+        self.assertEqual(first["coord_mode"], "norm_1000")
+        self.assertIn("error", invalid)
+        self.assertNotIn("points", invalid)
+        json.dumps(task, allow_nan=False)
+
+    def test_trace_incremental_fetch_and_task_reset(self):
+        task = self.run_task([{"action": "wait"}] * 35 + [{"action": "done"}])
+        self.assertEqual(len(task["model_log"]), 36)
+        delta = self.manager.get_status(model_task=task["task_id"], model_after=34)
+        self.assertEqual(delta["model_from"], 34)
+        self.assertEqual([entry["step"] for entry in delta["model_log"]], [35, 36])
+        self.assertFalse(self.manager.get_status(model_task=task["task_id"], model_after=36)["model_log"])
+        self.run_task([{"action": "done"}])
+        reset = self.manager.get_status(model_task=task["task_id"], model_after=1)
+        self.assertEqual(reset["model_from"], 0)
+        self.assertEqual(len(reset["model_log"]), 1)
+
+    def test_trace_does_not_log_input_passwords_hidden_reasoning_or_unparsed_messages(self):
+        task = self.run_task([
+            '<think>hidden-data</think>{"action":"type","text":"typed-data","thought":"输入 typed-data",'
+            '"observation":"验证码 123456", "expected":"API_KEY=sample-key"}',
+            'partial-output',
+            {"action": "done"},
+        ])
+        self.assertEqual(len(task["model_log"]), 3)
+        self.assertIn("error", task["model_log"][1])
+        for value in ("typed-data", "hidden-data", "123456", "sample-key", "partial-output"):
+            self.assertNotIn(value, str(task["model_log"]))
+        self.observe_desktop.return_value = Desktop(focus="密码框")
+        task = self.run_task([{"action": "wait", "thought": "secret-detail"}, {"action": "done"}])
+        self.assertNotIn("secret-detail", str(task["model_log"]))
+        self.assertIn("密码框", task["model_log"][0]["output"]["notice"])
+
+    def test_only_public_message_blocks_can_reach_the_action_parser(self):
+        profile = dict(self.config["profiles"][0], protocol="openai_chat")
+        response = {"choices": [{"message": {"content": [
+            {"type": "reasoning", "text": "private"}, {"type": "text", "text": "visible"}]}}]}
+        with patch("ai_agent._open_http_request", return_value=json.dumps(response).encode()):
+            self.assertEqual(ComputerUseAgentManager._call_vision_model(
+                self.manager, profile, "sys", "task", b"image"), "visible")

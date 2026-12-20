@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>LanBridge · 局域网剪贴板、传文件与 AI 远程桌面</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=33">
+  <link rel="stylesheet" href="/static/css/style.css?v=34">
 </head>
 <body>
   <!-- Top Utility Bar -->
@@ -510,8 +510,8 @@
           <span id="aiBackendStatus" class="ai-backend-status" role="status" aria-live="polite">正在检测操控能力…</span>
           <button id="aiOpenBrowser" type="button" class="ai-browser-btn" hidden>打开 AI 浏览器</button>
         </div>
-        <section id="aiOperationLog" class="ai-operation-log" aria-label="当前 AI 操作记录">
-          <button id="aiOperationLogToggle" type="button" class="ai-operation-log-head" aria-expanded="true" aria-controls="aiOperationLogList">
+        <section id="aiOperationLog" class="ai-operation-log" aria-label="AI 操作与模型输出">
+          <button id="aiOperationLogToggle" type="button" class="ai-operation-log-head" aria-expanded="true" aria-controls="aiOperationLogList aiModelLogList">
             <span class="ai-operation-log-dot" aria-hidden="true"></span>
             <span>操作记录</span>
             <span id="aiOperationLogCount" class="ai-operation-log-count">等待指令</span>
@@ -520,8 +520,29 @@
               <path d="m6 9 6 6 6-6"/>
             </svg>
           </button>
+          <button id="aiModelOpen" class="ai-operation-log-head ai-model-head" type="button" aria-haspopup="dialog" disabled>
+            <span>模型输出</span><span>查看详情</span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M7 17 17 7M7 7h10v10" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
           <ol id="aiOperationLogList" class="ai-operation-log-list" role="log" aria-label="AI 操作步骤" aria-live="polite" tabindex="0"></ol>
+          <ol id="aiModelLogList" class="ai-operation-log-list ai-model-list" aria-label="模型逐步输出" tabindex="0"></ol>
         </section>
+        <dialog id="aiModelDialog" class="ai-model-dialog" aria-labelledby="aiModelTitle">
+          <header>
+            <strong id="aiModelTitle">模型输出</strong>
+            <button id="aiModelStop" type="button" hidden>停止任务</button>
+            <button id="aiModelClose" type="button" aria-label="关闭模型输出">关闭</button>
+          </header>
+          <nav aria-label="选择模型输出步骤">
+            <button id="aiModelPrev" type="button">上一步</button>
+            <select id="aiModelStep" aria-label="选择步骤"></select>
+            <button id="aiModelNext" type="button">下一步</button>
+            <button id="aiModelLatest" type="button" aria-pressed="true">跟随最新</button>
+          </nav>
+          <div id="aiModelBody" class="ai-model-body" tabindex="0"></div>
+        </dialog>
       </div>
 
       <!-- Slide-Up Text & Special Key Input Drawer (Chinese IME & Mobile Soft Keyboard Friendly) -->
@@ -654,6 +675,6 @@
   <script src="/static/js/qrcode.js?v=29"></script>
   <script src="/static/js/app.js?v=30"></script>
   <script src="/static/js/remote.js?v=30"></script>
-  <script src="/static/js/ai_control.js?v=33"></script>
+  <script src="/static/js/ai_control.js?v=34"></script>
 </body>
 </html>
