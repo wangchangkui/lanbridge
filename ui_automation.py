@@ -1,0 +1,464 @@
+"""Hybrid semantic UI execution for the Computer Use agent.
+
+The vision loop still provides a useful coordinate fallback, but this module tries
+to execute actions through a real UI surface first:
+
+* Browser DOM through a Chrome/Edge DevTools Protocol endpoint.
+* Windows UI Automation through the optional ``uiautomation`` package.
+* macOS Accessibility through the optional PyObjC Accessibility APIs.
+
+All backends are deliberately best-effort.  A missing permission, dependency or
+debugging endpoint simply returns ``handled=False`` so the existing native mouse
+and keyboard injector can execute the action.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+
+@dataclass
+class UIActionResult:
+    handled: bool
+    backend: str = ""
+    detail: str = ""
+
+
+def _text(value: Any) -> str:
+    return str(value or "").strip()
+
+
+def _semantic_requested(payload: Dict[str, Any]) -> bool:
+    return any(
+        _text(payload.get(key))
+        for key in ("selector", "target", "name", "role", "automation_id", "test_id")
+    )
+
+
+def _screen_point(mon: Dict[str, Any], nx: Optional[float], ny: Optional[float]) -> Optional[Tuple[float, float]]:
+    if nx is None or ny is None:
+        return None
+    try:
+        return (
+            float(mon.get("x", 0)) + float(nx) * max(1, int(mon.get("w", 1)) - 1),
+            float(mon.get("y", 0)) + float(ny) * max(1, int(mon.get("h", 1)) - 1),
+        )
+    except Exception:
+        return None
+
+
+class BrowserDomBridge:
+    """Small CDP client used only when Chrome/Edge exposes a debug endpoint.
+
+    Set ``LANBRIDGE_CDP_URL`` to a browser debugging URL such as
+    ``http://127.0.0.1:9222``.  The browser can be started with
+    ``--remote-debugging-port=9222``.  Without the optional websocket-client
+    dependency or an endpoint, this backend stays disabled and UI Automation or
+    coordinate injection takes over.
+    """
+
+    def __init__(self) -> None:
+        self.http_url = os.environ.get("LANBRIDGE_CDP_URL", "http://127.0.0.1:9222").rstrip("/")
+        self._ws = None
+        self._next_probe = 0.0
+        self._msg_id = 0
+
+    def _connect(self) -> bool:
+        if self._ws is not None:
+            return True
+        if time.monotonic() < self._next_probe:
+            return False
+        self._next_probe = time.monotonic() + 2.0
+        try:
+            import websocket  # type: ignore
+
+            req = urllib.request.Request(f"{self.http_url}/json/list", headers={"User-Agent": "LanBridge"})
+            with urllib.request.urlopen(req, timeout=0.45) as response:
+                targets = json.loads(response.read().decode("utf-8"))
+            page = next((item for item in targets if item.get("type") == "page" and item.get("webSocketDebuggerUrl")), None)
+            if not page:
+                return False
+            self._ws = websocket.create_connection(
+                page["webSocketDebuggerUrl"], timeout=0.65, origin=self.http_url
+            )
+            return True
+        except Exception:
+            self._close()
+            return False
+
+    def _close(self) -> None:
+        if self._ws is not None:
+            try:
+                self._ws.close()
+            except Exception:
+                pass
+        self._ws = None
+
+    def _call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+        if not self._connect():
+            return None
+        try:
+            self._msg_id += 1
+            wanted = self._msg_id
+            self._ws.send(json.dumps({"id": wanted, "method": method, "params": params or {}}))
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                item = json.loads(self._ws.recv())
+                if item.get("id") == wanted:
+                    return item
+        except Exception:
+            self._close()
+        return None
+
+    def _evaluate(self, expression: str) -> Optional[Any]:
+        reply = self._call(
+            "Runtime.evaluate",
+            {
+                "expression": expression,
+                "returnByValue": True,
+                "awaitPromise": True,
+            },
+        )
+        try:
+            return reply["result"]["result"].get("value") if reply else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _candidate_script(payload: Dict[str, Any], action: str) -> str:
+        # JSON encoding keeps model-provided text and selectors out of JavaScript
+        # string syntax. The script only searches visible, interactive elements.
+        values = {
+            "selector": _text(payload.get("selector")),
+            "target": _text(payload.get("target") or payload.get("name") or payload.get("text")),
+            "role": _text(payload.get("role")),
+            "action": action,
+            "value": _text(payload.get("text")),
+            "clear": bool(payload.get("clear_first", False)),
+        }
+        encoded = json.dumps(values, ensure_ascii=False)
+        return f"""
+(() => {{
+  const q = {encoded};
+  const norm = v => String(v || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+  const visible = el => {{
+    if (!el || !(el instanceof Element)) return false;
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+  }};
+  let nodes = [];
+  if (q.selector) {{ try {{ nodes = Array.from(document.querySelectorAll(q.selector)); }} catch (_) {{ nodes = []; }} }}
+  if (!nodes.length) nodes = Array.from(document.querySelectorAll(
+    'button,a,input,textarea,select,[role],[aria-label],[title],[data-testid],[contenteditable="true"]'
+  ));
+  const target = norm(q.target);
+  const role = norm(q.role);
+  const score = el => {{
+    if (!visible(el)) return -1;
+    const label = norm(el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('data-testid'));
+    const text = norm(el.innerText || el.value || el.getAttribute('placeholder'));
+    const r = norm(el.getAttribute('role') || el.tagName);
+    if (q.selector && el.matches(q.selector)) return 100;
+    const roleAliases = {{
+      button: ['button', 'a'], link: ['a'], textbox: ['input', 'textarea', 'select'],
+      checkbox: ['input'], menuitem: ['menuitem', 'li']
+    }};
+    const roleMatch = role && (r === role || (roleAliases[role] || []).includes(r));
+    if (roleMatch) return target && (label === target || text === target) ? 95 : 70;
+    if (target && (label === target || text === target)) return 90;
+    if (target && (label.includes(target) || text.includes(target))) return 60;
+    return 0;
+  }};
+  nodes = nodes.map(el => [score(el), el]).filter(x => x[0] >= 0).sort((a,b) => b[0]-a[0]);
+  if (!nodes.length || nodes[0][0] <= 0) return {{ok:false}};
+  const el = nodes[0][1];
+  if (q.action === 'type') {{
+    el.focus();
+    if (q.clear) {{ if ('value' in el) el.value = ''; else el.textContent = ''; }}
+    if ('value' in el) el.value = q.value; else el.textContent = q.value;
+    el.dispatchEvent(new InputEvent('input', {{bubbles:true, inputType:'insertText', data:q.value}}));
+    el.dispatchEvent(new Event('change', {{bubbles:true}}));
+  }} else if (q.action === 'right_click') {{
+    el.dispatchEvent(new MouseEvent('contextmenu', {{bubbles:true, cancelable:true, view:window}}));
+  }} else if (q.action === 'double_click') {{
+    el.dispatchEvent(new MouseEvent('dblclick', {{bubbles:true, cancelable:true, view:window}}));
+  }} else {{ el.click(); }}
+  return {{ok:true, tag:el.tagName, label:el.getAttribute('aria-label') || el.innerText || ''}};
+}})()
+"""
+
+    def execute(self, action: str, payload: Dict[str, Any]) -> UIActionResult:
+        if action not in ("click", "double_click", "right_click", "type") or not _semantic_requested(payload):
+            return UIActionResult(False)
+        result = self._evaluate(self._candidate_script(payload, action))
+        if isinstance(result, dict) and result.get("ok"):
+            return UIActionResult(True, "browser-dom", _text(result.get("label")))
+        return UIActionResult(False)
+
+    def navigate(self, url: str) -> bool:
+        if not url or not self._connect():
+            return False
+        return bool(self._call("Page.navigate", {"url": url}))
+
+
+class WindowsUIAutomationBackend:
+    """Best-effort Windows UI Automation backend using the open-source uiautomation package."""
+
+    def __init__(self) -> None:
+        self._uia = None
+        if sys.platform == "win32":
+            try:
+                import uiautomation as uia  # type: ignore
+
+                self._uia = uia
+            except Exception:
+                self._uia = None
+
+    @property
+    def available(self) -> bool:
+        return self._uia is not None
+
+    @staticmethod
+    def _matches(control: Any, payload: Dict[str, Any]) -> bool:
+        name = _text(payload.get("target") or payload.get("name") or payload.get("text"))
+        role = _text(payload.get("role")).lower()
+        automation_id = _text(payload.get("automation_id") or payload.get("test_id"))
+        control_name = _text(getattr(control, "Name", ""))
+        control_id = _text(getattr(control, "AutomationId", ""))
+        control_role = _text(getattr(control, "ControlTypeName", "")).lower()
+        if automation_id and control_id == automation_id:
+            return True
+        if role:
+            aliases = {
+                "button": ("button",),
+                "link": ("hyperlink", "link"),
+                "textbox": ("edit", "document", "textbox"),
+                "checkbox": ("checkbox",),
+                "menuitem": ("menuitem",),
+            }
+            role_terms = aliases.get(role, (role,))
+            if not any(term in control_role for term in role_terms):
+                return False
+        if not name:
+            return bool(role or automation_id)
+        needle = " ".join(name.lower().split())
+        haystack = " ".join(control_name.lower().split())
+        return haystack == needle or needle in haystack
+
+    def _walk(self, root: Any, depth: int = 0, limit: int = 500) -> Iterable[Any]:
+        if root is None or depth > 8 or limit <= 0:
+            return
+        yield root
+        try:
+            children = root.GetChildren() or []
+        except Exception:
+            children = []
+        for child in children[:limit]:
+            yield from self._walk(child, depth + 1, limit - 1)
+
+    def _find(self, payload: Dict[str, Any], point: Optional[Tuple[float, float]]) -> Any:
+        if not self.available:
+            return None
+        uia = self._uia
+        if _semantic_requested(payload):
+            try:
+                root = uia.GetForegroundControl()
+            except Exception:
+                root = None
+            for control in self._walk(root):
+                if self._matches(control, payload):
+                    return control
+        # A semantic request must never silently click a different control at the
+        # supplied point. Coordinate hit-testing is reserved for coordinate-only
+        # actions, where UIA can still identify a native button or edit control
+        # before the raw SendInput fallback is used.
+        if point is not None and not _semantic_requested(payload):
+            try:
+                control = uia.ControlFromPoint(int(point[0]), int(point[1]))
+                role = _text(getattr(control, "ControlTypeName", "")).lower()
+                if control is not None and role not in ("windowcontrol", "panecontrol", "customcontrol", ""):
+                    return control
+            except Exception:
+                pass
+        return None
+
+    @staticmethod
+    def _invoke(control: Any, action: str) -> bool:
+        try:
+            if action == "double_click" and hasattr(control, "DoubleClick"):
+                control.DoubleClick()
+            elif action == "right_click" and hasattr(control, "RightClick"):
+                control.RightClick()
+            elif hasattr(control, "Invoke"):
+                control.Invoke()
+            elif hasattr(control, "Click"):
+                control.Click()
+            else:
+                return False
+            return True
+        except Exception:
+            return False
+
+    def execute(
+        self,
+        action: str,
+        payload: Dict[str, Any],
+        mon: Dict[str, Any],
+        nx: Optional[float],
+        ny: Optional[float],
+    ) -> UIActionResult:
+        if not self.available or action not in ("click", "double_click", "right_click", "type"):
+            return UIActionResult(False)
+        control = self._find(payload, _screen_point(mon, nx, ny))
+        if control is None:
+            return UIActionResult(False)
+        if action == "type":
+            value = _text(payload.get("text"))
+            try:
+                if hasattr(control, "SetValue"):
+                    control.SetValue(value)
+                    return UIActionResult(True, "windows-uia", _text(getattr(control, "Name", "")))
+            except Exception:
+                pass
+            return UIActionResult(False)
+        if self._invoke(control, action):
+            return UIActionResult(True, "windows-uia", _text(getattr(control, "Name", "")))
+        return UIActionResult(False)
+
+
+class MacAccessibilityBackend:
+    """Best-effort macOS Accessibility backend using PyObjC AXUIElement APIs."""
+
+    def __init__(self) -> None:
+        self._q = None
+        if sys.platform == "darwin":
+            try:
+                import Quartz  # type: ignore
+
+                self._q = Quartz
+            except Exception:
+                self._q = None
+
+    @property
+    def available(self) -> bool:
+        return self._q is not None
+
+    def _attr(self, element: Any, name: str) -> Any:
+        try:
+            result = self._q.AXUIElementCopyAttributeValue(element, name, None)
+            return result[1] if isinstance(result, tuple) and len(result) > 1 else result
+        except Exception:
+            return None
+
+    def _walk(self, root: Any, depth: int = 0) -> Iterable[Any]:
+        if root is None or depth > 8:
+            return
+        yield root
+        children = self._attr(root, self._q.kAXChildrenAttribute) or []
+        for child in list(children)[:300]:
+            yield from self._walk(child, depth + 1)
+
+    def _matches(self, element: Any, payload: Dict[str, Any]) -> bool:
+        name = _text(payload.get("target") or payload.get("name") or payload.get("text"))
+        role = _text(payload.get("role")).lower()
+        title = _text(self._attr(element, self._q.kAXTitleAttribute))
+        desc = _text(self._attr(element, self._q.kAXDescriptionAttribute))
+        ax_role = _text(self._attr(element, self._q.kAXRoleAttribute)).lower()
+        if role:
+            aliases = {
+                "button": ("axbutton",),
+                "link": ("axlink",),
+                "textbox": ("axtextfield", "axtextarea", "axcombobox"),
+                "checkbox": ("axcheckbox",),
+                "menuitem": ("axmenuitem",),
+            }
+            role_terms = aliases.get(role, (role,))
+            if not any(term in ax_role for term in role_terms):
+                return False
+        if not name:
+            return bool(role)
+        needle = " ".join(name.lower().split())
+        return needle == " ".join(title.lower().split()) or needle in " ".join(desc.lower().split())
+
+    def _find(self, payload: Dict[str, Any], point: Optional[Tuple[float, float]]) -> Any:
+        if not self.available:
+            return None
+        q = self._q
+        if _semantic_requested(payload):
+            try:
+                system = q.AXUIElementCreateSystemWide()
+                for element in self._walk(system):
+                    if self._matches(element, payload):
+                        return element
+            except Exception:
+                pass
+        if point is not None:
+            try:
+                result = q.AXUIElementCopyElementAtPosition(q.AXUIElementCreateSystemWide(), point[0], point[1], None)
+                return result[1] if isinstance(result, tuple) and len(result) > 1 else result
+            except Exception:
+                pass
+        return None
+
+    def execute(
+        self,
+        action: str,
+        payload: Dict[str, Any],
+        mon: Dict[str, Any],
+        nx: Optional[float],
+        ny: Optional[float],
+    ) -> UIActionResult:
+        if not self.available or action not in ("click", "double_click", "right_click", "type"):
+            return UIActionResult(False)
+        element = self._find(payload, _screen_point(mon, nx, ny))
+        if element is None:
+            return UIActionResult(False)
+        q = self._q
+        try:
+            if action == "type":
+                q.AXUIElementSetAttributeValue(element, q.kAXValueAttribute, _text(payload.get("text")))
+            else:
+                q.AXUIElementPerformAction(element, q.kAXPressAction)
+            return UIActionResult(True, "macos-accessibility", _text(self._attr(element, q.kAXTitleAttribute)))
+        except Exception:
+            return UIActionResult(False)
+
+
+class HybridUIExecutor:
+    """Try semantic backends in order, returning false for coordinate fallback."""
+
+    def __init__(self) -> None:
+        self.browser = BrowserDomBridge()
+        self.windows = WindowsUIAutomationBackend()
+        self.macos = MacAccessibilityBackend()
+
+    def execute(
+        self,
+        action: str,
+        payload: Dict[str, Any],
+        mon: Dict[str, Any],
+        nx: Optional[float] = None,
+        ny: Optional[float] = None,
+    ) -> UIActionResult:
+        # DOM gets the first opportunity whenever the model supplied a semantic
+        # target. Coordinate-only browser actions intentionally fall through.
+        result = self.browser.execute(action, payload)
+        if result.handled:
+            return result
+        if sys.platform == "win32":
+            return self.windows.execute(action, payload, mon, nx, ny)
+        if sys.platform == "darwin":
+            return self.macos.execute(action, payload, mon, nx, ny)
+        return UIActionResult(False)
+
+    def navigate(self, url: str) -> bool:
+        return self.browser.navigate(url)
+

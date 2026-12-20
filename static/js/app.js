@@ -1008,26 +1008,57 @@
     if (!state.activeUrl && urls.length) state.activeUrl = urls[0].url;
 
     el.qrBox.innerHTML = window.LanQRCode ? window.LanQRCode.toSVG(state.activeUrl) : "";
-    el.urlOptionsList.innerHTML = urls
-      .map(
-        (u) => `
+    const lanItems = [];
+    urls.forEach((u) => {
+      lanItems.push({
+        url: u.url,
+        sub: `局域网 HTTP · ${u.adapter}`,
+        tag: "标准直连",
+        secure: false,
+      });
+      if (u.https_url) {
+        lanItems.push({
+          url: u.https_url,
+          sub: `局域网 HTTPS 加密 · ${u.adapter}（支持手机麦克风语音操控）`,
+          tag: "语音智控推荐",
+          secure: true,
+        });
+      }
+    });
+    const caHintHtml = state.info.ca_cert_url
+      ? `<div style="margin-top:8px;text-align:center;">
+           <a href="${escapeHtml(state.info.ca_cert_url)}" style="font-size:12px;font-weight:600;color:var(--color-primary);text-decoration:none;">
+             下载 iOS / Mac 信任根证书（消除 HTTPS 自签证书提示）
+           </a>
+         </div>`
+      : "";
+    el.urlOptionsList.innerHTML =
+      lanItems
+        .map(
+          (u) => `
           <button type="button" class="url-option ${u.url === state.activeUrl ? "active" : ""}" data-select-url="${escapeHtml(u.url)}">
             <div>
               <div class="url-option-main">${escapeHtml(u.url)}</div>
-              <div class="url-option-sub">局域网 · ${escapeHtml(u.adapter)}</div>
+              <div class="url-option-sub">${escapeHtml(u.sub)}</div>
             </div>
-            <span style="font-size:12px;font-weight:600;color:var(--color-primary);">点击复制</span>
+            <span style="font-size:12px;font-weight:600;white-space:nowrap;flex-shrink:0;color:${u.secure ? "var(--color-emerald)" : "var(--color-primary)"};">${escapeHtml(u.tag)}</span>
           </button>
         `
-      )
-      .join("");
+        )
+        .join("") + caHintHtml;
 
     if (!el.tailscaleModalBox) return;
 
     if (ts.state === "running" && ts.url) {
-      const tsUrls = [{ url: ts.url, sub: "Tailscale P2P 异地直连 IP" }];
+      const tsUrls = [{ url: ts.url, sub: "Tailscale P2P 异地直连 IP (HTTP)" }];
+      if (ts.https_url) {
+        tsUrls.push({ url: ts.https_url, sub: "Tailscale HTTPS 加密直连（外网语音智控推荐）" });
+      }
       if (ts.magic_url) {
         tsUrls.push({ url: ts.magic_url, sub: "Tailscale MagicDNS 域名" });
+      }
+      if (ts.https_magic_url) {
+        tsUrls.push({ url: ts.https_magic_url, sub: "Tailscale MagicDNS HTTPS 域名" });
       }
       el.tailscaleModalBox.innerHTML = `
         <div class="ts-section-hdr">
@@ -1362,6 +1393,24 @@
         if (state.info) {
           state.info.tailscale = JSON.parse(e.data);
           if (!el.qrModal.hidden) renderQrModal();
+        }
+      } catch (_) {}
+    });
+
+    es.addEventListener("ai_task_update", (e) => {
+      sseState.lastActivityAt = Date.now();
+      try {
+        if (window.LanBridgeAI && typeof window.LanBridgeAI.onTaskEvent === "function") {
+          window.LanBridgeAI.onTaskEvent(JSON.parse(e.data));
+        }
+      } catch (_) {}
+    });
+
+    es.addEventListener("ai_config_updated", (e) => {
+      sseState.lastActivityAt = Date.now();
+      try {
+        if (window.LanBridgeAI && typeof window.LanBridgeAI.onConfigEvent === "function") {
+          window.LanBridgeAI.onConfigEvent(JSON.parse(e.data));
         }
       } catch (_) {}
     });
@@ -1817,12 +1866,22 @@
     }, 30000);
   }
 
+  window.LanBridgeToast = toast;
+  window.LanBridgeAppInfo = () => state.info;
+
   // ==================== Init ====================
   async function init() {
     setMobileTab("clipboard");
     bindEvents();
     await Promise.all([loadInfo(), loadClips(), loadFiles()]);
     connectSSE();
+    if (window.location.hash === "#remote") {
+      setMobileTab("remote");
+      if (window.LanBridgeRemote) window.LanBridgeRemote.setActive(true);
+    }
+    if (window.LanBridgeAI && typeof window.LanBridgeAI.onAppReady === "function") {
+      window.LanBridgeAI.onAppReady(state.info);
+    }
   }
 
   init();

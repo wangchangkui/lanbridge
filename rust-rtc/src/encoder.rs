@@ -31,6 +31,7 @@ mod win_mf {
     }
 
     pub struct MfH264Encoder {
+        pub actual_fps: u32,
         mft: IMFTransform,
         codec_api: Option<ICodecAPI>,
         frame_index: u64,
@@ -43,7 +44,7 @@ mod win_mf {
         pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, String> {
             let width = (width & !1).max(64);
             let height = (height & !1).max(64);
-            let fps = fps.clamp(15, 60);
+            let requested_fps = fps.clamp(15, 240);
 
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -93,32 +94,64 @@ mod win_mf {
                     let _ = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &make_variant_bool(true));
                     let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, &make_variant_u32(0));
                     let _ = api.SetValue(&CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, &make_variant_u32(15));
-                    let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &make_variant_u32(fps * 2));
+                    let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &make_variant_u32(requested_fps * 2));
                 }
 
-                // 1. Set Output Type (H.264 Constrained Baseline / Base Profile 66 for universal iOS Safari + Chrome WebRTC)
-                let out_type: IMFMediaType = MFCreateMediaType()
-                    .map_err(|e| format!("MFCreateMediaType out failed: {e}"))?;
-                out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok();
-                out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264).ok();
-                out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps).ok();
-                out_type
-                    .SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))
-                    .ok();
-                out_type
-                    .SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))
-                    .ok();
-                out_type
-                    .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))
-                    .ok();
-                out_type
-                    .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-                    .ok();
-                // eAVEncH264VProfile_Base = 66
-                out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 66).ok();
+                // Negotiate highest hardware-accepted frame rate up to requested_fps (H.264 Level 5.2 = 52)
+                let mut candidates: Vec<(u32, Option<u32>)> = Vec::new();
+                if requested_fps > 60 || width > 1920 || height > 1088 {
+                    candidates.push((requested_fps, Some(52)));
+                }
+                candidates.push((requested_fps, None));
+                for fb in [180u32, 144, 120, 90, 60] {
+                    if fb < requested_fps {
+                        candidates.push((fb, Some(52)));
+                        candidates.push((fb, None));
+                    }
+                }
 
-                mft.SetOutputType(0, &out_type, 0)
-                    .map_err(|e| format!("SetOutputType H264 failed: {e}"))?;
+                let mut chosen_fps = 0u32;
+                let mut last_out_err = String::new();
+                for (cand_fps, level_opt) in candidates {
+                    let out_type: IMFMediaType = MFCreateMediaType()
+                        .map_err(|e| format!("MFCreateMediaType out failed: {e}"))?;
+                    out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok();
+                    out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264).ok();
+                    out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps).ok();
+                    out_type
+                        .SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))
+                        .ok();
+                    out_type
+                        .SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(cand_fps, 1))
+                        .ok();
+                    out_type
+                        .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))
+                        .ok();
+                    out_type
+                        .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                        .ok();
+                    out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 66).ok();
+                    if let Some(lv) = level_opt {
+                        out_type.SetUINT32(&MF_MT_MPEG2_LEVEL, lv).ok();
+                    }
+
+                    match mft.SetOutputType(0, &out_type, 0) {
+                        Ok(()) => {
+                            chosen_fps = cand_fps;
+                            break;
+                        }
+                        Err(e) => {
+                            last_out_err = format!("{e}");
+                        }
+                    }
+                }
+
+                if chosen_fps == 0 {
+                    return Err(format!("SetOutputType H264 failed: {last_out_err}"));
+                }
+                if let Some(ref api) = codec_api {
+                    let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &make_variant_u32(chosen_fps * 2));
+                }
 
                 // 2. Set Input Type (NV12)
                 let in_type: IMFMediaType = MFCreateMediaType()
@@ -129,7 +162,7 @@ mod win_mf {
                     .SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))
                     .ok();
                 in_type
-                    .SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))
+                    .SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(chosen_fps, 1))
                     .ok();
                 in_type
                     .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))
@@ -169,10 +202,11 @@ mod win_mf {
                 let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
                 Ok(Self {
+                    actual_fps: chosen_fps,
                     mft,
                     codec_api,
                     frame_index: 0,
-                    frame_duration_100ns: 10_000_000i64 / (fps as i64),
+                    frame_duration_100ns: 10_000_000i64 / (chosen_fps.max(1) as i64),
                     provides_own_samples,
                     sps_pps_header,
                 })

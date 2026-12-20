@@ -6,6 +6,9 @@
     "ontouchstart" in window ||
     (navigator.maxTouchPoints && navigator.maxTouchPoints > 0) ||
     /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || "");
+  const IS_APPLE_MOBILE =
+    /iPhone|iPad|iPod/i.test(navigator.userAgent || "") ||
+    (/Macintosh/i.test(navigator.userAgent || "") && navigator.maxTouchPoints > 1);
 
   const rState = {
     active: false, // Whether Remote tab/mode is currently visible
@@ -33,6 +36,9 @@
     quality: "hd",
     screenW: 1920,
     screenH: 1080,
+    clientDisplayHz: IS_APPLE_MOBILE ? 120 : 240,
+    clientHzProbed: false,
+    targetFps: 60,
 
     // Pointer & Viewport Zoom/Pan state
     pointerMode: IS_TOUCH_DEVICE ? "trackpad" : "direct", // "direct" | "trackpad"
@@ -84,14 +90,19 @@
 
     // Live Stage
     dom.remoteStageWrap = qs("remoteStageWrap");
-    dom.remoteLivePill = document.querySelector(".remote-live-pill");
+    dom.remoteLivePill = qs("remoteLivePill") || document.querySelector(".remote-live-pill");
     dom.remoteFpsBadge = qs("remoteFpsBadge");
     dom.remoteMonitorGroup = qs("remoteMonitorGroup");
+    dom.remoteMonitorCycleBtn = qs("remoteMonitorCycleBtn");
     dom.remoteQualityBtns = document.querySelectorAll("[data-remote-quality]");
+    dom.remotePointerModeBtns = document.querySelectorAll("[data-pointer-mode]");
     dom.remoteModeDirectBtn = qs("remoteModeDirectBtn");
     dom.remoteModeTrackpadBtn = qs("remoteModeTrackpadBtn");
     dom.remoteShortcutsToggleBtn = qs("remoteShortcutsToggleBtn");
     dom.remoteKeyboardToggleBtn = qs("remoteKeyboardToggleBtn");
+    dom.remoteMobileToolsBtn = qs("remoteMobileToolsBtn");
+    dom.remoteMobileToolsDrawer = qs("remoteMobileToolsDrawer");
+    dom.remoteMobileShortcutsBtn = qs("remoteMobileShortcutsBtn");
     dom.remoteFullscreenBtn = qs("remoteFullscreenBtn");
     dom.remoteExitImmersiveBtn = qs("remoteExitImmersiveBtn");
     dom.remoteDisconnectBtn = qs("remoteDisconnectBtn");
@@ -216,11 +227,70 @@
     }
   }
 
+  function getDesiredMaxFps() {
+    const isWan = /^100\./.test(window.location.hostname) || /\.ts\.net$/i.test(window.location.hostname);
+    if (isWan && rState.quality === "smooth") {
+      return 60;
+    }
+    return Math.max(30, Math.min(240, Number(rState.clientDisplayHz) || 60));
+  }
+
+  function probeClientDisplayHz() {
+    if (IS_APPLE_MOBILE || typeof window.requestAnimationFrame !== "function") {
+      // iOS/iPadOS Safari throttles JS rAF to 60Hz even on 120Hz ProMotion screens while <video> decodes natively at 120Hz
+      rState.clientDisplayHz = IS_APPLE_MOBILE ? 120 : 60;
+      rState.clientHzProbed = true;
+      return;
+    }
+    if (document.visibilityState === "hidden") return;
+
+    const deltas = [];
+    let prev = 0;
+    const step = (ts) => {
+      if (document.visibilityState === "hidden") return;
+      if (prev > 0) {
+        const dt = ts - prev;
+        if (dt > 1.5 && dt < 50) {
+          deltas.push(dt);
+        }
+      }
+      prev = ts;
+      if (deltas.length < 24) {
+        window.requestAnimationFrame(step);
+        return;
+      }
+      deltas.sort((a, b) => a - b);
+      const medianDt = deltas[Math.floor(deltas.length * 0.45)] || 16.67;
+      const rawHz = 1000.0 / medianDt;
+      const standardRates = [60, 75, 90, 100, 120, 144, 165, 180, 200, 240];
+      let snapped = Math.round(rawHz);
+      for (const sr of standardRates) {
+        if (Math.abs(rawHz - sr) <= sr * 0.06) {
+          snapped = sr;
+          break;
+        }
+      }
+      const nextHz = Math.max(60, Math.min(240, snapped));
+      const changed = nextHz !== rState.clientDisplayHz;
+      rState.clientDisplayHz = nextHz;
+      rState.clientHzProbed = true;
+      if (changed && rState.connected) {
+        sendWsJson({ t: "cfg", max_fps: getDesiredMaxFps() });
+      }
+    };
+    window.requestAnimationFrame(step);
+  }
+
   function renderGateState(st) {
     if (!dom.remoteGate) return;
     const monCount = (st.monitors && st.monitors.length) || 1;
-    const primaryMon = (st.monitors && st.monitors[0]) || { w: 1920, h: 1080 };
-    const engineLabel = st.webrtc_available ? "60 FPS WebRTC 硬件直连就绪" : "低延迟画面直连";
+    const primaryMon = (st.monitors && st.monitors[0]) || { w: 1920, h: 1080, hz: 60 };
+    const maxHostHz = Array.isArray(st.monitors)
+      ? st.monitors.reduce((acc, m) => Math.max(acc, Number(m.hz) || 60), 60)
+      : Number(primaryMon.hz) || 60;
+    const engineLabel = st.webrtc_available
+      ? `${maxHostHz}Hz 原生高刷 WebRTC 硬件直连就绪`
+      : "低延迟画面直连";
     dom.remoteHostMeta.textContent = !st.enabled
       ? "宿主机已在桌面「偏好设置」中关闭网页远程控制"
       : `${monCount > 1 ? monCount + " 个显示视图可用" : primaryMon.w + " × " + primaryMon.h} · ${engineLabel}`;
@@ -326,6 +396,11 @@
     }
   }
 
+  function syncBodyConnectedShell() {
+    const onStage = Boolean(rState.active && (rState.connected || rState.reconnecting));
+    document.body.classList.toggle("remote-connected", onStage);
+  }
+
   function setReconnectingBadge(active, customText) {
     if (dom.remoteLivePill) {
       dom.remoteLivePill.classList.toggle("is-reconnecting", Boolean(active));
@@ -353,6 +428,7 @@
     rState.reconnecting = true;
     dom.remoteGate.hidden = true;
     dom.remoteStageWrap.hidden = false;
+    syncBodyConnectedShell();
     setReconnectingBadge(true, statusText || "连接中断 · 正在自动重连...");
     scheduleAutoReconnect(false);
   }
@@ -505,6 +581,7 @@
       rState.lastFpsTick = performance.now();
       dom.remoteGate.hidden = true;
       dom.remoteStageWrap.hidden = false;
+      syncBodyConnectedShell();
       syncPointerModeUI();
       if (!wasReconnecting) {
         resetZoom();
@@ -592,7 +669,7 @@
     rState.connecting = true;
     if (!rState.reconnecting) {
       dom.remoteConnectBtn.disabled = true;
-      dom.remoteConnectBtn.textContent = "正在建立 60FPS WebRTC 直连...";
+      dom.remoteConnectBtn.textContent = "正在建立高刷 WebRTC 直连...";
     }
     applyDefaultWanQuality();
 
@@ -635,7 +712,12 @@
         if (rState.pc !== pc || fellBack) return;
         enterConnectedStage("webrtc");
         startVideoFpsMonitor();
-        sendWsJson({ t: "cfg", quality: rState.quality, monitor: rState.activeMonitor });
+        sendWsJson({
+          t: "cfg",
+          quality: rState.quality,
+          monitor: rState.activeMonitor,
+          max_fps: getDesiredMaxFps(),
+        });
         startPingLoop();
       };
       dcReliable.onclose = () => {
@@ -729,6 +811,7 @@
             sdp: localSdp,
             quality: rState.quality,
             monitor: rState.activeMonitor,
+            max_fps: getDesiredMaxFps(),
           }),
         },
         5500
@@ -758,6 +841,7 @@
         rState.activeMonitor = ans.active_monitor;
         rState.screenW = ans.screen_w || 1920;
         rState.screenH = ans.screen_h || 1080;
+        if (ans.target_fps) rState.targetFps = ans.target_fps;
         if (ans.quality) rState.quality = ans.quality;
         renderMonitorButtons();
         syncQualityButtons();
@@ -845,6 +929,7 @@
     }
     dom.remoteStageWrap.hidden = true;
     dom.remoteGate.hidden = false;
+    syncBodyConnectedShell();
     refreshRemoteStatus({ quiet: true }).then(() => {
       if (authError) {
         showAuthError(authError);
@@ -945,6 +1030,7 @@
       rState.activeMonitor = msg.active_monitor;
       rState.screenW = msg.screen_w || 1920;
       rState.screenH = msg.screen_h || 1080;
+      if (msg.target_fps) rState.targetFps = msg.target_fps;
       if (msg.quality) rState.quality = msg.quality;
       renderMonitorButtons();
       syncQualityButtons();
@@ -1071,9 +1157,39 @@
 
   function updateTelemetryBadge() {
     if (!dom.remoteFpsBadge || rState.reconnecting) return;
+
+    const aiStatus =
+      window.LanBridgeAI && typeof window.LanBridgeAI.getTopPillStatus === "function"
+        ? window.LanBridgeAI.getTopPillStatus()
+        : null;
+    if (aiStatus && aiStatus.active) {
+      if (dom.remoteLivePill) {
+        dom.remoteLivePill.classList.toggle(
+          "is-ai-active",
+          aiStatus.kind === "running" || aiStatus.kind === "done"
+        );
+        dom.remoteLivePill.classList.toggle("is-ai-error", aiStatus.kind === "error");
+      }
+      dom.remoteFpsBadge.textContent = aiStatus.text;
+      return;
+    }
+
+    if (dom.remoteLivePill) {
+      dom.remoteLivePill.classList.remove("is-ai-active", "is-ai-error");
+    }
+
+    const vw = window.innerWidth || 1280;
+    if (vw <= 640) {
+      dom.remoteFpsBadge.textContent = rState.fps > 0 ? `${rState.fps}FPS` : "实时";
+      return;
+    }
     const fpsTxt = rState.fps > 0 ? `${rState.fps} FPS` : "实时";
     const protoTxt = rState.transport === "webrtc" ? " · WebRTC" : "";
     const rttTxt = rState.rttMs > 0 ? ` · ${rState.rttMs} ms` : "";
+    if (vw <= 1024) {
+      dom.remoteFpsBadge.textContent = `${fpsTxt}${protoTxt}${rttTxt}`;
+      return;
+    }
     dom.remoteFpsBadge.textContent = `${fpsTxt}${protoTxt}${rttTxt} · ${rState.screenW}×${rState.screenH}`;
   }
 
@@ -1141,15 +1257,24 @@
 
   // ==================== Monitor & Quality Controls ====================
 
+  function getMonitorShortLabel(m, index) {
+    if (!m) return "主屏";
+    if (m.id === -1) return "总览";
+    return m.primary ? "主屏" : `副屏${index + 1}`;
+  }
+
   function renderMonitorButtons() {
     if (!dom.remoteMonitorGroup) return;
     dom.remoteMonitorGroup.innerHTML = "";
     if (!rState.monitors || rState.monitors.length <= 1) {
       dom.remoteMonitorGroup.hidden = true;
+      if (dom.remoteMonitorCycleBtn) dom.remoteMonitorCycleBtn.hidden = true;
       return;
     }
     dom.remoteMonitorGroup.hidden = false;
+    let activeIdx = 0;
     rState.monitors.forEach((m, index) => {
+      if (m.id === rState.activeMonitor) activeIdx = index;
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "r-pill" + (m.id === rState.activeMonitor ? " active" : "");
@@ -1163,6 +1288,13 @@
       });
       dom.remoteMonitorGroup.appendChild(btn);
     });
+
+    if (dom.remoteMonitorCycleBtn) {
+      const curMon = rState.monitors[activeIdx] || rState.monitors[0];
+      dom.remoteMonitorCycleBtn.hidden = false;
+      dom.remoteMonitorCycleBtn.textContent = getMonitorShortLabel(curMon, activeIdx);
+      dom.remoteMonitorCycleBtn.title = `当前：${curMon.name || getMonitorShortLabel(curMon, activeIdx)}（点击切换屏幕）`;
+    }
   }
 
   function syncQualityButtons() {
@@ -1184,8 +1316,19 @@
       dom.remoteModeTrackpadBtn.classList.toggle("active", isTrackpad);
       dom.remoteModeTrackpadBtn.setAttribute("aria-pressed", isTrackpad ? "true" : "false");
     }
+    if (dom.remotePointerModeBtns) {
+      dom.remotePointerModeBtns.forEach((btn) => {
+        const mode = btn.getAttribute("data-pointer-mode");
+        const active = mode === rState.pointerMode;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+    }
     if (dom.virtualCursor) {
-      dom.virtualCursor.hidden = !isTrackpad;
+      const inAiMode = Boolean(
+        dom.remoteStageWrap && dom.remoteStageWrap.classList.contains("is-ai-mode")
+      );
+      dom.virtualCursor.hidden = !isTrackpad || inAiMode;
     }
     updateVirtualCursorPosition();
   }
@@ -1241,10 +1384,15 @@
       sendWsJson({ t: "mouse", a: "down", x: pt.x, y: pt.y, b: btn });
     });
 
+    function getPointerMoveMinGapMs(isTouch) {
+      if (rState.transport !== "webrtc") return isTouch ? 18 : 16;
+      return (rState.targetFps || 60) > 90 ? 4 : 8;
+    }
+
     cv.addEventListener("pointermove", (e) => {
       if (e.pointerType === "touch") return;
       const now = performance.now();
-      const minGap = rState.transport === "webrtc" ? 8 : 16;
+      const minGap = getPointerMoveMinGapMs(false);
       if (!mouseButtonsDown && now - lastMoveSent < minGap) return;
       lastMoveSent = now;
       const pt = clientPointToNormalized(e.clientX, e.clientY);
@@ -1300,11 +1448,26 @@
       }
     }
 
+    const FLOATING_HUD_SEL =
+      ".remote-zoom-pill, .remote-exit-immersive, .ai-telemetry-hud, .ai-confirm-card";
+
+    function isAiControlMode() {
+      return Boolean(dom.remoteStageWrap && dom.remoteStageWrap.classList.contains("is-ai-mode"));
+    }
+
+    function isAiBusy() {
+      return Boolean(
+        window.LanBridgeAI &&
+          typeof window.LanBridgeAI.isRunning === "function" &&
+          window.LanBridgeAI.isRunning()
+      );
+    }
+
     vp.addEventListener(
       "touchstart",
       (e) => {
         if (!rState.connected) return;
-        if (e.target.closest(".remote-zoom-pill") || e.target.closest(".remote-exit-immersive")) {
+        if (e.target.closest(FLOATING_HUD_SEL)) {
           return;
         }
         e.preventDefault();
@@ -1336,7 +1499,7 @@
         tMoved = false;
         longPressFired = false;
 
-        if (rState.pointerMode === "direct") {
+        if (rState.pointerMode === "direct" && !isAiControlMode()) {
           const pt = clientPointToNormalized(touch.clientX, touch.clientY);
           rState.cursorX = pt.x;
           rState.cursorY = pt.y;
@@ -1357,7 +1520,7 @@
       "touchmove",
       (e) => {
         if (!rState.connected) return;
-        if (e.target.closest(".remote-zoom-pill") || e.target.closest(".remote-exit-immersive")) {
+        if (e.target.closest(FLOATING_HUD_SEL)) {
           return;
         }
         e.preventDefault();
@@ -1415,6 +1578,16 @@
           clearLongPress();
         }
 
+        if (isAiControlMode()) {
+          // In clean AI mode, 1-finger drag pans when zoomed in; never send accidental trackpad drags
+          if (tMoved && rState.zoom > 1.03) {
+            rState.panX += dx;
+            rState.panY += dy;
+            applyZoomTransform();
+          }
+          return;
+        }
+
         if (rState.pointerMode === "trackpad") {
           // Relative trackpad movement with subtle velocity acceleration
           const vpW = Math.max(240, vp.clientWidth);
@@ -1426,7 +1599,7 @@
           updateVirtualCursorPosition();
 
           const now = performance.now();
-          const minGap = rState.transport === "webrtc" ? 8 : 18;
+          const minGap = getPointerMoveMinGapMs(true);
           if (now - lastMoveSent >= minGap) {
             lastMoveSent = now;
             sendWsJson({ t: "mouse", a: "move", x: rState.cursorX, y: rState.cursorY });
@@ -1446,7 +1619,7 @@
               sendWsJson({ t: "mouse", a: "down", x: pt.x, y: pt.y, b: "left" });
             } else {
               const now = performance.now();
-              const minGap = rState.transport === "webrtc" ? 8 : 18;
+              const minGap = getPointerMoveMinGapMs(true);
               if (now - lastMoveSent >= minGap) {
                 lastMoveSent = now;
                 sendWsJson({ t: "mouse", a: "move", x: pt.x, y: pt.y });
@@ -1462,6 +1635,9 @@
       "touchend",
       (e) => {
         if (!rState.connected) return;
+        if (e.target.closest(FLOATING_HUD_SEL)) {
+          return;
+        }
         clearLongPress();
 
         if (tDirectDragging) {
@@ -1476,6 +1652,16 @@
         }
 
         if (!tMoved && !longPressFired && performance.now() - tStartTime < 420) {
+          if (isAiControlMode()) {
+            if (isAiBusy()) return;
+            const pt = clientPointToNormalized(tStartX, tStartY);
+            rState.cursorX = pt.x;
+            rState.cursorY = pt.y;
+            showTapRipple(pt.x, pt.y, false);
+            sendWsJson({ t: "mouse", a: "click", x: pt.x, y: pt.y, b: "left" });
+            return;
+          }
+
           const btn = rState.rightClickArmed ? "right" : "left";
           if (rState.rightClickArmed) {
             setRightClickArmed(false);
@@ -1556,7 +1742,7 @@
     }
 
     if (rState.immersive) {
-      const elFs = dom.remoteStageWrap;
+      const elFs = document.documentElement;
       if (elFs && elFs.requestFullscreen && !/iPhone/i.test(navigator.userAgent || "")) {
         elFs.requestFullscreen().catch(() => {});
       }
@@ -1617,6 +1803,7 @@
     if (dom.remoteSection) {
       dom.remoteSection.hidden = !rState.active;
     }
+    syncBodyConnectedShell();
 
     if (rState.active) {
       if (rState.wantConnected && !rState.connected && !rState.connecting) {
@@ -1651,6 +1838,20 @@
       authForm.addEventListener("submit", handleConnectSubmit);
     }
 
+    if (dom.remoteMonitorCycleBtn) {
+      dom.remoteMonitorCycleBtn.addEventListener("click", () => {
+        if (!rState.monitors || rState.monitors.length <= 1) return;
+        const idx = rState.monitors.findIndex((m) => m.id === rState.activeMonitor);
+        const nextIdx = (idx + 1) % rState.monitors.length;
+        const nextMon = rState.monitors[nextIdx];
+        if (!nextMon) return;
+        rState.activeMonitor = nextMon.id;
+        renderMonitorButtons();
+        sendWsJson({ t: "cfg", monitor: nextMon.id });
+        notifyToast(`已切换至 ${getMonitorShortLabel(nextMon, nextIdx)}`);
+      });
+    }
+
     dom.remoteQualityBtns.forEach((btn) => {
       btn.addEventListener("click", () => {
         const q = btn.getAttribute("data-remote-quality");
@@ -1658,7 +1859,7 @@
         rState.userPickedQuality = true;
         rState.quality = q;
         syncQualityButtons();
-        sendWsJson({ t: "cfg", quality: q });
+        sendWsJson({ t: "cfg", quality: q, max_fps: getDesiredMaxFps() });
       });
     });
 
@@ -1674,13 +1875,45 @@
         syncPointerModeUI();
       });
     }
+    if (dom.remotePointerModeBtns) {
+      dom.remotePointerModeBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const m = btn.getAttribute("data-pointer-mode");
+          if (m === "direct" || m === "trackpad") {
+            rState.pointerMode = m;
+            syncPointerModeUI();
+          }
+        });
+      });
+    }
 
-    if (dom.remoteShortcutsToggleBtn && dom.remoteShortcutsBar) {
-      dom.remoteShortcutsToggleBtn.addEventListener("click", () => {
-        const nextHidden = !dom.remoteShortcutsBar.hidden;
-        dom.remoteShortcutsBar.hidden = nextHidden;
-        dom.remoteShortcutsToggleBtn.classList.toggle("active", !nextHidden);
-        dom.remoteShortcutsToggleBtn.setAttribute("aria-expanded", !nextHidden ? "true" : "false");
+    function toggleShortcutsBar(forceOpen) {
+      if (!dom.remoteShortcutsBar) return;
+      const open = typeof forceOpen === "boolean" ? forceOpen : dom.remoteShortcutsBar.hidden;
+      dom.remoteShortcutsBar.hidden = !open;
+      if (dom.remoteShortcutsToggleBtn) {
+        dom.remoteShortcutsToggleBtn.classList.toggle("active", open);
+        dom.remoteShortcutsToggleBtn.setAttribute("aria-expanded", open ? "true" : "false");
+      }
+      if (dom.remoteMobileShortcutsBtn) {
+        dom.remoteMobileShortcutsBtn.classList.toggle("active", open);
+        dom.remoteMobileShortcutsBtn.setAttribute("aria-expanded", open ? "true" : "false");
+      }
+      setTimeout(fitCanvasLayout, 20);
+    }
+
+    if (dom.remoteShortcutsToggleBtn) {
+      dom.remoteShortcutsToggleBtn.addEventListener("click", () => toggleShortcutsBar());
+    }
+    if (dom.remoteMobileShortcutsBtn) {
+      dom.remoteMobileShortcutsBtn.addEventListener("click", () => toggleShortcutsBar());
+    }
+    if (dom.remoteMobileToolsBtn && dom.remoteMobileToolsDrawer) {
+      dom.remoteMobileToolsBtn.addEventListener("click", () => {
+        const open = dom.remoteMobileToolsDrawer.hidden;
+        dom.remoteMobileToolsDrawer.hidden = !open;
+        dom.remoteMobileToolsBtn.classList.toggle("active", open);
+        dom.remoteMobileToolsBtn.setAttribute("aria-expanded", open ? "true" : "false");
         setTimeout(fitCanvasLayout, 20);
       });
     }
@@ -1688,6 +1921,9 @@
     function toggleKeyDrawer(forceOpen) {
       if (!dom.remoteKeyDrawer) return;
       const open = typeof forceOpen === "boolean" ? forceOpen : dom.remoteKeyDrawer.hidden;
+      if (open && window.LanBridgeAI && typeof window.LanBridgeAI.closeDrawer === "function") {
+        window.LanBridgeAI.closeDrawer();
+      }
       dom.remoteKeyDrawer.hidden = !open;
       if (dom.remoteKeyboardToggleBtn) {
         dom.remoteKeyboardToggleBtn.classList.toggle("active", open);
@@ -1817,6 +2053,7 @@
 
     window.addEventListener("resize", () => {
       if (rState.active && rState.connected) {
+        updateTelemetryBadge();
         fitCanvasLayout();
       }
     });
@@ -1873,11 +2110,53 @@
     bindLifecycleRecovery();
     syncQualityButtons();
     syncPointerModeUI();
+    probeClientDisplayHz();
+  }
+
+  function closeAllManualDrawers() {
+    if (dom.remoteKeyDrawer && !dom.remoteKeyDrawer.hidden) {
+      dom.remoteKeyDrawer.hidden = true;
+      if (dom.remoteKeyboardToggleBtn) {
+        dom.remoteKeyboardToggleBtn.classList.remove("active");
+        dom.remoteKeyboardToggleBtn.setAttribute("aria-expanded", "false");
+      }
+      if (dom.dockKeyboardBtn) {
+        dom.dockKeyboardBtn.classList.remove("active");
+      }
+    }
+    if (dom.remoteMobileToolsDrawer && !dom.remoteMobileToolsDrawer.hidden) {
+      dom.remoteMobileToolsDrawer.hidden = true;
+      if (dom.remoteMobileToolsBtn) {
+        dom.remoteMobileToolsBtn.classList.remove("active");
+        dom.remoteMobileToolsBtn.setAttribute("aria-expanded", "false");
+      }
+    }
+    if (dom.remoteShortcutsBar && !dom.remoteShortcutsBar.hidden) {
+      dom.remoteShortcutsBar.hidden = true;
+      if (dom.remoteShortcutsToggleBtn) {
+        dom.remoteShortcutsToggleBtn.classList.remove("active");
+        dom.remoteShortcutsToggleBtn.setAttribute("aria-expanded", "false");
+      }
+      if (dom.remoteMobileShortcutsBtn) {
+        dom.remoteMobileShortcutsBtn.classList.remove("active");
+        dom.remoteMobileShortcutsBtn.setAttribute("aria-expanded", "false");
+      }
+    }
   }
 
   window.LanBridgeRemote = {
     setActive: setRemoteViewActive,
     isActive: () => rState.active,
+    isConnected: () => rState.connected,
+    getToken: () => rState.token || localStorage.getItem(TOKEN_STORAGE_KEY) || "",
+    getActiveMonitor: () => rState.activeMonitor || 0,
+    fitLayout: () => {
+      syncPointerModeUI();
+      setTimeout(fitCanvasLayout, 25);
+    },
+    refreshTelemetry: updateTelemetryBadge,
+    closeKeyDrawer: closeAllManualDrawers,
+    closeManualDrawers: closeAllManualDrawers,
     refreshStatus: refreshRemoteStatus,
     onHostAlive: handleMobileWakeOrHostAlive,
   };

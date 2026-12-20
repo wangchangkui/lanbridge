@@ -52,7 +52,7 @@ private final class LanBridgeMacH264Streamer: NSObject, SCStreamOutput, SCStream
     ) -> Int32 {
         let targetW = max(64, width & ~1)
         let targetH = max(64, height & ~1)
-        let targetFps = max(15, min(60, fps))
+        let targetFps = max(15, min(240, fps))
         let targetBitrate = max(800_000, bitrate)
 
         stateLock.lock()
@@ -64,6 +64,7 @@ private final class LanBridgeMacH264Streamer: NSObject, SCStreamOutput, SCStream
             && curDisplayId == displayId
             && curW == targetW
             && curH == targetH
+            && curFps == targetFps
             && curBitrate == targetBitrate
         {
             return 1
@@ -260,7 +261,8 @@ private final class LanBridgeMacH264Streamer: NSObject, SCStreamOutput, SCStream
         queueLock.unlock()
 
         guard alive, let pixBuf = cachedBuf else { return }
-        if needIdr || elapsed >= 0.020 {
+        let minIdle = max(0.004, (1.0 / Double(max(15, curFps))) * 1.15)
+        if needIdr || elapsed >= minIdle {
             encodeImageBuffer(pixBuf)
         }
     }

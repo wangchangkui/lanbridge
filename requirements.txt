@@ -1,5 +1,11 @@
 flask>=3.0.0
 Pillow>=10.0.0
 certifi>=2024.2.2
+cryptography>=42.0.0
 pywin32>=306; sys_platform == "win32"
 pyobjc-framework-Cocoa>=10.0; sys_platform == "darwin"
+pyobjc-framework-Quartz>=10.0; sys_platform == "darwin"
+# Optional semantic computer-use backends.  The agent falls back gracefully if
+# these are unavailable, but installing them enables DOM/UIA/Accessibility paths.
+websocket-client>=1.8.0
+uiautomation>=2.0.20; sys_platform == "win32"

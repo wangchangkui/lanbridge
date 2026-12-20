@@ -20,16 +20,15 @@ use capture::{enumerate_monitors, DxgiNv12Capturer};
 use encoder::MfH264Encoder;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::net::UdpSocket;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264};
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::RTCDataChannel;
+use webrtc::ice::mdns::MulticastDnsMode;
 use webrtc::ice::network_type::NetworkType;
-use webrtc::ice::udp_mux::{UDPMuxDefault, UDPMuxParams};
-use webrtc::ice::udp_network::UDPNetwork;
+use webrtc::ice::udp_network::{EphemeralUDP, UDPNetwork};
 use webrtc::interceptor::registry::Registry;
 use webrtc::media::Sample;
 use webrtc::peer_connection::configuration::RTCConfiguration;
@@ -64,20 +63,35 @@ impl QualityTier {
         }
     }
 
-    fn target_params(&self, src_w: u32, src_h: u32) -> (u32, u32, u32, u32) {
-        let (max_w, bitrate, fps) = match self {
-            Self::Smooth => (1280u32, 2_800_000u32, 60u32),
-            Self::Hd => (1920u32, 6_000_000u32, 60u32),
-            Self::Original => (2560u32, 12_000_000u32, 60u32),
+    fn target_params(&self, src_w: u32, src_h: u32, monitor_hz: u32, client_max_fps: u32) -> (u32, u32, u32, u32) {
+        let (max_w, base_bitrate) = match self {
+            Self::Smooth => (1280u32, 2_800_000u32),
+            Self::Hd => (1920u32, 6_000_000u32),
+            Self::Original => (2560u32, 12_000_000u32),
         };
-        if src_w > max_w {
+        let (ow, oh) = if src_w > max_w {
             let scale = (max_w as f64) / (src_w as f64);
-            let ow = (((src_w as f64) * scale).round() as u32 & !1).max(64);
-            let oh = (((src_h as f64) * scale).round() as u32 & !1).max(64);
-            (ow, oh, bitrate, fps)
+            let w = (((src_w as f64) * scale).round() as u32 & !1).max(64);
+            let h = (((src_h as f64) * scale).round() as u32 & !1).max(64);
+            (w, h)
         } else {
-            ((src_w & !1).max(64), (src_h & !1).max(64), bitrate, fps)
-        }
+            ((src_w & !1).max(64), (src_h & !1).max(64))
+        };
+
+        // Match physical display refresh rate up to client display ceiling and H.264 Level 5.2 macroblock ceiling
+        let host_hz = monitor_hz.clamp(30, 240);
+        let client_cap = client_max_fps.clamp(30, 240);
+        let mb_per_frame = ((ow + 15) / 16) * ((oh + 15) / 16);
+        let level52_max_fps = (2_073_600u32 / mb_per_frame.max(1)).clamp(30, 240);
+        let fps = host_hz.min(client_cap).min(level52_max_fps);
+
+        let bitrate = if fps > 60 {
+            let scaled = (base_bitrate as f64) * ((fps as f64) / 60.0).powf(0.65);
+            (scaled.round() as u32).min(32_000_000)
+        } else {
+            base_bitrate
+        };
+        (ow, oh, bitrate, fps)
     }
 }
 
@@ -95,6 +109,7 @@ struct EngineContext {
     active_peers: AtomicU32,
     monitor_id: AtomicI32,
     quality_code: AtomicU32, // 0 = smooth, 1 = hd, 2 = original
+    client_max_fps: AtomicU32,
     force_idr: AtomicBool,
     reconfig_needed: AtomicBool,
     monitors: RwLock<Vec<MonitorDescriptor>>,
@@ -144,6 +159,7 @@ impl EngineContext {
                 y: 0,
                 w: 1920,
                 h: 1080,
+                hz: 60,
                 primary: true,
                 adapter_idx: 0,
                 output_idx: 0,
@@ -169,6 +185,8 @@ struct OfferPayload {
     quality: Option<String>,
     #[serde(default)]
     monitor: Option<i32>,
+    #[serde(default)]
+    max_fps: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -179,11 +197,20 @@ struct AnswerPayload {
     active_monitor: i32,
     screen_w: u32,
     screen_h: u32,
+    target_fps: u32,
     quality: String,
 }
 
 #[cfg(windows)]
 fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle) {
+    let (sample_tx, mut sample_rx) = tokio::sync::mpsc::channel::<Sample>(4);
+    let track_writer = Arc::clone(&ctx.video_track);
+    rt_handle.spawn(async move {
+        while let Some(sample) = sample_rx.recv().await {
+            let _ = track_writer.write_sample(&sample).await;
+        }
+    });
+
     std::thread::Builder::new()
         .name("lanbridge-dxgi-h264".into())
         .spawn(move || {
@@ -194,6 +221,7 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
 
             let mut capturer: Option<DxgiNv12Capturer> = None;
             let mut encoder: Option<MfH264Encoder> = None;
+            let mut active_fps = 60u32;
             let mut nv12_buf = Vec::new();
             let mut last_mon_scan = Instant::now();
             let mut next_deadline = Instant::now();
@@ -218,23 +246,26 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
 
                 let mon = ctx.active_monitor();
                 let tier = ctx.current_quality();
-                let (out_w, out_h, bitrate, fps) = tier.target_params(mon.w, mon.h);
-                let frame_budget = Duration::from_nanos(1_000_000_000 / (fps as u64));
+                let client_cap = ctx.client_max_fps.load(Ordering::Relaxed);
+                let (out_w, out_h, bitrate, req_fps) =
+                    tier.target_params(mon.w, mon.h, mon.hz, client_cap);
 
                 let reconfig = ctx.reconfig_needed.swap(false, Ordering::AcqRel);
                 let mon_changed = capturer.as_ref().map_or(true, |c| c.mon.id != mon.id);
                 let size_changed = capturer
                     .as_ref()
                     .map_or(true, |c| c.out_w != out_w || c.out_h != out_h);
+                let fps_changed = active_fps != req_fps;
 
                 if mon_changed {
                     capturer = None;
                     encoder = None;
                     match (
                         DxgiNv12Capturer::new(mon.clone(), out_w, out_h),
-                        MfH264Encoder::new(out_w, out_h, fps, bitrate),
+                        MfH264Encoder::new(out_w, out_h, req_fps, bitrate),
                     ) {
                         (Ok(cap), Ok(enc)) => {
+                            active_fps = enc.actual_fps;
                             capturer = Some(cap);
                             encoder = Some(enc);
                             ctx.force_idr.store(true, Ordering::Release);
@@ -252,8 +283,7 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
                             continue;
                         }
                     }
-                } else if reconfig || size_changed || encoder.is_none() {
-                    // Fast in-place quality switch without dropping IDXGIOutputDuplication or cached VRAM texture!
+                } else if reconfig || size_changed || fps_changed || encoder.is_none() {
                     if let Some(cap) = capturer.as_mut() {
                         if let Err(e) = cap.resize_output(out_w, out_h) {
                             eprintln!("[lanbridge-rtc] resize_output error: {e}");
@@ -262,8 +292,9 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
                             continue;
                         }
                     }
-                    match MfH264Encoder::new(out_w, out_h, fps, bitrate) {
+                    match MfH264Encoder::new(out_w, out_h, req_fps, bitrate) {
                         Ok(enc) => {
+                            active_fps = enc.actual_fps;
                             encoder = Some(enc);
                             ctx.force_idr.store(true, Ordering::Release);
                             next_deadline = Instant::now();
@@ -277,6 +308,9 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
                     }
                 }
 
+                let eff_fps = encoder.as_ref().map(|e| e.actual_fps).unwrap_or(active_fps).max(15);
+                let frame_budget = Duration::from_nanos(1_000_000_000 / (eff_fps as u64));
+
                 let cap = capturer.as_mut().unwrap();
                 let enc = encoder.as_mut().unwrap();
 
@@ -285,11 +319,11 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
                         let force_key = ctx.force_idr.swap(false, Ordering::AcqRel);
                         if let Ok(nal_packets) = enc.encode_nv12(&nv12_buf, force_key) {
                             for packet in nal_packets {
-                                let _ = rt_handle.block_on(ctx.video_track.write_sample(&Sample {
+                                let _ = sample_tx.try_send(Sample {
                                     data: packet,
                                     duration: frame_budget,
                                     ..Default::default()
-                                }));
+                                });
                             }
                         }
                     }
@@ -356,7 +390,9 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
 
                 let mon = ctx.active_monitor();
                 let tier = ctx.current_quality();
-                let (out_w, out_h, bitrate, fps) = tier.target_params(mon.w, mon.h);
+                let client_cap = ctx.client_max_fps.load(Ordering::Relaxed);
+                let (out_w, out_h, bitrate, fps) =
+                    tier.target_params(mon.w, mon.h, mon.hz, client_cap);
                 let frame_budget = Duration::from_nanos(1_000_000_000 / (fps as u64));
 
                 let _ = ctx.reconfig_needed.swap(false, Ordering::AcqRel);
@@ -463,18 +499,34 @@ fn wire_data_channel(ctx: Arc<EngineContext>, dc: Arc<RTCDataChannel>, last_seen
                     if let Some(q_str) = val.get("quality").and_then(|v| v.as_str()) {
                         ctx_inner.set_quality(QualityTier::from_name(q_str));
                     }
+                    if let Some(mfps) = val.get("max_fps").and_then(|v| v.as_u64()) {
+                        let clamped = (mfps as u32).clamp(30, 240);
+                        let prev_f = ctx_inner.client_max_fps.swap(clamped, Ordering::Relaxed);
+                        if prev_f != clamped {
+                            ctx_inner.reconfig_needed.store(true, Ordering::Release);
+                            ctx_inner.force_idr.store(true, Ordering::Release);
+                        }
+                    }
                     let mons = query_host_monitors();
                     if !mons.is_empty() {
                         *ctx_inner.monitors.write().unwrap() = mons.clone();
                     }
                     let active = ctx_inner.active_monitor();
+                    let tier = ctx_inner.current_quality();
+                    let (_, _, _, target_fps) = tier.target_params(
+                        active.w,
+                        active.h,
+                        active.hz,
+                        ctx_inner.client_max_fps.load(Ordering::Relaxed),
+                    );
                     let hello = json!({
                         "type": "hello",
                         "monitors": *ctx_inner.monitors.read().unwrap(),
                         "active_monitor": active.id,
                         "screen_w": active.w,
                         "screen_h": active.h,
-                        "quality": ctx_inner.current_quality().as_name(),
+                        "target_fps": target_fps,
+                        "quality": tier.as_name(),
                     });
                     let _ = dc_out.send_text(hello.to_string()).await;
                 }
@@ -500,6 +552,14 @@ async fn offer_handler(
 ) -> Result<Json<AnswerPayload>, (axum::http::StatusCode, String)> {
     if let Some(ref q) = req.quality {
         ctx.set_quality(QualityTier::from_name(q));
+    }
+    if let Some(mfps) = req.max_fps {
+        let clamped = mfps.clamp(30, 240);
+        let prev_f = ctx.client_max_fps.swap(clamped, Ordering::Relaxed);
+        if prev_f != clamped {
+            ctx.reconfig_needed.store(true, Ordering::Release);
+            ctx.force_idr.store(true, Ordering::Release);
+        }
     }
     if let Some(mid) = req.monitor {
         let prev = ctx.monitor_id.swap(mid, Ordering::Relaxed);
@@ -634,6 +694,13 @@ async fn offer_handler(
         .ok_or((axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Missing local SDP".into()))?;
 
     let active_mon = ctx.active_monitor();
+    let tier = ctx.current_quality();
+    let (_, _, _, target_fps) = tier.target_params(
+        active_mon.w,
+        active_mon.h,
+        active_mon.hz,
+        ctx.client_max_fps.load(Ordering::Relaxed),
+    );
     let mons = ctx.monitors.read().unwrap().clone();
     Ok(Json(AnswerPayload {
         ok: true,
@@ -642,7 +709,8 @@ async fn offer_handler(
         active_monitor: active_mon.id,
         screen_w: active_mon.w,
         screen_h: active_mon.h,
-        quality: ctx.current_quality().as_name().to_string(),
+        target_fps,
+        quality: tier.as_name().to_string(),
     }))
 }
 
@@ -657,9 +725,13 @@ pub fn run_standalone_cli() -> Result<(), Box<dyn std::error::Error>> {
         let mons = query_host_monitors();
         println!("Monitors: {:?}", mons);
         let mon = mons.first().expect("No monitor found").clone();
-        let (ow, oh, br, fps) = QualityTier::Hd.target_params(mon.w, mon.h);
+        let (ow, oh, br, fps) = QualityTier::Hd.target_params(mon.w, mon.h, mon.hz, 240);
         let mut cap = DxgiNv12Capturer::new(mon, ow, oh).expect("DXGI init failed");
         let mut enc = MfH264Encoder::new(ow, oh, fps, br).expect("MF H264 init failed");
+        println!(
+            "Negotiated encoder: {ow}x{oh} @ {} FPS (requested {fps} FPS, bitrate {br})",
+            enc.actual_fps
+        );
         let mut buf = Vec::new();
         for _ in 0..15 {
             if matches!(cap.capture_nv12(50, &mut buf), Ok(true)) {
@@ -715,7 +787,8 @@ async fn run_webrtc_server(ctrl_port: u16, udp_port: u16) -> Result<(), Box<dyn 
     ];
     let mut m = MediaEngine::default();
     for (pt, fmtp) in [
-        (102u8, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"),
+        (102u8, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e034"),
+        (103u8, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"),
         (104u8, "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f"),
         (106u8, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"),
         (108u8, "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f"),
@@ -739,17 +812,42 @@ async fn run_webrtc_server(ctrl_port: u16, udp_port: u16) -> Result<(), Box<dyn 
     let mut registry = Registry::new();
     registry = register_default_interceptors(registry, &mut m)?;
 
-    // Single-port IPv4 UDP Mux across Loopback (127.0.0.1), LAN (192.168.x.x), and Tailscale (100.x.x.x).
-    // Filter out dead 169.254.x.x APIPA adapters and IPv6 addresses so ICE connects in < 5ms.
+    // Per-interface IPv4 UDP binding across physical LAN/Wi-Fi (192.168.x.x / 10.x.x.x) and Tailscale (100.x.x.x).
+    // Binding each candidate socket directly to its own interface IP (instead of a single 0.0.0.0 wildcard socket)
+    // pins outgoing source IPs and prevents proxy TUN drivers (sing-box / Clash / Mihomo) or multi-NIC routing
+    // from misrouting STUN/RTP packets. Also enables QueryOnly mDNS so browser .local candidates resolve on LAN/localhost.
     let mut se = SettingEngine::default();
     se.set_network_types(vec![NetworkType::Udp4]);
+    se.set_ice_multicast_dns_mode(MulticastDnsMode::QueryOnly);
+    se.set_interface_filter(Box::new(|iface_name: &str| {
+        let lower = iface_name.to_ascii_lowercase();
+        let blocked = [
+            "singbox",
+            "wintun",
+            "clash",
+            "mihomo",
+            "vethernet",
+            "wsl",
+            "hyper-v",
+            "docker",
+            "vmware",
+            "vbox",
+            "virtualbox",
+            "npcap",
+        ];
+        !blocked.iter().any(|kw| lower.contains(kw))
+    }));
     se.set_ip_filter(Box::new(|ip: IpAddr| match ip {
-        IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_unspecified() && !v4.is_multicast(),
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            // Exclude 198.18.0.0/15 (sing-box / Clash TUN fake-ip subnet), APIPA 169.254.x.x, 0.0.0.0, multicast
+            let is_tun_fakeip = oct[0] == 198 && (oct[1] == 18 || oct[1] == 19);
+            !v4.is_link_local() && !v4.is_unspecified() && !v4.is_multicast() && !is_tun_fakeip
+        }
         IpAddr::V6(_) => false,
     }));
-    if let Ok(udp_sock) = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], udp_port))).await {
-        let udp_mux = UDPMuxDefault::new(UDPMuxParams::new(udp_sock));
-        se.set_udp_network(UDPNetwork::Muxed(udp_mux));
+    if let Ok(eph) = EphemeralUDP::new(udp_port, udp_port.saturating_add(63)) {
+        se.set_udp_network(UDPNetwork::Ephemeral(eph));
     }
 
     let webrtc_api = APIBuilder::new()
@@ -764,7 +862,7 @@ async fn run_webrtc_server(ctrl_port: u16, udp_port: u16) -> Result<(), Box<dyn 
             clock_rate: 90000,
             channels: 0,
             sdp_fmtp_line:
-                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_owned(),
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e034".to_owned(),
             rtcp_feedback: vec![],
         },
         "video".to_owned(),
@@ -782,6 +880,7 @@ async fn run_webrtc_server(ctrl_port: u16, udp_port: u16) -> Result<(), Box<dyn 
         active_peers: AtomicU32::new(0),
         monitor_id: AtomicI32::new(default_mon_id),
         quality_code: AtomicU32::new(1),
+        client_max_fps: AtomicU32::new(240),
         force_idr: AtomicBool::new(true),
         reconfig_needed: AtomicBool::new(true),
         monitors: RwLock::new(initial_mons),

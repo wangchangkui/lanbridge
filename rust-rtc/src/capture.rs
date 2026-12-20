@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+fn default_monitor_hz() -> u32 {
+    60
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitorDescriptor {
     pub id: i32,
@@ -10,6 +14,8 @@ pub struct MonitorDescriptor {
     pub y: i32,
     pub w: u32,
     pub h: u32,
+    #[serde(default = "default_monitor_hz")]
+    pub hz: u32,
     pub primary: bool,
     #[serde(skip)]
     pub adapter_idx: u32,
@@ -22,15 +28,16 @@ mod win_dxgi {
     use super::MonitorDescriptor;
     use std::mem::ManuallyDrop;
     use std::ptr;
-    use windows::core::Interface;
+    use windows::core::{Interface, PCWSTR};
     use windows::Win32::Foundation::{POINT, RECT, TRUE};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
     use windows::Win32::Graphics::Direct3D11::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::Win32::Graphics::Dxgi::*;
     use windows::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplaySettingsW,
+        GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEVMODEW,
+        DIB_RGB_COLORS, ENUM_CURRENT_SETTINGS, SRCCOPY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{CURSORINFO, CURSOR_SHOWING, GetCursorInfo};
 
@@ -58,7 +65,7 @@ mod win_dxgi {
     ];
 
     pub fn enumerate_monitors() -> Vec<MonitorDescriptor> {
-        let mut raw: Vec<(bool, i32, i32, u32, u32, u32, u32)> = Vec::new();
+        let mut raw: Vec<(bool, i32, i32, u32, u32, u32, u32, u32)> = Vec::new();
         unsafe {
             let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
                 return Vec::new();
@@ -73,7 +80,23 @@ mod win_dxgi {
                             let w = (rc.right - rc.left).max(1) as u32;
                             let h = (rc.bottom - rc.top).max(1) as u32;
                             let is_primary = rc.left == 0 && rc.top == 0;
-                            raw.push((is_primary, rc.left, rc.top, w, h, a_idx, o_idx));
+                            let mut hz = 60u32;
+                            let mut dm = DEVMODEW {
+                                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                                ..Default::default()
+                            };
+                            if EnumDisplaySettingsW(
+                                PCWSTR(desc.DeviceName.as_ptr()),
+                                ENUM_CURRENT_SETTINGS,
+                                &mut dm,
+                            )
+                            .as_bool()
+                            {
+                                if (24..=500).contains(&dm.dmDisplayFrequency) {
+                                    hz = dm.dmDisplayFrequency;
+                                }
+                            }
+                            raw.push((is_primary, rc.left, rc.top, w, h, hz, a_idx, o_idx));
                         }
                     }
                     o_idx += 1;
@@ -86,11 +109,11 @@ mod win_dxgi {
 
         raw.into_iter()
             .enumerate()
-            .map(|(idx, (primary, x, y, w, h, adapter_idx, output_idx))| {
+            .map(|(idx, (primary, x, y, w, h, hz, adapter_idx, output_idx))| {
                 let label = if primary {
-                    format!("主屏 ({w}×{h})")
+                    format!("主屏 ({w}×{h} · {hz}Hz)")
                 } else {
-                    format!("副屏 {} ({w}×{h})", idx + 1)
+                    format!("副屏 {} ({w}×{h} · {hz}Hz)", idx + 1)
                 };
                 MonitorDescriptor {
                     id: idx as i32,
@@ -100,6 +123,7 @@ mod win_dxgi {
                     y,
                     w,
                     h,
+                    hz,
                     primary,
                     adapter_idx,
                     output_idx,

@@ -165,6 +165,20 @@ flowchart LR
     RTC <==>|"60FPS H.264 视频流 + 双 DataChannel\n纯 P2P UDP (:18788)"| Clients
 ```
 
+### AI 电脑操控的混合执行路径
+
+AI 操控会优先执行模型返回的语义定位字段。网页在检测到 Chrome / Edge DevTools 端点时使用 DOM，Windows 使用 UI Automation，macOS 使用 Accessibility API。语义控件不可用时，系统会回退到截图坐标和原生鼠标键盘注入。
+
+网页 DOM 后端是可选能力。启动 Chrome 或 Edge 时加入 `--remote-debugging-port=9222`，或设置 `LANBRIDGE_CDP_URL` 指向已有的 CDP 地址。没有调试端点时，Windows 网页仍会尝试通过 UI Automation 访问可见控件，最后才使用坐标。
+
+模型可以返回这些语义字段：
+
+```json
+{"action":"click","target":"提交","role":"button"}
+```
+
+`target`、`role`、`name`、`selector` 和 `automation_id` 用于语义定位。`x`、`y` 只作为找不到控件时的视觉回退坐标。
+
 ---
 
 ## 快速开始
@@ -248,6 +262,8 @@ lanbridge/
 ├── updater.py             # 国内免翻墙双通道查更新、多镜像测速下载、SHA-256 校验与三端原地覆盖更新引擎
 ├── version.py             # 全局版本号标识（构建 Release 时自动对齐 Git 标签）
 ├── remote_control.py      # 远程桌面 PIN/HMAC 鉴权、Rust WebRTC 守护桥接与跨平台脏矩形兼容流
+├── ui_automation.py       # 浏览器 DOM / Windows UIA / macOS Accessibility 混合语义执行器
+├── tests/                 # Computer Use 混合执行器基础测试
 ├── rust-rtc/              # 原生 Rust 60 FPS WebRTC 内核 (DXGI + D3D11 NV12 + MF H.264 + UDP Mux)
 ├── screenshot_tool.py     # Ctrl+1 全局热键、多屏捕获、DWM 窗口吸附与 2x 抗锯齿标注工作台
 ├── long_screenshot.py     # 鼠标滚轮驱动高频长截图去重拼接引擎与隐身悬浮预览面板

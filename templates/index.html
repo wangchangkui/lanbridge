@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <title>LanBridge · 局域网剪贴板、传文件与远程桌面</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=15">
+  <title>LanBridge · 局域网剪贴板、传文件与 AI 远程桌面</title>
+  <link rel="stylesheet" href="/static/css/style.css?v=26">
 </head>
 <body>
   <!-- Top Utility Bar -->
@@ -315,44 +315,64 @@
 
     <!-- 2. Live Interactive Remote Desktop Stage -->
     <div id="remoteStageWrap" class="remote-stage-wrap" hidden>
-      <!-- Top Control & Telemetry Strip -->
+      <!-- Single-Row Progressive Top Bar (Never wraps into multi-row clutter on mobile) -->
       <div class="remote-topbar">
         <div class="remote-topbar-left">
-          <div class="remote-live-pill" role="status" aria-live="off">
+          <div id="remoteLivePill" class="remote-live-pill" role="status" aria-live="polite">
             <span class="remote-live-dot" aria-hidden="true"></span>
-            <span id="remoteFpsBadge">实时就绪</span>
+            <span id="remoteFpsBadge">实时</span>
           </div>
-          <div id="remoteMonitorGroup" class="remote-seg-group" role="group" aria-label="显示器切换" hidden></div>
+          <div id="remoteMonitorGroup" class="remote-seg-group desktop-monitor-group" role="group" aria-label="显示器切换" hidden></div>
+          <button id="remoteMonitorCycleBtn" type="button" class="mobile-monitor-cycle" hidden title="点击切换显示器"></button>
         </div>
 
         <div class="remote-topbar-right">
-          <div class="remote-seg-group" role="group" aria-label="画质档位">
-            <button type="button" class="r-pill" data-remote-quality="smooth" aria-pressed="false">流畅</button>
-            <button type="button" class="r-pill active" data-remote-quality="hd" aria-pressed="true">高清</button>
-            <button type="button" class="r-pill" data-remote-quality="original" aria-pressed="false">原画</button>
+          <!-- Primary Mode Switch: Manual Touchpad vs Clean AI Teleoperation -->
+          <div class="remote-seg-group mode-switch-group" role="tablist" aria-label="操控模式">
+            <button id="ctrlModeManualBtn" type="button" class="r-pill active" role="tab" aria-selected="true">手动</button>
+            <button id="ctrlModeAiBtn" type="button" class="r-pill ai-mode-pill" role="tab" aria-selected="false">AI</button>
           </div>
 
-          <div class="remote-seg-group" role="group" aria-label="触控指针模式">
-            <button id="remoteModeDirectBtn" type="button" class="r-pill" title="手指点哪里就点哪里" aria-pressed="false">直点</button>
-            <button id="remoteModeTrackpadBtn" type="button" class="r-pill" title="滑动手指移动虚拟光标，精准点击细小按钮" aria-pressed="true">触控板</button>
+          <!-- Manual-Only Controls (Completely hidden in AI Mode) -->
+          <div id="remoteManualTopTools" class="manual-only-tools">
+            <div class="remote-seg-group desktop-inline-tool" role="group" aria-label="画质档位">
+              <button type="button" class="r-pill" data-remote-quality="smooth" aria-pressed="false">流畅</button>
+              <button type="button" class="r-pill active" data-remote-quality="hd" aria-pressed="true">高清</button>
+              <button type="button" class="r-pill" data-remote-quality="original" aria-pressed="false">原画</button>
+            </div>
+
+            <div class="remote-seg-group desktop-inline-tool" role="group" aria-label="触控指针模式">
+              <button id="remoteModeDirectBtn" type="button" class="r-pill" title="手指点哪里就点哪里" aria-pressed="false">直点</button>
+              <button id="remoteModeTrackpadBtn" type="button" class="r-pill" title="滑动手指移动虚拟光标，精准点击细小按钮" aria-pressed="true">触控板</button>
+            </div>
+
+            <button id="remoteShortcutsToggleBtn" type="button" class="r-ctrl-btn desktop-inline-tool" aria-expanded="false" aria-controls="remoteShortcutsBar" title="展开系统快捷键栏">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+              </svg>
+              <span>快捷指令</span>
+            </button>
+
+            <button id="remoteKeyboardToggleBtn" type="button" class="r-ctrl-btn desktop-inline-tool" aria-expanded="false" aria-controls="remoteKeyDrawer" title="打开文字与功能键输入栏">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="2" y="4" width="20" height="16" rx="2"/>
+                <path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"/>
+              </svg>
+              <span>键盘</span>
+            </button>
+
+            <!-- Compact Mobile Manual Tools Drawer Trigger -->
+            <button id="remoteMobileToolsBtn" type="button" class="r-ctrl-btn mobile-only-tool" aria-expanded="false" aria-controls="remoteMobileToolsDrawer" aria-label="展开画质与快捷键选项" title="画质、触控模式与快捷键">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
+                <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
+                <line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/>
+                <line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>
+              </svg>
+            </button>
           </div>
 
-          <button id="remoteShortcutsToggleBtn" type="button" class="r-ctrl-btn" aria-expanded="false" aria-controls="remoteShortcutsBar" title="展开系统快捷键栏">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
-            </svg>
-            <span>快捷指令</span>
-          </button>
-
-          <button id="remoteKeyboardToggleBtn" type="button" class="r-ctrl-btn" aria-expanded="false" aria-controls="remoteKeyDrawer" title="打开文字与功能键输入栏">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="2" y="4" width="20" height="16" rx="2"/>
-              <path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"/>
-            </svg>
-            <span>键盘</span>
-          </button>
-
-          <button id="remoteFullscreenBtn" type="button" class="r-ctrl-btn" aria-pressed="false" title="进入沉浸全屏模式">
+          <button id="remoteFullscreenBtn" type="button" class="r-ctrl-btn icon-compact" aria-pressed="false" aria-label="全屏显示" title="进入沉浸全屏模式">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="15 3 21 3 21 9"/>
               <polyline points="9 21 3 21 3 15"/>
@@ -362,13 +382,29 @@
             <span>全屏</span>
           </button>
 
-          <button id="remoteDisconnectBtn" type="button" class="r-ctrl-btn danger" title="断开远程连接">
+          <button id="remoteDisconnectBtn" type="button" class="r-ctrl-btn danger icon-compact" aria-label="断开远程连接" title="断开远程连接">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
               <line x1="12" y1="2" x2="12" y2="12"/>
             </svg>
             <span>断开</span>
           </button>
+        </div>
+      </div>
+
+      <!-- Mobile Collapsible Manual Options Strip (Hidden by default & hidden in AI Mode) -->
+      <div id="remoteMobileToolsDrawer" class="remote-mobile-tools-drawer" hidden>
+        <div class="rmt-row">
+          <div class="remote-seg-group" role="group" aria-label="移动端画质档位">
+            <button type="button" class="r-pill" data-remote-quality="smooth" aria-pressed="false">流畅</button>
+            <button type="button" class="r-pill active" data-remote-quality="hd" aria-pressed="true">高清</button>
+            <button type="button" class="r-pill" data-remote-quality="original" aria-pressed="false">原画</button>
+          </div>
+          <div class="remote-seg-group" role="group" aria-label="移动端指针模式">
+            <button type="button" class="r-pill" data-pointer-mode="direct" aria-pressed="false">直点</button>
+            <button type="button" class="r-pill active" data-pointer-mode="trackpad" aria-pressed="true">触控板</button>
+          </div>
+          <button id="remoteMobileShortcutsBtn" type="button" class="r-ctrl-btn" aria-expanded="false">快捷键</button>
         </div>
       </div>
 
@@ -386,12 +422,12 @@
         <button type="button" class="r-hotkey-chip warn" data-remote-hotkey="lock">锁定电脑 (Win+L)</button>
       </div>
 
-      <!-- Main Screen Canvas Viewport -->
+      <!-- Main Screen Canvas Viewport (100% Unobstructed in AI Mode!) -->
       <div id="remoteViewport" class="remote-viewport" tabindex="0" aria-label="远程电脑实时画面">
         <div id="remoteCanvasWrap" class="remote-canvas-wrap">
           <video id="remoteVideo" class="remote-video" playsinline webkit-playsinline autoplay muted hidden></video>
           <canvas id="remoteCanvas" class="remote-canvas"></canvas>
-          <!-- Virtual Trackpad Pointer (visible in Trackpad Mode) -->
+          <!-- Virtual Trackpad Pointer (visible in Manual Trackpad Mode) -->
           <div id="virtualCursor" class="virtual-cursor" hidden aria-hidden="true">
             <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
               <path d="M4 2L19 11.5L11.5 13.5L15 21L12 22.2L8.5 14.7L4 19V2Z" fill="#0F172A" stroke="#FFFFFF" stroke-width="2" stroke-linejoin="round"/>
@@ -399,9 +435,34 @@
           </div>
           <!-- Tap Feedback Ring -->
           <div id="touchRipple" class="touch-ripple" aria-hidden="true"></div>
+          <!-- AI Computer Use Target Reticle (locked 1:1 to normalized desktop coordinates) -->
+          <div id="aiTargetReticle" class="ai-target-reticle" hidden aria-hidden="true">
+            <span class="ai-reticle-ring"></span>
+            <span class="ai-reticle-core"></span>
+          </div>
         </div>
 
-        <!-- Floating Exit Fullscreen Pill (for iPhone/iPad Immersive Mode) -->
+        <!-- Slim AI Live Execution Pill (Only shown when topbar is hidden in Fullscreen or actively running) -->
+        <div id="aiTelemetryHud" class="ai-telemetry-hud" hidden role="status" aria-live="polite">
+          <span id="aiHudDot" class="ai-hud-dot" aria-hidden="true"></span>
+          <span id="aiHudStep" class="ai-hud-step">1/15</span>
+          <span id="aiHudText" class="ai-hud-text">正在观察桌面画面...</span>
+          <button id="aiHudStopBtn" type="button" class="ai-hud-stop-btn" title="立即中断 AI 并接管鼠标 (Esc)">停止</button>
+        </div>
+
+        <!-- Human-in-the-Loop Safety Confirmation Card -->
+        <div id="aiConfirmCard" class="ai-confirm-card" hidden role="alertdialog" aria-labelledby="aiConfirmTitle">
+          <div class="ai-confirm-hdr">
+            <span class="ai-confirm-tag">需要你确认操作</span>
+            <span id="aiConfirmTitle" class="ai-confirm-question"></span>
+          </div>
+          <div class="ai-confirm-actions">
+            <button id="aiConfirmRejectBtn" type="button" class="ai-confirm-btn reject">取消任务</button>
+            <button id="aiConfirmApproveBtn" type="button" class="ai-confirm-btn approve">允许执行</button>
+          </div>
+        </div>
+
+        <!-- Floating Exit Fullscreen Pill -->
         <button id="remoteExitImmersiveBtn" type="button" class="remote-exit-immersive" hidden aria-label="退出全屏">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="4 14 10 14 10 20"/>
@@ -409,15 +470,43 @@
             <line x1="14" y1="10" x2="21" y2="3"/>
             <line x1="3" y1="21" x2="10" y2="14"/>
           </svg>
-          <span>退出全屏</span>
+          <span>退出</span>
         </button>
 
-        <!-- Accessible Non-Drag Zoom Controls -->
+        <!-- Accessible Non-Drag Zoom Controls (Manual Mode only) -->
         <div id="remoteZoomPill" class="remote-zoom-pill" hidden role="group" aria-label="画面缩放">
           <button id="remoteZoomOutBtn" type="button" class="rz-btn" aria-label="缩小画面">-</button>
           <button id="remoteZoomResetBtn" type="button" class="rz-reset" title="重置为 100%">100%</button>
           <button id="remoteZoomInBtn" type="button" class="rz-btn" aria-label="放大画面">+</button>
         </div>
+      </div>
+
+      <!-- Single-Row Minimal AI Voice & Command Bar (Replaces Manual Dock cleanly in AI Mode!) -->
+      <div id="remoteAiDrawer" class="remote-ai-drawer" hidden>
+        <div class="ai-command-row">
+          <button id="aiHoldTalkBtn" type="button" class="ai-mic-btn" aria-pressed="false" title="按住说话松手即执行，或轻点开始/结束语音">
+            <svg class="ai-mic-icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+              <line x1="12" y1="19" x2="12" y2="22"/>
+            </svg>
+            <span id="aiMicBtnLabel">按住说话</span>
+            <span id="aiVoiceMeter" class="ai-voice-meter" hidden aria-hidden="true">
+              <i></i><i></i><i></i><i></i>
+            </span>
+          </button>
+
+          <label for="aiPromptInput" class="sr-only">输入给 AI 的电脑操控指令</label>
+          <input
+            id="aiPromptInput"
+            type="text"
+            class="rk-text-input ai-prompt-input"
+            placeholder="输入或语音操控电脑..."
+          >
+
+          <button id="aiRunBtn" type="button" class="rk-send-btn primary ai-run-btn" aria-label="执行 AI 指令">执行</button>
+        </div>
+        <div id="aiBackendStatus" class="ai-backend-status" role="status" aria-live="polite">正在检测电脑操控后端...</div>
       </div>
 
       <!-- Slide-Up Text & Special Key Input Drawer (Chinese IME & Mobile Soft Keyboard Friendly) -->
@@ -547,8 +636,9 @@
   <!-- Auto-dismissing Confirmation Toasts -->
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
-  <script src="/static/js/qrcode.js?v=16"></script>
-  <script src="/static/js/app.js?v=16"></script>
-  <script src="/static/js/remote.js?v=16"></script>
+  <script src="/static/js/qrcode.js?v=26"></script>
+  <script src="/static/js/app.js?v=26"></script>
+  <script src="/static/js/remote.js?v=26"></script>
+  <script src="/static/js/ai_control.js?v=26"></script>
 </body>
 </html>

@@ -51,7 +51,13 @@ from flask import jsonify
 from PIL import Image, ImageDraw, ImageTk
 from werkzeug.serving import make_server
 
-from app import create_app, find_available_port, make_lanbridge_request_handler
+from ai_agent import MASK_SENTINEL, _is_local_or_lan_url
+from app import (
+    create_app,
+    find_available_port,
+    make_lanbridge_request_handler,
+    start_dual_werkzeug_servers,
+)
 from db import Database
 from net_utils import get_lan_addresses, get_tailscale_info, launch_tailscale_client
 from paths import get_app_dir, get_data_dir, get_default_save_dir, get_resource_dir, is_frozen
@@ -285,24 +291,7 @@ def _is_tcp_port_free(port: int) -> bool:
 
 
 def _start_werkzeug_server(flask_app, port: int):
-    flask_app.config["SERVER_PORT"] = int(port)
-    srv = make_server(
-        "0.0.0.0",
-        int(port),
-        flask_app,
-        threaded=True,
-        request_handler=make_lanbridge_request_handler(flask_app),
-    )
-    srv.daemon_threads = True
-    srv.block_on_close = False
-    t = threading.Thread(
-        target=srv.serve_forever,
-        kwargs={"poll_interval": 0.08},
-        name=f"LanBridgeHTTP-{port}",
-        daemon=True,
-    )
-    t.start()
-    return srv
+    return start_dual_werkzeug_servers(flask_app, int(port))
 
 
 def _render_pill_switch(on: bool, width: int = 38, height: int = 22, bg_hex: str = "#FFFFFF") -> Image.Image:
@@ -610,6 +599,7 @@ class LanBridgeLauncherApp:
         db=None,
         bus=None,
         remote_mgr=None,
+        ai_mgr=None,
         start_silent: bool = False,
     ):
         self.port = port
@@ -623,6 +613,7 @@ class LanBridgeLauncherApp:
         self.db = db
         self.bus = bus
         self.remote_mgr = remote_mgr
+        self.ai_mgr = ai_mgr or (flask_app.extensions.get("ai_mgr") if flask_app else None)
         self._svc_lock = threading.Lock()
         self._svc_transitioning = False
         self._closing = False
@@ -637,6 +628,7 @@ class LanBridgeLauncherApp:
         self._ts_queue: "queue.Queue[dict]" = queue.Queue()
         self._ui_cb_queue: "queue.Queue[Callable[[], None]]" = queue.Queue()
         self._ts_guide_win: Optional[tk.Toplevel] = None
+        self._ai_cfg_win: Optional[tk.Toplevel] = None
         self._upd_win: Optional[tk.Toplevel] = None
         self._upd_info: Optional[dict] = None
         self._upd_checking = False
@@ -1323,6 +1315,43 @@ class LanBridgeLauncherApp:
         )
         self.save_pin_btn.pack(side="right")
 
+        tk.Frame(remote_card, height=1, bg="#F1F5F9").pack(fill="x", pady=(4, 0))
+        ai_https_row = tk.Frame(remote_card, bg="#FFFFFF", pady=8)
+        ai_https_row.pack(fill="x")
+
+        tk.Label(
+            ai_https_row,
+            text="AI 操控模型",
+            font=(ui_font, fs(9)),
+            bg="#FFFFFF",
+            fg="#64748B",
+        ).pack(side="left", padx=(0, 8))
+
+        self.https_ai_badge = tk.Label(
+            ai_https_row,
+            text="",
+            font=(mono_font, fs(8), "bold"),
+            bg="#EFF6FF",
+            fg="#1D4ED8",
+            padx=6,
+            pady=2,
+        )
+        self.https_ai_badge.pack(side="left")
+
+        self.open_ai_cfg_btn = FlatButton(
+            ai_https_row,
+            text="配置模型",
+            font=(ui_font, fs(9), "bold"),
+            bg="#EFF6FF",
+            fg="#2563EB",
+            hover_bg="#DBEAFE",
+            hover_fg="#1D4ED8",
+            padx=11,
+            pady=4,
+            command=self.open_ai_config_dialog,
+        )
+        self.open_ai_cfg_btn.pack(side="right")
+
         if self._is_mac:
             tk.Frame(remote_card, height=1, bg="#F1F5F9").pack(fill="x", pady=(4, 0))
             mac_perm_row = tk.Frame(remote_card, bg="#FFFFFF", pady=8)
@@ -1926,6 +1955,7 @@ class LanBridgeLauncherApp:
                 self._refresh_tailscale_ui()
         except queue.Empty:
             pass
+
         if self._is_mac:
             self._mac_perm_ticks += 1
             if self._mac_perm_ticks >= 25:
@@ -2284,12 +2314,20 @@ class LanBridgeLauncherApp:
             self.open_web_btn.set_enabled(True, "在浏览器打开")
             if getattr(self, "tray", None):
                 self.tray.update_tooltip(f"LanBridge ({self.primary_url})")
+            if hasattr(self, "https_ai_badge"):
+                hp = self.flask_app.config.get("HTTPS_PORT") if self.flask_app else None
+                if hp:
+                    self.https_ai_badge.configure(
+                        text=f" HTTPS :{hp} 已就绪 ", bg="#DCFCE7", fg="#15803D"
+                    )
         else:
             self.status_badge_lbl.configure(text=" ○ 已停止 ", bg="#E2E8F0", fg="#64748B")
             self.lan_entry.configure(fg="#94A3B8")
             self.open_web_btn.set_enabled(False, "服务已暂停（开启上方开关即可恢复）")
             if getattr(self, "tray", None):
                 self.tray.update_tooltip("LanBridge (已暂停)")
+            if hasattr(self, "https_ai_badge"):
+                self.https_ai_badge.configure(text=" 已暂停 ", bg="#F1F5F9", fg="#64748B")
 
     def _stop_http_service_sync(self):
         with self._svc_lock:
@@ -2604,6 +2642,34 @@ class LanBridgeLauncherApp:
     def _refresh_remote_ui_state(self):
         rc_on = bool(self.remote_ctrl_var.get())
         pin = (self.remote_pin_var.get() or "").strip()
+        if hasattr(self, "https_ai_badge"):
+            badge_set = False
+            if self.ai_mgr is not None:
+                try:
+                    ap = self.ai_mgr.get_active_profile()
+                    m_name = str(ap.get("model") or "").strip()
+                    b_url = str(ap.get("base_url") or "").strip()
+                    has_k = bool(str(ap.get("api_key") or "").strip())
+                    ready = bool(b_url and m_name and (_is_local_or_lan_url(b_url) or has_k))
+                    short_m = m_name.split("/")[-1]
+                    if short_m.lower().startswith("atomicchat-"):
+                        short_m = short_m[11:]
+                    if len(short_m) > 20:
+                        short_m = short_m[:19] + "…"
+                    if ready:
+                        self.https_ai_badge.configure(
+                            text=f" ✓ {short_m} ", bg="#DCFCE7", fg="#15803D"
+                        )
+                    else:
+                        self.https_ai_badge.configure(
+                            text=f" 待填密钥 ({short_m or '未配置'}) ", bg="#FEF3C7", fg="#B45309"
+                        )
+                    badge_set = True
+                except Exception:
+                    pass
+            if not badge_set:
+                self.https_ai_badge.configure(text=" 未配置 ", bg="#F1F5F9", fg="#64748B")
+
         if self._is_mac:
             self._mac_screen_ok = macos_has_screen_capture_access()
             self._mac_ax_ok = macos_has_accessibility_access()
@@ -2673,6 +2739,671 @@ class LanBridgeLauncherApp:
             self.foot_note_var.set("关闭窗口后台继续运行  ·  点击 Dock 图标重新唤出")
         else:
             self.foot_note_var.set("命令行无界面运行可添加 --cli 参数")
+
+    def open_ai_config_dialog(self):
+        """
+        Native desktop AI Vision / Computer Use model configurator.
+        Web & mobile clients use the configured desktop model directly with zero frontend setup.
+        """
+        if self.ai_mgr is None:
+            return
+        if self._ai_cfg_win is not None and self._ai_cfg_win.winfo_exists():
+            self._ai_cfg_win.lift()
+            self._ai_cfg_win.focus_force()
+            return
+
+        pub_cfg = self.ai_mgr.get_public_config()
+        editing_profiles = []
+        for p in pub_cfg.get("profiles") or []:
+            editing_profiles.append(
+                {
+                    "id": str(p.get("id") or f"prof_{uuid.uuid4().hex[:8]}"),
+                    "name": str(p.get("name") or ""),
+                    "protocol": "anthropic" if p.get("protocol") == "anthropic" else "openai_chat",
+                    "base_url": str(p.get("base_url") or ""),
+                    "model": str(p.get("model") or ""),
+                    "has_key": bool(p.get("has_key")),
+                    "api_key_masked": str(p.get("api_key_masked") or ""),
+                    "dirty_key": "",
+                }
+            )
+        if not editing_profiles:
+            editing_profiles.append(
+                {
+                    "id": "prof_default",
+                    "name": "本地模型",
+                    "protocol": "openai_chat",
+                    "base_url": "http://127.0.0.1:8090/v1",
+                    "model": "",
+                    "has_key": False,
+                    "api_key_masked": "",
+                    "dirty_key": "",
+                }
+            )
+
+        state = {
+            "selected_id": str(pub_cfg.get("active_profile_id") or editing_profiles[0]["id"]),
+            "busy": False,
+            "show_key": False,
+        }
+        if not any(p["id"] == state["selected_id"] for p in editing_profiles):
+            state["selected_id"] = editing_profiles[0]["id"]
+
+        win = tk.Toplevel(self.root)
+        win.title("LanBridge · AI 远程操控模型设置")
+        win.configure(bg="#F4F6F9")
+        win.resizable(False, False)
+        win.transient(self.root)
+        if self._is_win:
+            try:
+                win.iconbitmap(ensure_tray_icon_file(ICON_PATH))
+            except Exception:
+                pass
+        self._ai_cfg_win = win
+
+        ui_font = self._ui_font
+        mono_font = self._mono_font
+        fs = self._fs
+
+        wrap = tk.Frame(win, bg="#F4F6F9", padx=20, pady=18)
+        wrap.pack(fill="both", expand=True)
+
+        # Header
+        hdr = tk.Frame(wrap, bg="#F4F6F9")
+        hdr.pack(fill="x", pady=(0, 12))
+
+        tk.Label(
+            hdr,
+            text="AI 远程操控模型配置",
+            font=(ui_font, fs(12), "bold"),
+            bg="#F4F6F9",
+            fg="#0F172A",
+        ).pack(anchor="w")
+
+        tk.Label(
+            hdr,
+            text="在此配置一次后，手机 / iPad / 网页端切入「AI」模式即可直接语音或文字操控电脑",
+            font=(ui_font, fs(8)),
+            bg="#F4F6F9",
+            fg="#64748B",
+        ).pack(anchor="w", pady=(2, 0))
+
+        # Profile Tabs Row
+        tabs_bar = tk.Frame(wrap, bg="#F4F6F9")
+        tabs_bar.pack(fill="x", pady=(0, 10))
+        tabs_left = tk.Frame(tabs_bar, bg="#F4F6F9")
+        tabs_left.pack(side="left", fill="x", expand=True)
+
+        proto_var = tk.StringVar(value="openai_chat")
+        base_url_var = tk.StringVar(value="")
+        api_key_var = tk.StringVar(value="")
+        model_var = tk.StringVar(value="")
+        key_hint_var = tk.StringVar(value="（本地模型可留空）")
+        status_var = tk.StringVar(value="")
+
+        def _short_tab_title(prof: dict) -> str:
+            m = (prof.get("model") or "").strip()
+            if m:
+                m = m.split("/")[-1]
+                if m.lower().startswith("atomicchat-"):
+                    m = m[11:]
+                return (m[:16] + "…") if len(m) > 17 else m
+            return "Anthropic" if prof.get("protocol") == "anthropic" else "OpenAI"
+
+        def _cur_prof() -> Optional[dict]:
+            return next((p for p in editing_profiles if p["id"] == state["selected_id"]), None)
+
+        def _flush_form_to_profile():
+            cur = _cur_prof()
+            if not cur:
+                return
+            cur["protocol"] = proto_var.get()
+            cur["base_url"] = base_url_var.get().strip()
+            cur["model"] = model_var.get().strip()
+            cur["name"] = _short_tab_title(cur)
+            typed_k = api_key_var.get().strip()
+            if typed_k:
+                cur["dirty_key"] = typed_k
+
+        def _build_candidate_payload() -> Optional[dict]:
+            _flush_form_to_profile()
+            cur = _cur_prof()
+            if not cur:
+                return None
+            return {
+                "id": cur["id"],
+                "name": cur["name"],
+                "protocol": cur["protocol"],
+                "base_url": cur["base_url"],
+                "model": cur["model"],
+                "api_key": cur["dirty_key"] if cur["dirty_key"] else (MASK_SENTINEL if cur["has_key"] else ""),
+            }
+
+        # Main Form Card
+        card = tk.Frame(
+            wrap,
+            bg="#FFFFFF",
+            highlightbackground="#E2E8F0",
+            highlightthickness=1,
+            padx=16,
+            pady=14,
+        )
+        card.pack(fill="x", pady=(0, 12))
+
+        # 1. Protocol Segmented Toggle
+        tk.Label(
+            card,
+            text="接口协议",
+            font=(ui_font, fs(9), "bold"),
+            bg="#FFFFFF",
+            fg="#475569",
+            anchor="w",
+        ).pack(fill="x", pady=(0, 6))
+
+        proto_row = tk.Frame(card, bg="#FFFFFF")
+        proto_row.pack(fill="x", pady=(0, 11))
+
+        def _set_protocol(p_val: str):
+            proto_var.set(p_val)
+            is_anth = p_val == "anthropic"
+            btn_openai.configure(
+                bg="#2563EB" if not is_anth else "#F1F5F9",
+                fg="#FFFFFF" if not is_anth else "#475569",
+                hover_bg="#1D4ED8" if not is_anth else "#E2E8F0",
+                hover_fg="#FFFFFF" if not is_anth else "#0F172A",
+            )
+            btn_anthropic.configure(
+                bg="#2563EB" if is_anth else "#F1F5F9",
+                fg="#FFFFFF" if is_anth else "#475569",
+                hover_bg="#1D4ED8" if is_anth else "#E2E8F0",
+                hover_fg="#FFFFFF" if is_anth else "#0F172A",
+            )
+            cur_u = base_url_var.get().strip()
+            if is_anth and (not cur_u or cur_u == "https://api.openai.com/v1"):
+                base_url_var.set("https://api.anthropic.com/v1")
+            elif not is_anth and cur_u == "https://api.anthropic.com/v1":
+                base_url_var.set("https://api.openai.com/v1")
+            _flush_form_to_profile()
+            _render_tabs()
+
+        btn_openai = FlatButton(
+            proto_row,
+            text="OpenAI 兼容 (本地 / GPT / Qwen / DeepSeek)",
+            font=(ui_font, fs(8), "bold"),
+            bg="#2563EB",
+            fg="#FFFFFF",
+            padx=12,
+            pady=6,
+            command=lambda: _set_protocol("openai_chat"),
+        )
+        btn_openai.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        btn_anthropic = FlatButton(
+            proto_row,
+            text="Anthropic (Claude)",
+            font=(ui_font, fs(8), "bold"),
+            bg="#F1F5F9",
+            fg="#475569",
+            padx=12,
+            pady=6,
+            command=lambda: _set_protocol("anthropic"),
+        )
+        btn_anthropic.pack(side="left", fill="x", expand=True)
+
+        # 2. Base URL
+        url_lbl_row = tk.Frame(card, bg="#FFFFFF")
+        url_lbl_row.pack(fill="x", pady=(0, 5))
+        tk.Label(
+            url_lbl_row,
+            text="Base URL",
+            font=(ui_font, fs(9), "bold"),
+            bg="#FFFFFF",
+            fg="#475569",
+        ).pack(side="left")
+        tk.Label(
+            url_lbl_row,
+            text="例: http://127.0.0.1:8090/v1 或 https://api.openai.com/v1",
+            font=(ui_font, fs(8)),
+            bg="#FFFFFF",
+            fg="#94A3B8",
+        ).pack(side="right")
+
+        url_entry = tk.Entry(
+            card,
+            textvariable=base_url_var,
+            font=(mono_font, fs(9)),
+            bg="#EEF2F7",
+            fg="#0F172A",
+            insertbackground="#2563EB",
+            relief="flat",
+            bd=6,
+            highlightthickness=0,
+        )
+        url_entry.pack(fill="x", pady=(0, 11))
+
+        # 3. API Key
+        key_lbl_row = tk.Frame(card, bg="#FFFFFF")
+        key_lbl_row.pack(fill="x", pady=(0, 5))
+        tk.Label(
+            key_lbl_row,
+            text="API Key",
+            font=(ui_font, fs(9), "bold"),
+            bg="#FFFFFF",
+            fg="#475569",
+        ).pack(side="left")
+        tk.Label(
+            key_lbl_row,
+            textvariable=key_hint_var,
+            font=(ui_font, fs(8)),
+            bg="#FFFFFF",
+            fg="#94A3B8",
+        ).pack(side="left", padx=(6, 0))
+
+        key_row = tk.Frame(card, bg="#FFFFFF")
+        key_row.pack(fill="x", pady=(0, 11))
+
+        key_entry = tk.Entry(
+            key_row,
+            textvariable=api_key_var,
+            show="•",
+            font=(mono_font, fs(9)),
+            bg="#EEF2F7",
+            fg="#0F172A",
+            insertbackground="#2563EB",
+            relief="flat",
+            bd=6,
+            highlightthickness=0,
+        )
+        key_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        def _toggle_key_vis():
+            state["show_key"] = not state["show_key"]
+            key_entry.configure(show="" if state["show_key"] else "•")
+            show_key_btn.configure(text="隐藏" if state["show_key"] else "显示")
+
+        show_key_btn = FlatButton(
+            key_row,
+            text="显示",
+            font=(ui_font, fs(8), "bold"),
+            bg="#F1F5F9",
+            fg="#475569",
+            padx=10,
+            pady=6,
+            command=_toggle_key_vis,
+        )
+        show_key_btn.pack(side="right")
+
+        # 4. Model ID + Fetch Models Dropdown
+        tk.Label(
+            card,
+            text="模型名称 (Model)",
+            font=(ui_font, fs(9), "bold"),
+            bg="#FFFFFF",
+            fg="#475569",
+            anchor="w",
+        ).pack(fill="x", pady=(0, 5))
+
+        model_row = tk.Frame(card, bg="#FFFFFF")
+        model_row.pack(fill="x", pady=(0, 12))
+
+        model_entry = tk.Entry(
+            model_row,
+            textvariable=model_var,
+            font=(mono_font, fs(9)),
+            bg="#EEF2F7",
+            fg="#0F172A",
+            insertbackground="#2563EB",
+            relief="flat",
+            bd=6,
+            highlightthickness=0,
+        )
+        model_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        model_entry.bind("<KeyRelease>", lambda _e: (_flush_form_to_profile(), _render_tabs()))
+
+        def _on_fetch_models():
+            if state["busy"]:
+                return
+            cand = _build_candidate_payload()
+            if not cand or not cand.get("base_url"):
+                status_lbl.configure(fg="#DC2626")
+                status_var.set("请先填写 Base URL")
+                return
+            state["busy"] = True
+            fetch_btn.set_enabled(False, "获取中...")
+            status_lbl.configure(fg="#64748B")
+            status_var.set("正在拉取接口模型列表...")
+
+            def _worker():
+                try:
+                    models = self.ai_mgr.list_provider_models(cand)
+
+                    def _ok():
+                        state["busy"] = False
+                        if not win.winfo_exists():
+                            return
+                        fetch_btn.set_enabled(True, "获取列表")
+                        if not models:
+                            status_lbl.configure(fg="#B45309")
+                            status_var.set("接口未返回模型列表，请手动输入模型名")
+                            return
+                        if len(models) == 1 or not model_var.get().strip():
+                            model_var.set(models[0])
+                            _flush_form_to_profile()
+                            _render_tabs()
+                        status_lbl.configure(fg="#15803D")
+                        status_var.set(f"✓ 已获取 {len(models)} 个模型" + ("" if len(models) == 1 else "，请在弹出菜单选择"))
+                        if len(models) > 1:
+                            menu = tk.Menu(win, tearoff=0, font=(mono_font, fs(9)))
+                            for mid in models[:40]:
+                                menu.add_command(
+                                    label=mid,
+                                    command=lambda m=mid: (
+                                        model_var.set(m),
+                                        _flush_form_to_profile(),
+                                        _render_tabs(),
+                                    ),
+                                )
+                            bx = fetch_btn.winfo_rootx()
+                            by = fetch_btn.winfo_rooty() + fetch_btn.winfo_height() + 2
+                            try:
+                                menu.tk_popup(bx, by)
+                            finally:
+                                menu.grab_release()
+
+                    self._ui_cb_queue.put(_ok)
+                except Exception as exc:
+                    msg = str(exc)
+
+                    def _err():
+                        state["busy"] = False
+                        if not win.winfo_exists():
+                            return
+                        fetch_btn.set_enabled(True, "获取列表")
+                        status_lbl.configure(fg="#DC2626")
+                        status_var.set(msg[:56])
+
+                    self._ui_cb_queue.put(_err)
+
+            threading.Thread(target=_worker, name="LanBridgeFetchModels", daemon=True).start()
+
+        fetch_btn = FlatButton(
+            model_row,
+            text="获取列表",
+            font=(ui_font, fs(8), "bold"),
+            bg="#EFF6FF",
+            fg="#2563EB",
+            hover_bg="#DBEAFE",
+            hover_fg="#1D4ED8",
+            padx=11,
+            pady=6,
+            command=_on_fetch_models,
+        )
+        fetch_btn.pack(side="right")
+
+        # 5. Test Connection & Delete Profile Row
+        act_row = tk.Frame(card, bg="#FFFFFF")
+        act_row.pack(fill="x")
+
+        def _on_test_conn():
+            if state["busy"]:
+                return
+            cand = _build_candidate_payload()
+            if not cand or not cand.get("base_url") or not cand.get("model"):
+                status_lbl.configure(fg="#DC2626")
+                status_var.set("请先填写 Base URL 和模型名称")
+                return
+            state["busy"] = True
+            test_btn.set_enabled(False, "测试中...")
+            status_lbl.configure(fg="#64748B")
+            status_var.set("正在测试模型连通性...")
+
+            def _worker():
+                try:
+                    res = self.ai_mgr.test_profile_connection(cand)
+
+                    def _ok():
+                        state["busy"] = False
+                        if not win.winfo_exists():
+                            return
+                        test_btn.set_enabled(True, "测试连接")
+                        status_lbl.configure(fg="#15803D")
+                        status_var.set(f"✓ 连接成功 ({res.get('latency_ms', 0)} ms)")
+
+                    self._ui_cb_queue.put(_ok)
+                except Exception as exc:
+                    msg = str(exc)
+
+                    def _err():
+                        state["busy"] = False
+                        if not win.winfo_exists():
+                            return
+                        test_btn.set_enabled(True, "测试连接")
+                        status_lbl.configure(fg="#DC2626")
+                        status_var.set(msg[:52])
+
+                    self._ui_cb_queue.put(_err)
+
+            threading.Thread(target=_worker, name="LanBridgeTestModel", daemon=True).start()
+
+        test_btn = FlatButton(
+            act_row,
+            text="测试连接",
+            font=(ui_font, fs(8), "bold"),
+            bg="#F1F5F9",
+            fg="#334155",
+            hover_bg="#EFF6FF",
+            hover_fg="#2563EB",
+            padx=11,
+            pady=5,
+            command=_on_test_conn,
+        )
+        test_btn.pack(side="left")
+
+        status_lbl = tk.Label(
+            act_row,
+            textvariable=status_var,
+            font=(ui_font, fs(8), "bold"),
+            bg="#FFFFFF",
+            fg="#64748B",
+            anchor="w",
+        )
+        status_lbl.pack(side="left", fill="x", expand=True, padx=(8, 6))
+
+        def _on_delete_prof():
+            if len(editing_profiles) <= 1 or state["busy"]:
+                return
+            editing_profiles[:] = [p for p in editing_profiles if p["id"] != state["selected_id"]]
+            state["selected_id"] = editing_profiles[0]["id"]
+            _bind_selected_to_form()
+
+        del_btn = FlatButton(
+            act_row,
+            text="删除",
+            font=(ui_font, fs(8), "bold"),
+            bg="#FEF2F2",
+            fg="#DC2626",
+            hover_bg="#FEE2E2",
+            hover_fg="#B91C1C",
+            padx=10,
+            pady=5,
+            command=_on_delete_prof,
+        )
+        del_btn.pack(side="right")
+
+        def _render_tabs():
+            for child in tabs_left.winfo_children():
+                child.destroy()
+            for p in editing_profiles[:5]:
+                is_sel = p["id"] == state["selected_id"]
+                b = FlatButton(
+                    tabs_left,
+                    text=_short_tab_title(p),
+                    font=(mono_font, fs(8), "bold"),
+                    bg="#DBEAFE" if is_sel else "#E4EAF2",
+                    fg="#1D4ED8" if is_sel else "#334155",
+                    hover_bg="#BFDBFE" if is_sel else "#DCE3EE",
+                    hover_fg="#1E40AF" if is_sel else "#0F172A",
+                    padx=10,
+                    pady=4,
+                    command=lambda pid=p["id"]: _switch_tab(pid),
+                )
+                b.pack(side="left", padx=(0, 6))
+
+        def _switch_tab(pid: str):
+            if state["busy"] or pid == state["selected_id"]:
+                return
+            _flush_form_to_profile()
+            state["selected_id"] = pid
+            _bind_selected_to_form()
+
+        def _add_new_tab():
+            if state["busy"] or len(editing_profiles) >= 5:
+                return
+            _flush_form_to_profile()
+            new_id = f"prof_{uuid.uuid4().hex[:7]}"
+            editing_profiles.append(
+                {
+                    "id": new_id,
+                    "name": "OpenAI",
+                    "protocol": "openai_chat",
+                    "base_url": "https://api.openai.com/v1",
+                    "model": "",
+                    "has_key": False,
+                    "api_key_masked": "",
+                    "dirty_key": "",
+                }
+            )
+            state["selected_id"] = new_id
+            _bind_selected_to_form()
+            url_entry.focus_set()
+
+        add_tab_btn = FlatButton(
+            tabs_bar,
+            text="+ 新增配置",
+            font=(ui_font, fs(8), "bold"),
+            bg="#E8EDF5",
+            fg="#334155",
+            hover_bg="#DBEAFE",
+            hover_fg="#2563EB",
+            padx=10,
+            pady=4,
+            command=_add_new_tab,
+        )
+        add_tab_btn.pack(side="right")
+
+        def _bind_selected_to_form():
+            cur = _cur_prof()
+            if not cur:
+                return
+            base_url_var.set(cur.get("base_url") or "")
+            model_var.set(cur.get("model") or "")
+            api_key_var.set(cur.get("dirty_key") or "")
+            if cur.get("has_key") and not cur.get("dirty_key"):
+                key_hint_var.set(f"（已保存 {cur.get('api_key_masked')} · 留空保持不变）")
+            else:
+                key_hint_var.set("（本地模型可留空）")
+            status_var.set("")
+            _set_protocol(cur.get("protocol") or "openai_chat")
+            if len(editing_profiles) <= 1:
+                if del_btn.winfo_ismapped():
+                    del_btn.pack_forget()
+            else:
+                if not del_btn.winfo_ismapped():
+                    del_btn.pack(side="right")
+            _render_tabs()
+
+        # Footer Save / Cancel Buttons
+        footer = tk.Frame(wrap, bg="#F4F6F9")
+        footer.pack(fill="x")
+
+        def _on_save():
+            if state["busy"]:
+                return
+            _flush_form_to_profile()
+            cur = _cur_prof()
+            if cur and not cur.get("base_url"):
+                status_lbl.configure(fg="#DC2626")
+                status_var.set("请先填写 Base URL")
+                return
+
+            out_profiles = []
+            for p in editing_profiles:
+                out_profiles.append(
+                    {
+                        "id": p["id"],
+                        "name": p["name"],
+                        "protocol": p["protocol"],
+                        "base_url": p["base_url"],
+                        "model": p["model"],
+                        "api_key": p["dirty_key"] if p["dirty_key"] else (MASK_SENTINEL if p["has_key"] else ""),
+                    }
+                )
+
+            state["busy"] = True
+            save_btn.set_enabled(False, "保存中...")
+
+            def _worker():
+                try:
+                    self.ai_mgr.update_config(
+                        {
+                            "active_profile_id": state["selected_id"],
+                            "profiles": out_profiles,
+                        }
+                    )
+
+                    def _done():
+                        state["busy"] = False
+                        self._refresh_remote_ui_state()
+                        if win.winfo_exists():
+                            win.destroy()
+
+                    self._ui_cb_queue.put(_done)
+                except Exception as exc:
+                    msg = str(exc)
+
+                    def _err():
+                        state["busy"] = False
+                        if not win.winfo_exists():
+                            return
+                        save_btn.set_enabled(True, "保存并启用")
+                        status_lbl.configure(fg="#DC2626")
+                        status_var.set(msg[:52])
+
+                    self._ui_cb_queue.put(_err)
+
+            threading.Thread(target=_worker, name="LanBridgeSaveAiCfg", daemon=True).start()
+
+        save_btn = SolidPrimaryButton(
+            footer,
+            text="保存并启用",
+            font=(ui_font, fs(9), "bold"),
+            padx=20,
+            pady=8,
+            command=_on_save,
+        )
+        save_btn.pack(side="right")
+
+        FlatButton(
+            footer,
+            text="取消",
+            font=(ui_font, fs(9), "bold"),
+            bg="#E4EAF2",
+            fg="#334155",
+            hover_bg="#DCE3EE",
+            hover_fg="#0F172A",
+            padx=16,
+            pady=8,
+            command=win.destroy,
+        ).pack(side="right", padx=(0, 8))
+
+        _bind_selected_to_form()
+        win.bind("<Escape>", lambda _e: win.destroy() if not state["busy"] else None)
+        win.update_idletasks()
+        w = 476 if self._is_mac else 456
+        req_h = win.winfo_reqheight()
+        rx = max(16, self.root.winfo_x() + (self.WIN_WIDTH - w) // 2)
+        ry = max(16, self.root.winfo_y() - 18)
+        win.geometry(f"{w}x{req_h}+{rx}+{ry}")
 
     def _on_main_pin_action(self):
         if not bool(self.remote_ctrl_var.get()):
@@ -2912,6 +3643,10 @@ def run_cli_mode(port: int, lan_urls: list, server, watcher, remote_mgr=None):
     print(f"  本机访问地址 :  http://127.0.0.1:{port}")
     for u in lan_urls[:4]:
         print(f"  局域网访问   :  {u['url']}   ({u['adapter']})")
+    hp_cli = getattr(server, "https_port", None)
+    if hp_cli:
+        for u in lan_urls[:2]:
+            print(f"  HTTPS语音智控:  https://{u['ip']}:{hp_cli}   (支持 iOS/外网麦克风语音操控)")
     ts_cli = get_tailscale_info(port)
     if ts_cli.get("state") == "running" and ts_cli.get("url"):
         print(f"  外网P2P直连  :  {ts_cli['url']}   (Tailscale)")
@@ -3025,6 +3760,7 @@ def main():
     db = flask_app.extensions.get("db")
     bus = flask_app.extensions.get("bus")
     remote_mgr = flask_app.extensions.get("remote_mgr")
+    ai_mgr = flask_app.extensions.get("ai_mgr")
 
     ui_holder = {"ui": None}
 
@@ -3057,6 +3793,7 @@ def main():
         db=db,
         bus=bus,
         remote_mgr=remote_mgr,
+        ai_mgr=ai_mgr,
         start_silent=args.silent,
     )
     ui_holder["ui"] = ui

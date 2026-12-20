@@ -209,6 +209,32 @@ if sys.platform == "win32":
             ("szDevice", wintypes.WCHAR * 32),
         ]
 
+    class DEVMODEW(ctypes.Structure):
+        _fields_ = [
+            ("dmDeviceName", wintypes.WCHAR * 32),
+            ("dmSpecVersion", wintypes.WORD),
+            ("dmDriverVersion", wintypes.WORD),
+            ("dmSize", wintypes.WORD),
+            ("dmDriverExtra", wintypes.WORD),
+            ("dmFields", wintypes.DWORD),
+            ("dmPositionX", wintypes.LONG),
+            ("dmPositionY", wintypes.LONG),
+            ("dmDisplayOrientation", wintypes.DWORD),
+            ("dmDisplayFixedOutput", wintypes.DWORD),
+            ("dmColor", ctypes.c_short),
+            ("dmDuplex", ctypes.c_short),
+            ("dmYResolution", ctypes.c_short),
+            ("dmTTOption", ctypes.c_short),
+            ("dmCollate", ctypes.c_short),
+            ("dmFormName", wintypes.WCHAR * 32),
+            ("dmLogPixels", wintypes.WORD),
+            ("dmBitsPerPel", wintypes.DWORD),
+            ("dmPelsWidth", wintypes.DWORD),
+            ("dmPelsHeight", wintypes.DWORD),
+            ("dmDisplayFlags", wintypes.DWORD),
+            ("dmDisplayFrequency", wintypes.DWORD),
+        ]
+
     class MOUSEINPUT(ctypes.Structure):
         _fields_ = [
             ("dx", wintypes.LONG),
@@ -239,6 +265,103 @@ if sys.platform == "win32":
             ("type", wintypes.DWORD),
             ("u", _INPUT_UNION),
         ]
+
+    MONITORENUMPROC = ctypes.WINFUNCTYPE(
+        wintypes.BOOL,
+        wintypes.HMONITOR,
+        wintypes.HDC,
+        ctypes.POINTER(wintypes.RECT),
+        wintypes.LPARAM,
+    )
+
+    # Explicit 64-bit Win32 GDI/USER argtypes & restypes (prevents OverflowError on >32-bit HANDLE/HBITMAP/HDC)
+    user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+    user32.GetMonitorInfoW.restype = wintypes.BOOL
+    user32.EnumDisplaySettingsW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
+    user32.EnumDisplaySettingsW.restype = wintypes.BOOL
+    user32.EnumDisplayMonitors.argtypes = [
+        wintypes.HDC,
+        ctypes.POINTER(wintypes.RECT),
+        MONITORENUMPROC,
+        wintypes.LPARAM,
+    ]
+    user32.EnumDisplayMonitors.restype = wintypes.BOOL
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.GetDC.restype = wintypes.HDC
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    user32.ReleaseDC.restype = ctypes.c_int
+    user32.GetCursorInfo.argtypes = [ctypes.POINTER(CURSORINFO)]
+    user32.GetCursorInfo.restype = wintypes.BOOL
+    user32.GetIconInfo.argtypes = [wintypes.HICON, ctypes.POINTER(ICONINFO)]
+    user32.GetIconInfo.restype = wintypes.BOOL
+    user32.DrawIconEx.argtypes = [
+        wintypes.HDC,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HICON,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+        wintypes.HBRUSH,
+        wintypes.UINT,
+    ]
+    user32.DrawIconEx.restype = wintypes.BOOL
+    user32.SendInput.argtypes = [wintypes.UINT, ctypes.c_void_p, ctypes.c_int]
+    user32.SendInput.restype = wintypes.UINT
+    user32.VkKeyScanW.argtypes = [wintypes.WCHAR]
+    user32.VkKeyScanW.restype = ctypes.c_short
+    user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+    user32.MapVirtualKeyW.restype = wintypes.UINT
+    user32.LockWorkStation.argtypes = []
+    user32.LockWorkStation.restype = wintypes.BOOL
+
+    gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    gdi32.DeleteDC.restype = wintypes.BOOL
+    gdi32.SetStretchBltMode.argtypes = [wintypes.HDC, ctypes.c_int]
+    gdi32.SetStretchBltMode.restype = ctypes.c_int
+    gdi32.CreateDIBSection.argtypes = [
+        wintypes.HDC,
+        ctypes.c_void_p,
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_void_p),
+        wintypes.HANDLE,
+        wintypes.DWORD,
+    ]
+    gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+    gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteObject.restype = wintypes.BOOL
+    gdi32.BitBlt.argtypes = [
+        wintypes.HDC,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HDC,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.DWORD,
+    ]
+    gdi32.BitBlt.restype = wintypes.BOOL
+    gdi32.StretchBlt.argtypes = [
+        wintypes.HDC,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HDC,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.DWORD,
+    ]
+    gdi32.StretchBlt.restype = wintypes.BOOL
 
 
 # =============================================================================
@@ -295,6 +418,15 @@ def _get_macos_coregraphics():
             cg.CGDisplayPixelsWide.restype = ctypes.c_size_t
             cg.CGDisplayPixelsHigh.argtypes = [ctypes.c_uint32]
             cg.CGDisplayPixelsHigh.restype = ctypes.c_size_t
+            if hasattr(cg, "CGDisplayCopyDisplayMode"):
+                cg.CGDisplayCopyDisplayMode.argtypes = [ctypes.c_uint32]
+                cg.CGDisplayCopyDisplayMode.restype = ctypes.c_void_p
+            if hasattr(cg, "CGDisplayModeGetRefreshRate"):
+                cg.CGDisplayModeGetRefreshRate.argtypes = [ctypes.c_void_p]
+                cg.CGDisplayModeGetRefreshRate.restype = ctypes.c_double
+            if hasattr(cg, "CGDisplayModeRelease"):
+                cg.CGDisplayModeRelease.argtypes = [ctypes.c_void_p]
+                cg.CGDisplayModeRelease.restype = None
             _MACOS_CG_CACHE = cg
             return cg
         except Exception:
@@ -653,13 +785,7 @@ def list_host_monitors() -> List[Dict[str, Any]]:
     if sys.platform == "win32" and user32 is not None:
         raw_mons: List[Dict[str, Any]] = []
 
-        @ctypes.WINFUNCTYPE(
-            wintypes.BOOL,
-            wintypes.HMONITOR,
-            wintypes.HDC,
-            ctypes.POINTER(wintypes.RECT),
-            wintypes.LPARAM,
-        )
+        @MONITORENUMPROC
         def _enum_proc(hmon, _hdc, _lprc, _lparam):
             mi = MONITORINFOEXW()
             mi.cbSize = ctypes.sizeof(MONITORINFOEXW)
@@ -668,12 +794,24 @@ def list_host_monitors() -> List[Dict[str, Any]]:
                 x2, y2 = int(mi.rcMonitor.right), int(mi.rcMonitor.bottom)
                 w, h = max(1, x2 - x1), max(1, y2 - y1)
                 is_primary = bool(mi.dwFlags & 1)
+                hz = 60
+                try:
+                    dm = DEVMODEW()
+                    dm.dmSize = ctypes.sizeof(DEVMODEW)
+                    # ENUM_CURRENT_SETTINGS == -1 (0xFFFFFFFF)
+                    if user32.EnumDisplaySettingsW(mi.szDevice, 0xFFFFFFFF, ctypes.byref(dm)):
+                        freq = int(dm.dmDisplayFrequency)
+                        if 24 <= freq <= 500:
+                            hz = freq
+                except Exception:
+                    pass
                 raw_mons.append(
                     {
                         "x": x1,
                         "y": y1,
                         "w": w,
                         "h": h,
+                        "hz": hz,
                         "primary": is_primary,
                     }
                 )
@@ -690,14 +828,16 @@ def list_host_monitors() -> List[Dict[str, Any]]:
             out: List[Dict[str, Any]] = []
             for idx, m in enumerate(raw_mons):
                 tag = "主屏" if m["primary"] else f"副屏 {idx + 1}"
+                hz_val = int(m.get("hz", 60))
                 out.append(
                     {
                         "id": idx,
-                        "name": f"{tag} ({m['w']}×{m['h']})",
+                        "name": f"{tag} ({m['w']}×{m['h']} · {hz_val}Hz)",
                         "x": m["x"],
                         "y": m["y"],
                         "w": m["w"],
                         "h": m["h"],
+                        "hz": hz_val,
                         "primary": m["primary"],
                     }
                 )
@@ -706,6 +846,7 @@ def list_host_monitors() -> List[Dict[str, Any]]:
                 vy = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
                 vw = int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
                 vh = int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+                max_hz = max((int(m.get("hz", 60)) for m in raw_mons), default=60)
                 if vw > 0 and vh > 0:
                     out.append(
                         {
@@ -715,6 +856,7 @@ def list_host_monitors() -> List[Dict[str, Any]]:
                             "y": vy,
                             "w": vw,
                             "h": vh,
+                            "hz": max_hz,
                             "primary": False,
                         }
                     )
@@ -729,6 +871,18 @@ def list_host_monitors() -> List[Dict[str, Any]]:
                 disp_cnt = ctypes.c_uint32(0)
                 main_id = int(cg.CGMainDisplayID())
                 if cg.CGGetActiveDisplayList(max_disp, disp_arr, ctypes.byref(disp_cnt)) == 0 and disp_cnt.value > 0:
+                    ns_fps_by_id: Dict[int, int] = {}
+                    try:
+                        from AppKit import NSScreen  # type: ignore
+
+                        for scr in NSScreen.screens() or []:
+                            desc = scr.deviceDescription() or {}
+                            num = desc.get("NSScreenNumber")
+                            if num is not None and hasattr(scr, "maximumFramesPerSecond"):
+                                ns_fps_by_id[int(num)] = int(scr.maximumFramesPerSecond())
+                    except Exception:
+                        pass
+
                     mac_mons: List[Dict[str, Any]] = []
                     for i in range(int(disp_cnt.value)):
                         did = int(disp_arr[i])
@@ -740,6 +894,19 @@ def list_host_monitors() -> List[Dict[str, Any]]:
                         if w <= 0 or h <= 0:
                             w = max(1, int(cg.CGDisplayPixelsWide(did)))
                             h = max(1, int(cg.CGDisplayPixelsHigh(did)))
+                        hz = ns_fps_by_id.get(did, 0)
+                        if hz <= 0 and hasattr(cg, "CGDisplayCopyDisplayMode"):
+                            mode_ptr = cg.CGDisplayCopyDisplayMode(did)
+                            if mode_ptr:
+                                try:
+                                    rate = float(cg.CGDisplayModeGetRefreshRate(mode_ptr))
+                                    if 24.0 <= rate <= 500.0:
+                                        hz = int(round(rate))
+                                finally:
+                                    if hasattr(cg, "CGDisplayModeRelease"):
+                                        cg.CGDisplayModeRelease(mode_ptr)
+                        if hz < 24 or hz > 500:
+                            hz = 60
                         mac_mons.append(
                             {
                                 "cg_display_id": did,
@@ -747,6 +914,7 @@ def list_host_monitors() -> List[Dict[str, Any]]:
                                 "y": y,
                                 "w": w,
                                 "h": h,
+                                "hz": hz,
                                 "primary": did == main_id,
                             }
                         )
@@ -755,26 +923,42 @@ def list_host_monitors() -> List[Dict[str, Any]]:
                         {
                             "id": idx,
                             "cg_display_id": m["cg_display_id"],
-                            "name": f"{'主屏幕' if m['primary'] else f'副屏 {idx + 1}'} ({m['w']}×{m['h']})",
+                            "name": f"{'主屏幕' if m['primary'] else f'副屏 {idx + 1}'} ({m['w']}×{m['h']} · {m['hz']}Hz)",
                             "x": m["x"],
                             "y": m["y"],
                             "w": m["w"],
                             "h": m["h"],
+                            "hz": m["hz"],
                             "primary": m["primary"],
                         }
                         for idx, m in enumerate(mac_mons)
                     ]
             except Exception:
                 pass
-        return [{"id": 0, "name": "主屏幕 (1440×900)", "x": 0, "y": 0, "w": 1440, "h": 900, "primary": True}]
+        return [{"id": 0, "name": "主屏幕 (1440×900 · 60Hz)", "x": 0, "y": 0, "w": 1440, "h": 900, "hz": 60, "primary": True}]
 
-    # Fallback for Linux desktop
+    # Fallback for Linux desktop (detect active refresh rate via xrandr if available)
+    linux_hz = 60
+    try:
+        xr = subprocess.check_output(["xrandr", "--current"], stderr=subprocess.DEVNULL, timeout=1.2).decode(
+            "utf-8", errors="ignore"
+        )
+        for line in xr.splitlines():
+            if "*" in line:
+                for tok in line.split():
+                    if "*" in tok:
+                        num_str = tok.replace("*", "").replace("+", "").strip()
+                        val = int(round(float(num_str)))
+                        if 24 <= val <= 500:
+                            linux_hz = max(linux_hz, val)
+    except Exception:
+        pass
     try:
         im = ImageGrab.grab()
         w, h = im.size
-        return [{"id": 0, "name": f"主屏幕 ({w}×{h})", "x": 0, "y": 0, "w": w, "h": h, "primary": True}]
+        return [{"id": 0, "name": f"主屏幕 ({w}×{h} · {linux_hz}Hz)", "x": 0, "y": 0, "w": w, "h": h, "hz": linux_hz, "primary": True}]
     except Exception:
-        return [{"id": 0, "name": "主屏幕", "x": 0, "y": 0, "w": 1920, "h": 1080, "primary": True}]
+        return [{"id": 0, "name": "主屏幕", "x": 0, "y": 0, "w": 1920, "h": 1080, "hz": linux_hz, "primary": True}]
 
 
 class _MacScreenCaptureKitGrabber:
@@ -813,7 +997,7 @@ class _MacScreenCaptureKitGrabber:
 
         tw = max(64, int(target_w) & ~1)
         th = max(64, int(target_h) & ~1)
-        fps = max(5, min(60, int(target_fps)))
+        fps = max(5, min(240, int(target_fps)))
         cfg = (int(cg_display_id), tw, th, fps)
 
         if self._active_cfg != cfg:
@@ -1009,35 +1193,38 @@ class _Win32DibCapturer:
     def _draw_cursor(
         self, src_x: int, src_y: int, src_w: int, src_h: int, target_w: int, target_h: int
     ) -> Tuple[int, int]:
-        ci = CURSORINFO()
-        ci.cbSize = ctypes.sizeof(CURSORINFO)
-        if not user32.GetCursorInfo(ctypes.byref(ci)):
-            return (-1, -1)
-        if not (ci.flags & CURSOR_SHOWING) or not ci.hCursor:
-            return (-1, -1)
+        try:
+            ci = CURSORINFO()
+            ci.cbSize = ctypes.sizeof(CURSORINFO)
+            if not user32.GetCursorInfo(ctypes.byref(ci)):
+                return (-1, -1)
+            if not (ci.flags & CURSOR_SHOWING) or not ci.hCursor:
+                return (-1, -1)
 
-        px, py = int(ci.ptScreenPos.x), int(ci.ptScreenPos.y)
-        if not (src_x <= px <= src_x + src_w and src_y <= py <= src_y + src_h):
+            px, py = int(ci.ptScreenPos.x), int(ci.ptScreenPos.y)
+            if not (src_x <= px <= src_x + src_w and src_y <= py <= src_y + src_h):
+                return (-1, -1)
+
+            hot_x, hot_y = 0, 0
+            ii = ICONINFO()
+            if user32.GetIconInfo(ci.hCursor, ctypes.byref(ii)):
+                hot_x = int(ii.xHotspot)
+                hot_y = int(ii.yHotspot)
+                if ii.hbmMask:
+                    gdi32.DeleteObject(ii.hbmMask)
+                if ii.hbmColor:
+                    gdi32.DeleteObject(ii.hbmColor)
+
+            scale_x = target_w / float(max(1, src_w))
+            scale_y = target_h / float(max(1, src_h))
+            draw_x = int(round((px - src_x - hot_x) * scale_x))
+            draw_y = int(round((py - src_y - hot_y) * scale_y))
+            cur_w = max(16, int(round(32 * scale_x)))
+            cur_h = max(16, int(round(32 * scale_y)))
+            user32.DrawIconEx(self._hdc_mem, draw_x, draw_y, ci.hCursor, cur_w, cur_h, 0, 0, DI_NORMAL)
+            return (px, py)
+        except Exception:
             return (-1, -1)
-
-        hot_x, hot_y = 0, 0
-        ii = ICONINFO()
-        if user32.GetIconInfo(ci.hCursor, ctypes.byref(ii)):
-            hot_x = int(ii.xHotspot)
-            hot_y = int(ii.yHotspot)
-            if ii.hbmMask:
-                gdi32.DeleteObject(ii.hbmMask)
-            if ii.hbmColor:
-                gdi32.DeleteObject(ii.hbmColor)
-
-        scale_x = target_w / float(max(1, src_w))
-        scale_y = target_h / float(max(1, src_h))
-        draw_x = int(round((px - src_x - hot_x) * scale_x))
-        draw_y = int(round((py - src_y - hot_y) * scale_y))
-        cur_w = max(16, int(round(32 * scale_x)))
-        cur_h = max(16, int(round(32 * scale_y)))
-        user32.DrawIconEx(self._hdc_mem, draw_x, draw_y, ci.hCursor, cur_w, cur_h, 0, 0, DI_NORMAL)
-        return (px, py)
 
     def close(self):
         self._buf_arr = None
@@ -1060,6 +1247,79 @@ class _Win32DibCapturer:
                 pass
             self._hdc_screen = 0
         self._alloc_size = (0, 0)
+
+
+def capture_monitor_pil(mon: Dict[str, Any], max_width: int = 1280) -> Image.Image:
+    """
+    Capture a single high-speed screenshot of `mon` proportionally scaled so width <= `max_width`
+    (even dimensions), including the visible cursor where supported. Used by the AI Computer Use loop.
+    """
+    src_x = int(mon.get("x", 0))
+    src_y = int(mon.get("y", 0))
+    src_w = max(64, int(mon.get("w", 1920)))
+    src_h = max(64, int(mon.get("h", 1080)))
+    if src_w > max_width:
+        scale = float(max_width) / float(src_w)
+        tw = max(64, int(round(src_w * scale)) & ~1)
+        th = max(64, int(round(src_h * scale)) & ~1)
+    else:
+        tw = max(64, src_w & ~1)
+        th = max(64, src_h & ~1)
+
+    if sys.platform == "win32" and user32 is not None and gdi32 is not None:
+        grabber = _Win32DibCapturer()
+        try:
+            im, _ = grabber.grab_frame(src_x, src_y, src_w, src_h, tw, th, None)
+            if im is not None:
+                return im
+        finally:
+            grabber.close()
+
+    if sys.platform == "darwin":
+        mac_grab = _MacScreenCaptureKitGrabber()
+        if mac_grab.available:
+            cg_id = int(mon.get("cg_display_id", 0))
+            for _ in range(4):
+                im, sck_ok = mac_grab.grab_frame(cg_id, tw, th, 30, need_keyframe=True)
+                if im is not None:
+                    return im
+                if not sck_ok:
+                    break
+                time.sleep(0.03)
+        # Fallback to macOS screencapture CLI
+        tmp_png = os.path.join(tempfile.gettempdir(), f"lb_ai_cap_{os.getpid()}.png")
+        try:
+            rc = subprocess.call(
+                ["/usr/sbin/screencapture", "-x", "-C", "-t", "png", tmp_png],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+            )
+            if rc == 0 and os.path.isfile(tmp_png):
+                with Image.open(tmp_png) as raw_im:
+                    rgb = raw_im.convert("RGB")
+                    if rgb.size != (tw, th):
+                        rgb = rgb.resize((tw, th), Image.Resampling.BILINEAR)
+                    return rgb
+        finally:
+            try:
+                if os.path.exists(tmp_png):
+                    os.remove(tmp_png)
+            except OSError:
+                pass
+
+    # Generic PIL ImageGrab fallback (Windows/Linux)
+    bbox = (src_x, src_y, src_x + src_w, src_y + src_h) if sys.platform == "win32" else None
+    im = ImageGrab.grab(bbox=bbox).convert("RGB")
+    if im.size != (tw, th):
+        im = im.resize((tw, th), Image.Resampling.BILINEAR)
+    return im
+
+
+def release_ai_capture(active_ws_sessions: int = 0) -> None:
+    """Stop on-demand macOS BGRA SCStream after AI task completes if no WS fallback viewer is active."""
+    if sys.platform == "darwin" and int(active_ws_sessions) <= 0:
+        _MacScreenCaptureKitGrabber.stop_global_stream()
 
 
 # =============================================================================
@@ -1554,6 +1814,71 @@ class HostInputInjector:
             (vk, True) for vk in reversed(vks)
         ]
         self._send_win_vk_sequence(seq)
+
+    def inject_drag(
+        self,
+        mon: Dict[str, Any],
+        nx1: float,
+        ny1: float,
+        nx2: float,
+        ny2: float,
+        button: str = "left",
+        steps: int = 8,
+    ):
+        """Smoothly drag from normalized (nx1, ny1) to (nx2, ny2) so OS drag thresholds register."""
+        self.inject_mouse(mon, {"a": "move", "x": nx1, "y": ny1, "b": button})
+        time.sleep(0.02)
+        self.inject_mouse(mon, {"a": "down", "x": nx1, "y": ny1, "b": button})
+        n_steps = max(3, int(steps))
+        for i in range(1, n_steps + 1):
+            t = i / float(n_steps)
+            cx = nx1 + (nx2 - nx1) * t
+            cy = ny1 + (ny2 - ny1) * t
+            time.sleep(0.018)
+            self.inject_mouse(mon, {"a": "move", "x": cx, "y": cy, "b": button})
+        time.sleep(0.02)
+        self.inject_mouse(mon, {"a": "up", "x": nx2, "y": ny2, "b": button})
+
+    def inject_combo(self, keys: List[str]):
+        """
+        Execute an arbitrary key or chord produced by an AI Computer Use model,
+        e.g. ['cmd', 'space'], ['ctrl', 'l'], ['win'], ['enter'], ['alt', 'tab'].
+        """
+        cleaned = [str(k).strip().lower() for k in (keys or []) if str(k).strip()]
+        if not cleaned:
+            return
+        alias_map = {
+            "cmd": "meta",
+            "command": "meta",
+            "super": "meta",
+            "win": "meta",
+            "windows": "meta",
+            "control": "ctrl",
+            "option": "alt",
+            "opt": "alt",
+            "esc": "escape",
+            "return": "enter",
+            "pgup": "pageup",
+            "pgdn": "pagedown",
+            "spacebar": "space",
+        }
+        norm = [alias_map.get(k, k) for k in cleaned]
+
+        # Single standalone Windows/Command key press
+        if norm == ["meta"]:
+            self.inject_hotkey("win")
+            return
+        if norm == ["alt", "tab"] or norm == ["meta", "tab"]:
+            self.inject_hotkey("alt_tab")
+            return
+
+        mod_names = {"ctrl", "shift", "alt", "meta"}
+        mods = [k for k in norm if k in mod_names]
+        non_mods = [k for k in norm if k not in mod_names]
+        if not non_mods:
+            return
+        main_key = " " if non_mods[-1] == "space" else non_mods[-1]
+        self.inject_key({"a": "tap", "k": main_key, "mods": mods})
 
     def _send_win_vk_sequence(self, seq: List[Tuple[int, bool]]):
         if not seq or user32 is None:

@@ -27,11 +27,13 @@ from flask import (
 from PIL import Image
 from werkzeug.serving import WSGIRequestHandler, make_server
 
+from ai_agent import ComputerUseAgentManager
 from clipboard_watcher import create_clipboard_watcher
 from db import Database
 from net_utils import get_lan_addresses, get_tailscale_info
 from paths import get_data_dir, get_resource_dir
 from remote_control import RawWebSocket, RemoteDesktopManager, compute_ws_accept_key
+from tls_utils import build_server_ssl_context
 from upload_manager import ResumableUploadManager
 from version import APP_VERSION
 
@@ -121,16 +123,23 @@ def create_app(port: int = 8787, start_watcher: bool = True):
         watcher.start()
 
     remote_mgr = RemoteDesktopManager(db=db, write_clipboard_fn=watcher.write_text)
+    ai_mgr = ComputerUseAgentManager(db=db, remote_mgr=remote_mgr, bus=bus)
 
     app.extensions["db"] = db
     app.extensions["bus"] = bus
     app.extensions["uploader"] = uploader
     app.extensions["watcher"] = watcher
     app.extensions["remote_mgr"] = remote_mgr
+    app.extensions["ai_mgr"] = ai_mgr
 
     @app.after_request
     def add_no_cache_headers(resp):
-        if request.path == "/" or request.path.startswith("/static/"):
+        if (
+            request.path == "/"
+            or request.path.startswith("/static/")
+            or request.path.startswith("/api/ai/")
+            or request.path.startswith("/api/info")
+        ):
             resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
             resp.headers["Pragma"] = "no-cache"
             resp.headers["Expires"] = "0"
@@ -150,15 +159,22 @@ def create_app(port: int = 8787, start_watcher: bool = True):
     def api_info():
         addrs = get_lan_addresses()
         p = app.config["SERVER_PORT"]
+        hp = app.config.get("HTTPS_PORT")
         urls = [
             {
                 "ip": a["ip"],
                 "adapter": a["adapter"],
                 "url": f"http://{a['ip']}:{p}",
+                "https_url": f"https://{a['ip']}:{hp}" if hp else "",
             }
             for a in addrs
         ]
-        ts_info = get_tailscale_info(p)
+        ts_info = dict(get_tailscale_info(p) or {})
+        if ts_info.get("state") == "running" and hp and ts_info.get("ip"):
+            ts_info["https_url"] = f"https://{ts_info['ip']}:{hp}"
+            if ts_info.get("dns_name"):
+                ts_info["https_magic_url"] = f"https://{ts_info['dns_name']}:{hp}"
+        active_prof = ai_mgr.get_active_profile()
         return jsonify(
             {
                 "version": APP_VERSION,
@@ -166,14 +182,38 @@ def create_app(port: int = 8787, start_watcher: bool = True):
                 "platform": sys.platform,
                 "clipboard_backend": getattr(watcher, "backend_name", "none"),
                 "port": p,
+                "https_port": hp,
+                "tls_enabled": bool(hp),
+                "ca_cert_url": "/api/tls/root-ca.crt" if hp else "",
                 "primary_url": urls[0]["url"] if urls else f"http://127.0.0.1:{p}",
+                "primary_https_url": (
+                    urls[0]["https_url"] if (hp and urls) else (f"https://127.0.0.1:{hp}" if hp else "")
+                ),
                 "urls": urls,
                 "tailscale": ts_info,
                 "settings": db.get_settings(),
+                "ai_active_profile": {
+                    "id": active_prof.get("id", ""),
+                    "name": active_prof.get("name", ""),
+                    "model": active_prof.get("model", ""),
+                },
                 "max_clipboard_items": 100,
                 "chunk_size": 4 * 1024 * 1024,
             }
         )
+
+    @app.route("/api/tls/root-ca.crt")
+    def api_tls_root_ca():
+        ca_path = app.config.get("TLS_CA_CERT_PATH") or os.path.join(
+            DATA_DIR, "tls", "lanbridge-root-ca.crt"
+        )
+        if not os.path.isfile(ca_path):
+            return jsonify({"error": "本地 HTTPS 根证书尚未生成"}), 404
+        with open(ca_path, "rb") as f:
+            pem_data = f.read()
+        resp = Response(pem_data, mimetype="application/x-x509-ca-cert")
+        resp.headers["Content-Disposition"] = 'attachment; filename="lanbridge-root-ca.crt"'
+        return resp
 
     @app.route("/api/tailscale")
     def api_tailscale():
@@ -229,13 +269,14 @@ def create_app(port: int = 8787, start_watcher: bool = True):
         if not sdp:
             return jsonify({"ok": False, "error": "缺少 WebRTC SDP Offer"}), 400
         try:
-            ans = remote_mgr.sidecar.negotiate_offer(
-                {
-                    "sdp": sdp,
-                    "quality": data.get("quality") or "hd",
-                    "monitor": data.get("monitor", 0),
-                }
-            )
+            payload = {
+                "sdp": sdp,
+                "quality": data.get("quality") or "hd",
+                "monitor": data.get("monitor", 0),
+            }
+            if data.get("max_fps") is not None:
+                payload["max_fps"] = int(data.get("max_fps"))
+            ans = remote_mgr.sidecar.negotiate_offer(payload)
             return jsonify(ans)
         except Exception as e:
             return jsonify({"ok": False, "error": str(e)}), 502
@@ -263,6 +304,125 @@ def create_app(port: int = 8787, start_watcher: bool = True):
         if hid:
             remote_mgr.injector.inject_hotkey(hid)
         return jsonify({"ok": True})
+
+    # ---------------- AI Voice & Computer Use Agent APIs ----------------
+
+    def _verify_ai_access() -> bool:
+        if request.remote_addr in ("127.0.0.1", "::1"):
+            return True
+        auth_hdr = (request.headers.get("Authorization") or "").strip()
+        token = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+        if not token:
+            token = (request.args.get("token") or "").strip()
+        return remote_mgr.verify_token(token)
+
+    def _is_loopback_request() -> bool:
+        return request.remote_addr in ("127.0.0.1", "::1")
+
+    @app.route("/api/ai/config", methods=["GET", "POST"])
+    def api_ai_config():
+        if not _is_loopback_request():
+            return jsonify({"ok": False, "error": "AI 模型配置已移至电脑端 LanBridge「设置」面板"}), 403
+        if request.method == "GET":
+            return jsonify({"ok": True, "config": ai_mgr.get_public_config()})
+        data = request.get_json(silent=True) or {}
+        try:
+            updated = ai_mgr.update_config(data)
+            return jsonify({"ok": True, "config": updated})
+        except Exception as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+
+    @app.route("/api/ai/models", methods=["POST"])
+    def api_ai_list_models():
+        if not _is_loopback_request():
+            return jsonify({"ok": False, "error": "请在电脑端 LanBridge「设置」中配置模型"}), 403
+        data = request.get_json(silent=True) or {}
+        try:
+            models = ai_mgr.list_provider_models(data)
+            return jsonify({"ok": True, "models": models})
+        except Exception as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 502
+
+    @app.route("/api/ai/test", methods=["POST"])
+    def api_ai_test_profile():
+        if not _is_loopback_request():
+            return jsonify({"ok": False, "error": "请在电脑端 LanBridge「设置」中测试模型连接"}), 403
+        data = request.get_json(silent=True) or {}
+        try:
+            res = ai_mgr.test_profile_connection(data)
+            return jsonify(res)
+        except Exception as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 502
+
+    @app.route("/api/ai/status", methods=["GET"])
+    def api_ai_status():
+        if not _verify_ai_access():
+            return jsonify({"ok": False, "error": "未授权"}), 403
+        return jsonify({"ok": True, "task": ai_mgr.get_status()})
+
+    @app.route("/api/ai/capabilities", methods=["GET"])
+    def api_ai_capabilities():
+        if not _verify_ai_access():
+            return jsonify({"ok": False, "error": "未授权"}), 403
+        return jsonify({"ok": True, "capabilities": ai_mgr.get_capabilities()})
+
+    @app.route("/api/ai/start", methods=["POST"])
+    def api_ai_start():
+        if not _verify_ai_access():
+            return jsonify({"ok": False, "error": "未授权"}), 403
+        if not db.get_settings().get("remote_control_enabled", True):
+            return jsonify({"ok": False, "error": "宿主机已在设置中关闭远程控制"}), 403
+        data = request.get_json(silent=True) or {}
+        instruction = str(data.get("instruction") or "").strip()
+        monitor_id = int(data.get("monitor", 0))
+        try:
+            snap = ai_mgr.start_task(instruction=instruction, monitor_id=monitor_id)
+            return jsonify({"ok": True, "task": snap})
+        except Exception as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+
+    @app.route("/api/ai/stop", methods=["POST"])
+    def api_ai_stop():
+        if not _verify_ai_access():
+            return jsonify({"ok": False, "error": "未授权"}), 403
+        data = request.get_json(silent=True) or {}
+        reason = str(data.get("reason") or "已手动停止并接管控制权").strip()
+        snap = ai_mgr.stop_task(reason=reason)
+        return jsonify({"ok": True, "task": snap})
+
+    @app.route("/api/ai/confirm", methods=["POST"])
+    def api_ai_confirm():
+        if not _verify_ai_access():
+            return jsonify({"ok": False, "error": "未授权"}), 403
+        data = request.get_json(silent=True) or {}
+        approved = bool(data.get("approved", False))
+        snap = ai_mgr.resolve_confirmation(approved=approved)
+        return jsonify({"ok": True, "task": snap})
+
+    @app.route("/api/ai/transcribe", methods=["POST"])
+    def api_ai_transcribe():
+        if not _verify_ai_access():
+            return jsonify({"ok": False, "error": "未授权"}), 403
+        if "file" not in request.files:
+            return jsonify({"ok": False, "error": "未收到音频文件"}), 400
+        f = request.files["file"]
+        raw_audio = f.read()
+        fname = f.filename or "voice.wav"
+        mtype = f.mimetype or "audio/wav"
+        auto_exec = str(request.form.get("auto_execute", "1")).strip() in ("1", "true", "yes")
+        monitor_id = int(request.form.get("monitor", "0") or 0)
+        try:
+            transcript = ai_mgr.transcribe_audio(raw_audio, filename=fname, mime_type=mtype)
+            if not transcript:
+                return jsonify({"ok": False, "error": "未识别出清晰的语音指令，请靠近麦克风重试"}), 400
+            task_snap = None
+            if auto_exec:
+                if not db.get_settings().get("remote_control_enabled", True):
+                    return jsonify({"ok": False, "error": "宿主机已在设置中关闭远程控制", "text": transcript}), 403
+                task_snap = ai_mgr.start_task(instruction=transcript, monitor_id=monitor_id)
+            return jsonify({"ok": True, "text": transcript, "task": task_snap})
+        except Exception as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 502
 
     # ---------------- SSE Stream ----------------
 
@@ -675,8 +835,11 @@ def make_lanbridge_request_handler(flask_app: Flask):
     return LanBridgeRequestHandler
 
 
-def find_available_port(preferred: int) -> int:
-    for p in range(preferred, preferred + 20):
+def find_available_port(preferred: int, exclude: set = None) -> int:
+    skip = set(exclude or set()) | {18788, 18789}
+    for p in range(preferred, preferred + 30):
+        if p in skip:
+            continue
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             try:
                 s.bind(("0.0.0.0", p))
@@ -684,6 +847,110 @@ def find_available_port(preferred: int) -> int:
             except OSError:
                 continue
     return preferred
+
+
+class DualWerkzeugServer:
+    """Supervises both the primary HTTP server and the companion HTTPS server (for iOS/WAN mic & WebRTC)."""
+
+    def __init__(self, http_srv, https_srv=None, http_port: int = 8787, https_port: int = None):
+        self.http_srv = http_srv
+        self.https_srv = https_srv
+        self.http_port = http_port
+        self.https_port = https_port
+
+    def shutdown(self):
+        for s in (self.https_srv, self.http_srv):
+            if s is not None:
+                try:
+                    s.shutdown()
+                except Exception:
+                    pass
+
+    def server_close(self):
+        for s in (self.https_srv, self.http_srv):
+            if s is not None:
+                try:
+                    s.server_close()
+                except Exception:
+                    pass
+
+
+def start_dual_werkzeug_servers(flask_app, http_port: int) -> DualWerkzeugServer:
+    flask_app.config["SERVER_PORT"] = int(http_port)
+    handler_cls = make_lanbridge_request_handler(flask_app)
+
+    http_srv = make_server(
+        "0.0.0.0",
+        int(http_port),
+        flask_app,
+        threaded=True,
+        request_handler=handler_cls,
+    )
+    http_srv.daemon_threads = True
+    http_srv.block_on_close = False
+
+    https_srv = None
+    https_port = None
+    try:
+        addrs = get_lan_addresses()
+        extra_ips = [a["ip"] for a in addrs if a.get("ip")]
+        extra_dns = []
+        ts_info = get_tailscale_info(http_port)
+        if ts_info.get("ip"):
+            extra_ips.append(ts_info["ip"])
+        if ts_info.get("dns_name"):
+            extra_dns.append(ts_info["dns_name"])
+
+        ssl_ctx, tls_meta = build_server_ssl_context(
+            DATA_DIR, extra_ips=extra_ips, extra_dns=extra_dns
+        )
+        if ssl_ctx is not None:
+            cand_https = find_available_port(int(http_port) + 1, exclude={int(http_port)})
+            https_srv = make_server(
+                "0.0.0.0",
+                int(cand_https),
+                flask_app,
+                threaded=True,
+                request_handler=handler_cls,
+                ssl_context=ssl_ctx,
+            )
+            https_srv.daemon_threads = True
+            https_srv.block_on_close = False
+            # Silence benign self-signed TLS probe resets before user accepts browser certificate
+            https_srv.handle_error = lambda *_a, **_kw: None
+            https_port = int(cand_https)
+            flask_app.config["HTTPS_PORT"] = https_port
+            flask_app.config["TLS_CA_CERT_PATH"] = tls_meta.get("ca_cert_path", "")
+        else:
+            flask_app.config["HTTPS_PORT"] = None
+    except Exception:
+        https_srv = None
+        https_port = None
+        flask_app.config["HTTPS_PORT"] = None
+
+    t_http = threading.Thread(
+        target=http_srv.serve_forever,
+        kwargs={"poll_interval": 0.08},
+        name=f"LanBridgeHTTP-{http_port}",
+        daemon=True,
+    )
+    t_http.start()
+
+    if https_srv is not None:
+        t_https = threading.Thread(
+            target=https_srv.serve_forever,
+            kwargs={"poll_interval": 0.08},
+            name=f"LanBridgeHTTPS-{https_port}",
+            daemon=True,
+        )
+        t_https.start()
+
+    return DualWerkzeugServer(
+        http_srv=http_srv,
+        https_srv=https_srv,
+        http_port=int(http_port),
+        https_port=https_port,
+    )
 
 
 def main():

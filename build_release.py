@@ -70,6 +70,12 @@ def build_windows(version: str, release_dir: str, dist_dir: str):
     cmd.extend([
         "--hidden-import",
         "win32timezone",
+        "--hidden-import",
+        "websocket",
+        "--hidden-import",
+        "uiautomation",
+        "--hidden-import",
+        "comtypes",
         "--exclude-module",
         "numpy",
         "--exclude-module",
@@ -262,6 +268,10 @@ def build_macos(version: str, release_dir: str, dist_dir: str, build_dir: str):
     cmd.extend([
         "--collect-data",
         "certifi",
+        "--hidden-import",
+        "websocket",
+        "--hidden-import",
+        "Quartz",
         os.path.join(ROOT_DIR, "launcher.py"),
     ])
     print(f"Running PyInstaller (macOS {arch}):", " ".join(cmd))
@@ -368,6 +378,8 @@ def build_linux(version: str, release_dir: str, dist_dir: str):
         f"{os.path.join(ROOT_DIR, 'static')}{os.pathsep}static",
         "--collect-data",
         "certifi",
+        "--hidden-import",
+        "websocket",
         os.path.join(ROOT_DIR, "launcher.py"),
     ]
     print(f"Running PyInstaller (Linux {arch}):", " ".join(cmd))

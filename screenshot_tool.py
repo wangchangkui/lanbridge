@@ -29,6 +29,13 @@ if sys.platform == "win32":
     user32 = ctypes.windll.user32
     dwmapi = ctypes.windll.dwmapi
     kernel32 = ctypes.windll.kernel32
+    dwmapi.DwmGetWindowAttribute.argtypes = [
+        wintypes.HWND,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
 else:
     win32con = None
     win32gui = None
