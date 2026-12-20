@@ -1,3 +1,4 @@
+import io
 import json
 import threading
 import unittest
@@ -58,6 +59,64 @@ class AgentTaskTests(unittest.TestCase):
         self.assertEqual([e["step"] for e in task["steps_log"]], list(range(1, 37)))
         self.assertNotIn("/ 15", self.model.call_args.args[2])
         self.assertEqual(task["steps_log"][-1]["kind"], "completed")
+
+    def test_findings_earlier_actions_and_failures_survive_23_steps(self):
+        task = self.run_task([
+            {"action": "open_app", "app": "Inventory", "expected": "显示库存清单"},
+            {"action": "wait", "observation": "看到清单", "finding": "配件库存为 428"},
+            {"action": "click", "x": 1001, "y": 0},
+        ] + [{"action": "wait"}] * 20 + [{"action": "done"}])
+        self.assertEqual(task["state"], "completed")
+        prompt = self.model.call_args.args[2]
+        for phrase in ("Inventory", "显示库存清单", "看到清单", "配件库存为 428", "已拦截无效坐标", "#23"):
+            self.assertIn(phrase, prompt)
+        self.assertFalse(any("428" in e["action"] for e in task["steps_log"]))
+        self.run_task([{"action": "done"}])
+        self.assertNotIn("配件库存", self.model.call_args.args[2])
+
+    def test_inspect_is_read_only_and_next_decision_uses_whole_screen(self):
+        frame = Image.new("RGB", (1920, 1080))
+        with patch("ai_agent.capture_monitor_pil", return_value=frame) as capture:
+            task = self.run_task([
+                {"action": "inspect", "x": 150, "y": 100, "question": "金额是多少"},
+                {"reading": "42.50"},
+                {"action": "recall", "keyword": "42.50"},
+                {"action": "done"},
+            ])
+        self.assertEqual(task["state"], "completed")
+        self.assertEqual(capture.call_count, 3)
+        sizes = [Image.open(io.BytesIO(c.args[3])).size for c in self.model.call_args_list]
+        self.assertEqual(sizes, [(1920, 1088), (1280, 800), (1920, 1088), (1920, 1088)])
+        self.assertIn("42.50", self.model.call_args.args[2])
+        self.assertFalse(any("42.50" in e["action"] for e in task["steps_log"]))
+        self.assertIn("已查回", task["steps_log"][1]["action"])
+        self.assertFalse(self.remote.injector.mock_calls)
+
+    def test_inspect_cannot_dispatch_actions_or_read_a_password_field(self):
+        task = self.run_task([
+            {"action": "inspect", "x": 100, "y": 100},
+            {"action": "click", "x": 150, "y": 150},
+            {"action": "done"},
+        ])
+        self.assertIn("未能核实", task["steps_log"][0]["action"])
+        self.assertFalse(self.remote.injector.mock_calls)
+        self.observe_desktop.return_value = Desktop(focus="密码框")
+        task = self.run_task([{"action": "inspect", "x": 100, "y": 100}, {"action": "done"}])
+        self.assertEqual(task["state"], "completed")
+        self.assertIn("避开密码框", task["steps_log"][0]["action"])
+
+    def test_model_size_rejection_reuses_capture_without_replaying_input(self):
+        with patch("ai_agent.capture_monitor_pil", return_value=Image.new("RGB", (1920, 1080))) as capture:
+            task = self.run_task([
+                RuntimeError("模型接口返回 HTTP 413: request too large"),
+                {"action": "hotkey", "keys": ["tab"]},
+                {"action": "done"},
+            ])
+        self.assertEqual(task["state"], "completed")
+        self.assertEqual(capture.call_count, 2)
+        self.remote.injector.inject_combo.assert_called_once_with(["tab"])
+        sizes = [Image.open(io.BytesIO(c.args[3])).size for c in self.model.call_args_list]
+        self.assertEqual(sizes, [(1920, 1088), (960, 544), (960, 544)])
 
     def test_limit_is_not_completion(self):
         with patch("ai_agent.AI_HARD_STEP_LIMIT", 3):
