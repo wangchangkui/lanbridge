@@ -5,7 +5,8 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
-from ai_agent import ComputerUseAgentManager, _build_default_config
+from ai_agent import ComputerUseAgentManager, _build_default_config, _parse_agent_response
+from desktop_context import Desktop, Window
 from ui_automation import UIActionResult
 
 
@@ -22,9 +23,16 @@ class AgentTaskTests(unittest.TestCase):
         self.uia = Mock()
         self.manager.ui_executor.windows._uia = self.uia
         self.manager.ui_executor.browser.execute = Mock(return_value=UIActionResult(False))
+        self.manager.ui_executor.macos.execute = Mock(return_value=UIActionResult(False))
         self.manager._sleep_interruptible = Mock(return_value=True)
         self.model = Mock()
         self.manager._call_vision_model = self.model
+        self.manager._launch_host_app = Mock(return_value=True)
+        for name, value in (("observe_desktop", Desktop()), ("read_desktop", Desktop()),
+                            ("foreground_matches", True), ("focus_window", True)):
+            mock = patch("ai_agent." + name, return_value=value)
+            setattr(self, name, mock.start())
+            self.addCleanup(mock.stop)
         for name, value in (
             ("macos_has_screen_capture_access", True),
             ("macos_has_accessibility_access", True),
@@ -36,9 +44,9 @@ class AgentTaskTests(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
-    def run_task(self, actions):
+    def run_task(self, actions, instruction="测试任务"):
         self.model.side_effect = [json.dumps(a) if isinstance(a, dict) else a for a in actions]
-        self.manager.start_task("测试任务")
+        self.manager.start_task(instruction)
         self.manager._worker.join(3)
         self.assertFalse(self.manager._worker.is_alive())
         return self.manager.get_status()
@@ -66,6 +74,147 @@ class AgentTaskTests(unittest.TestCase):
         task = self.run_task([{"action": "hotkey", "keys": ["tab"]}] * 6)
         self.assertEqual(task["state"], "stopped")
         self.assertEqual(self.remote.injector.inject_combo.call_count, 4)
+
+    def test_arbitrary_running_app_is_restored_before_planning(self):
+        editor = Window(20, 400, "QuartzPad.exe", minimized=True)
+        self.observe_desktop.side_effect = [
+            Desktop(Window(1, 10, "Other.exe"), [editor]),
+            Desktop(Window(20, 400, "QuartzPad.exe"), focus="EditControl"),
+        ]
+        task = self.run_task([{"action": "done"}], "打开 QuartzPad 编辑文档")
+        self.assertEqual(task["state"], "completed")
+        self.focus_window.assert_called_once_with(editor)
+        self.manager._launch_host_app.assert_not_called()
+        self.assertIn("EditControl", self.model.call_args.args[2])
+        self.assertIn("【编辑】", self.model.call_args.args[2])
+        self.assertIn("已切换", task["steps_log"][0]["action"])
+
+    def test_foreground_is_reused_for_any_application_and_no_browser_dispatch(self):
+        self.observe_desktop.return_value = Desktop(Window(1, 5, "Weixin.exe"))
+        self.uia.GetForegroundControl.return_value = None
+        with patch("ui_automation.sys.platform", "win32"):
+            task = self.run_task([
+                {"action": "open_app", "app": "微信"},
+                {"action": "click", "target": "搜索", "x": 100, "y": 120},
+                {"action": "done"},
+            ], "打开微信查看聊天")
+        self.assertEqual(task["state"], "completed")
+        self.manager._launch_host_app.assert_not_called()
+        self.focus_window.assert_not_called()
+        self.manager.ui_executor.browser.execute.assert_not_called()
+        self.assertEqual(task["steps_log"][0]["kind"], "observation")
+        self.assertIn("已在前台", task["steps_log"][1]["action"])
+
+    def test_ambiguous_window_selection_requires_valid_id(self):
+        a, b = Window(234, 3, "Editor.exe"), Window(789, 4, "Editor.exe")
+        self.observe_desktop.return_value = Desktop(Window(1, 1, "Other"), [a, b])
+        task = self.run_task([
+            {"action": "open_app", "app": "Editor"},
+            {"action": "focus_window", "window_id": "789"},
+            {"action": "focus_window", "window_id": "2"},
+            {"action": "done"},
+        ], "打开 Editor")
+        self.assertEqual(task["state"], "completed")
+        self.focus_window.assert_called_once_with(b)
+        self.manager._launch_host_app.assert_not_called()
+        self.assertEqual([e["kind"] for e in task["steps_log"]][1:3], ["retry", "retry"])
+
+    def test_no_relaunch_after_failed_focus_or_duplicate_request(self):
+        self.focus_window.return_value = False
+        self.observe_desktop.return_value = Desktop(background=[Window(2, 5, "MailBox.exe")])
+        task = self.run_task([
+            {"action": "open_app", "app": "MailBox"},
+            {"action": "open_app", "app": "Notes"},
+            {"action": "open_app", "app": "Notes.exe"},
+            {"action": "done"},
+        ])
+        self.assertEqual(task["state"], "completed")
+        self.manager._launch_host_app.assert_called_once_with("Notes")
+
+    def test_step_feedback_and_plan_survive_model_roundtrip(self):
+        app = Window(1, 2, "chrome.exe")
+        self.observe_desktop.side_effect = [
+            Desktop(app, controls=[{"target": "站内搜索"}]), Desktop(app, focus="textbox 搜索")
+        ]
+        task = self.run_task([
+            {"action": "hotkey", "keys": ["ctrl", "f"], "plan": ["定位关键词", "核对结果"],
+             "expected": "查找框出现"},
+            {"action": "done"},
+        ], "查找关键词")
+        self.assertEqual(task["state"], "completed")
+        first = self.model.call_args_list[0].args[2]
+        self.assertIn("站内搜索", first)
+        self.assertIn("【网页】", first)
+        followup = self.model.call_args.args[2]
+        for phrase in ("焦点已变化", "核对结果", "查找框出现", "【查找】"):
+            self.assertIn(phrase, followup)
+
+    def test_switch_during_inference_discards_stale_action(self):
+        self.observe_desktop.return_value = Desktop(Window(1, 5, "Mail"))
+        self.foreground_matches.side_effect = [False, True]
+        task = self.run_task([{"action": "type", "text": "sensitive"}, {"action": "done"}])
+        self.assertEqual(task["state"], "completed")
+        self.remote.injector.inject_text.assert_not_called()
+        self.assertIn("丢弃", task["steps_log"][1]["action"])
+
+    def test_alternating_jitter_clicks_trigger_replanning_and_stop(self):
+        task = self.run_task([{"action": "click", "x": 230, "y": y}
+                              for y in (40, 310, 43, 300, 45, 309)])
+        self.assertEqual(task["state"], "stopped")
+        self.assertEqual(self.remote.injector.inject_mouse.call_count, 8)
+        self.assertIn("拦截重复点击", self.model.call_args.args[2])
+
+    def test_message_submission_requires_confirmation_and_is_not_repeated(self):
+        self.observe_desktop.return_value = Desktop(Window(7, 2, "DifferentMessenger.exe"))
+        self.manager._confirm_action = Mock(return_value=True)
+        task = self.run_task([
+            {"action": "type", "purpose": "draft", "recipient": "Alice", "text": "hello", "press_enter": True},
+            {"action": "hotkey", "keys": ["enter"]},
+            {"action": "hotkey", "keys": ["enter"]},
+        ], "回复 Alice")
+        self.assertEqual(task["state"], "error")
+        self.manager._confirm_action.assert_called_once()
+        self.assertIn("Alice", self.manager._confirm_action.call_args.args[1])
+        self.remote.injector.inject_combo.assert_called_once_with(["enter"])
+        self.assertNotIn("hello", str(task["steps_log"]))
+
+    def test_local_model_controls_thinking_and_only_final_actions_are_parsed(self):
+        response = {"choices": [{"message": {"content": "", "reasoning_content": '{"action":"done"}'}}]}
+        with patch("ai_agent._open_http_request", return_value=json.dumps(response).encode()) as http:
+            raw = ComputerUseAgentManager._call_vision_model(
+                self.manager, self.config["profiles"][0], "sys", "task", b"image")
+        body = json.loads(http.call_args.args[0].data)
+        self.assertNotIn("reasoning_effort", body)
+        self.assertNotIn("chat_template_kwargs", body)
+        self.assertEqual(raw, "")
+        with self.assertRaises(ValueError):
+            _parse_agent_response('<think>{"action":"click","x":1,"y":2}')
+
+    def test_message_search_and_draft_are_different_steps(self):
+        self.observe_desktop.return_value = Desktop(Window(7, 2, "TeamChat"), focus="textbox Search")
+        self.manager._confirm_action = Mock(return_value=True)
+        task = self.run_task([
+            {"action": "type", "purpose": "search", "text": "Alex", "press_enter": True},
+            {"action": "hotkey", "keys": ["enter"]},
+            {"action": "type", "purpose": "draft", "text": "This is a draft."},
+            {"action": "done"},
+            {"action": "done"},
+        ], "请回复 Alex")
+        self.manager._confirm_action.assert_not_called()
+        self.remote.injector.inject_combo.assert_called_once_with(["enter"])
+        self.assertEqual(task["state"], "error")
+        self.assertIn("草稿", task["error"])
+
+    def test_approval_does_not_survive_window_switch(self):
+        self.observe_desktop.side_effect = [
+            Desktop(Window(7, 2, "TeamChat")), Desktop(Window(8, 3, "Mail"))]
+        task = self.run_task([
+            {"action": "type", "purpose": "draft", "text": "Draft"},
+            {"action": "hotkey", "keys": ["enter"]},
+        ], "回复一下")
+        self.assertEqual(task["state"], "error")
+        self.remote.injector.inject_combo.assert_not_called()
+        self.assertIn("窗口", task["error"])
 
     def test_uia_lifetime_on_worker_even_on_exception(self):
         calls = []

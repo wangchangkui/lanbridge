@@ -143,6 +143,40 @@ class BrowserDomBridge:
         except Exception:
             return None
 
+    def observe(self):
+        """Only collect short actionable labels from the focused page, never input values."""
+        result = self._evaluate("""
+(() => {
+  if (document.visibilityState !== 'visible' || !document.hasFocus()) return {inactive:true};
+  const controls = [];
+  const active = document.activeElement;
+  let focus = active?.type === 'password' ? '密码框' : active?.tagName || '';
+  for (const el of document.querySelectorAll(
+    'button, a, input, textarea, [role=button], [role=textbox], [contenteditable=true]'
+  )) {
+    if (controls.length >= 16) break;
+    if (el.type === 'password' || el.disabled || el.closest('[aria-hidden=true]')) continue;
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height || r.bottom < 0 || r.top >= innerHeight ||
+        r.right < 0 || r.left >= innerWidth || getComputedStyle(el).visibility === 'hidden') continue;
+    const label = (el.getAttribute('aria-label') || el.title || el.placeholder ||
+                  (el.matches('button,a,[role=button]') ? el.innerText : '') || '').trim();
+    if (!label || label.length > 40) continue;
+    const item = {target:label};
+    if (el.id && el.id.length < 60) item.selector = '#' + CSS.escape(el.id);
+    if (el === active) focus += ' ' + label;
+    controls.push(item);
+  }
+  return {focus,controls};
+})()
+""")
+        if not isinstance(result, dict):
+            return None
+        if result.get("inactive"):
+            self._close()
+            return None
+        return result.get("focus", ""), result.get("controls", [])
+
     @staticmethod
     def _candidate_script(payload: Dict[str, Any], action: str) -> str:
         # JSON encoding keeps model-provided text and selectors out of JavaScript
@@ -159,7 +193,7 @@ class BrowserDomBridge:
         return f"""
 (() => {{
   const q = {encoded};
-  if (document.visibilityState !== 'visible') return {{ok:false}};
+  if (document.visibilityState !== 'visible' || !document.hasFocus()) return {{ok:false}};
   const norm = v => String(v || '').replace(/\\s+/g, ' ').trim().toLowerCase();
   const visible = el => {{
     if (!el || !(el instanceof Element)) return false;
@@ -269,6 +303,40 @@ class WindowsUIAutomationBackend:
                 return ready and self._uia.GetRootControl() is not None
         except Exception:
             return False
+
+    def observe(self):
+        if not self.available or getattr(self._local, "disabled", False):
+            return "", []
+        root = self._uia.GetForegroundControl()
+        focused = self._uia.GetFocusedControl()
+        focus = _text(_safe_control_attr(focused, "ControlTypeName"))
+        if _safe_control_attr(focused, "IsPassword", False):
+            focus = "密码框"
+        roles = {"ButtonControl": "button", "EditControl": "textbox",
+                 "HyperlinkControl": "link", "MenuItemControl": "menuitem",
+                 "CheckBoxControl": "checkbox"}
+        controls = []
+        deadline = time.monotonic() + 0.18
+        for control in islice(self._walk(root), 140):
+            if time.monotonic() >= deadline or len(controls) >= 16:
+                break
+            role = roles.get(_safe_control_attr(control, "ControlTypeName"))
+            if not role or _safe_control_attr(control, "IsPassword", False) or _safe_control_attr(control, "IsOffscreen", False):
+                continue
+            name = _text(_safe_control_attr(control, "Name"))
+            locator = _text(_safe_control_attr(control, "AutomationId"))
+            if not name and not locator:
+                continue
+            item = {"role": role}
+            if name and len(name) <= 40:
+                item["target"] = name
+            if locator and len(locator) <= 60:
+                item["automation_id"] = locator
+            if len(item) > 1:
+                controls.append(item)
+                if _safe_control_attr(control, "HasKeyboardFocus", False):
+                    focus = f"{role} {item.get('target') or item.get('automation_id')}"
+        return focus, controls
 
     @staticmethod
     def _matches(control: Any, payload: Dict[str, Any]) -> bool:
@@ -432,6 +500,32 @@ class MacAccessibilityBackend:
         for child in list(children)[:300]:
             yield from self._walk(child, depth + 1)
 
+    def _front_window(self):
+        q = self._q
+        app = self._attr(q.AXUIElementCreateSystemWide(), q.kAXFocusedApplicationAttribute)
+        return self._attr(app, q.kAXFocusedWindowAttribute) if app else None
+
+    def observe(self):
+        q = self._q
+        if not q:
+            return "", []
+        focused = self._attr(q.AXUIElementCreateSystemWide(), q.kAXFocusedUIElementAttribute)
+        focus = _text(self._attr(focused, q.kAXRoleAttribute))
+        roles = {"AXButton": "button", "AXTextField": "textbox", "AXTextArea": "textbox",
+                 "AXLink": "link", "AXCheckBox": "checkbox", "AXMenuItem": "menuitem"}
+        controls = []
+        deadline = time.monotonic() + 0.18
+        for element in islice(self._walk(self._front_window()), 140):
+            if time.monotonic() >= deadline or len(controls) >= 16:
+                break
+            role = roles.get(self._attr(element, q.kAXRoleAttribute))
+            if not role or self._attr(element, q.kAXSubroleAttribute) == "AXSecureTextField":
+                continue
+            title = _text(self._attr(element, q.kAXTitleAttribute) or self._attr(element, q.kAXDescriptionAttribute))
+            if title and len(title) <= 40:
+                controls.append({"role": role, "target": title})
+        return focus, controls
+
     def _matches(self, element: Any, payload: Dict[str, Any]) -> bool:
         name = _text(payload.get("target") or payload.get("name"))
         role = _text(payload.get("role")).lower()
@@ -460,9 +554,9 @@ class MacAccessibilityBackend:
         q = self._q
         if _semantic_requested(payload):
             try:
-                system = q.AXUIElementCreateSystemWide()
+                window = self._front_window()
                 match = None
-                for element in islice(self._walk(system), 500):
+                for element in islice(self._walk(window), 500):
                     if self._matches(element, payload):
                         if match is not None:
                             return None
@@ -512,6 +606,23 @@ class HybridUIExecutor:
         self.windows = WindowsUIAutomationBackend()
         self.macos = MacAccessibilityBackend()
 
+    def observe_controls(self, *, allow_dom=True):
+        if allow_dom:
+            try:
+                page = self.browser.observe()
+                if page is not None:
+                    return page
+            except Exception:
+                pass
+        try:
+            if sys.platform == "win32":
+                return self.windows.observe()
+            if sys.platform == "darwin":
+                return self.macos.observe()
+        except Exception:
+            pass  # A partial or unavailable tree must not break screenshot observation.
+        return "", []
+
     def execute(
         self,
         action: str,
@@ -519,11 +630,13 @@ class HybridUIExecutor:
         mon: Dict[str, Any],
         nx: Optional[float] = None,
         ny: Optional[float] = None,
+        *,
+        allow_dom: bool = True,
     ) -> UIActionResult:
         # DOM gets the first opportunity whenever the model supplied a semantic
         # target. Coordinate-only browser actions intentionally fall through.
         try:
-            result = self.browser.execute(action, payload)
+            result = self.browser.execute(action, payload) if allow_dom else UIActionResult(False)
         except Exception:
             # DOM/CDP providers are optional. A stale page or closed debugging
             # socket must fall through to the next backend.

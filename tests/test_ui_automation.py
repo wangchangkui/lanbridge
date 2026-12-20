@@ -1,6 +1,6 @@
 import sys
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from ai_agent import _normalize_xy, _parse_agent_response
 from ui_automation import (
@@ -13,6 +13,15 @@ from ui_automation import (
 
 
 class BrowserDomBridgeTests(unittest.TestCase):
+    def test_dom_observation_requires_focused_page_and_skips_passwords(self):
+        bridge = BrowserDomBridge()
+        bridge._evaluate = Mock(return_value={"inactive": True})
+        self.assertIsNone(bridge.observe())
+        expression = bridge._evaluate.call_args.args[0]
+        self.assertIn("document.hasFocus()", expression)
+        self.assertIn("el.type === 'password'", expression)
+        self.assertNotIn("el.value", expression)
+
     def test_semantic_click_uses_dom_evaluator(self):
         bridge = BrowserDomBridge()
         bridge._evaluate = Mock(return_value={"ok": True, "label": "登录"})
@@ -62,6 +71,22 @@ class CoordinateTests(unittest.TestCase):
 
 
 class BackendFallbackTests(unittest.TestCase):
+    def test_native_observation_excludes_password_and_offscreen_controls(self):
+        exe = HybridUIExecutor()
+        exe.browser.observe = Mock()
+        button = Mock(ControlTypeName="ButtonControl", Name="查找", AutomationId="find",
+                      IsPassword=False, IsOffscreen=False, HasKeyboardFocus=True)
+        password = Mock(ControlTypeName="EditControl", Name="hidden", IsPassword=True)
+        hidden = Mock(ControlTypeName="ButtonControl", Name="hidden", IsPassword=False, IsOffscreen=True)
+        exe.windows._uia = Mock()
+        exe.windows._uia.GetFocusedControl.return_value = button
+        exe.windows._walk = Mock(return_value=[password, button, hidden])
+        with patch("ui_automation.sys.platform", "win32"):
+            focus, items = exe.observe_controls(allow_dom=False)
+        exe.browser.observe.assert_not_called()
+        self.assertIn("查找", focus)
+        self.assertEqual(items, [{"target": "查找", "role": "button", "automation_id": "find"}])
+
     def test_missing_optional_backends_are_safe(self):
         # The test runner is normally Linux. This also exercises the no-dependency
         # path used on machines where uiautomation/PyObjC is not installed.

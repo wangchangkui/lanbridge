@@ -117,11 +117,12 @@
       const data = await aiFetchJson("/api/ai/capabilities");
       const c = data.capabilities || {};
       const names = [];
+      if (c.desktop_context && c.desktop_context.active) names.push("前后台窗口识别");
       if (c.browser_dom && c.browser_dom.connected) names.push("网页 DOM");
       if (c.windows_uia && c.windows_uia.active) names.push("Windows UI Automation");
       if (c.macos_accessibility && c.macos_accessibility.active) names.push("macOS Accessibility");
       if (names.length) {
-        dom.aiBackendStatus.textContent = `语义操控：${names.join(" · ")} · 坐标回退已启用`;
+        dom.aiBackendStatus.textContent = `已启用 ${names.join(" · ")} · 坐标回退`;
         dom.aiBackendStatus.classList.add("is-ready");
       } else {
         dom.aiBackendStatus.textContent = "未检测到语义后端 · 将使用截图坐标回退";
