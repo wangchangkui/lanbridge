@@ -1,5 +1,6 @@
 import io
 import json
+import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -7,6 +8,7 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 from ai_agent import ComputerUseAgentManager, _build_default_config, _parse_agent_response
+from db import Database
 from desktop_context import Desktop, Window
 from ui_automation import UIActionResult
 
@@ -90,6 +92,115 @@ class AgentTaskTests(unittest.TestCase):
         self.assertIn("删除", self.manager._confirm_action.call_args.args[1])
         self.manager.ui_executor.execute.assert_not_called()
         self.remote.injector.inject_mouse.assert_not_called()
+
+    def test_host_permission_survives_completion_until_revoked(self):
+        self.manager.set_permission("", True)
+        self.manager._confirm_action = Mock(return_value=False)
+        task = self.run_task([
+            {"action": "ask_confirm", "question": "允许删除？"},
+            {"action": "hotkey", "keys": ["delete"]},
+            {"action": "done"},
+        ], "删除测试项")
+        self.assertEqual(task["state"], "completed")
+        self.assertTrue(task["allow_all"])
+        self.assertIn("全部允许", self.model.call_args.args[1])
+        self.assertEqual(task["steps_log"][0]["kind"], "permission")
+        self.manager._confirm_action.assert_not_called()
+        self.remote.injector.inject_combo.assert_called_once_with(["delete"])
+        task = self.run_task([{"action": "hotkey", "keys": ["delete"]}, {"action": "done"}])
+        self.manager._confirm_action.assert_not_called()
+        self.assertEqual(self.remote.injector.inject_combo.call_count, 2)
+        self.manager.set_permission(task["task_id"], False)
+        self.run_task([{"action": "hotkey", "keys": ["delete"], "allow_all": True}])
+        self.manager._confirm_action.assert_called_once()
+        self.assertEqual(self.remote.injector.inject_combo.call_count, 2)
+
+    def test_permission_persists_after_host_restart_and_can_be_revoked_while_idle(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def open_host():
+                return ComputerUseAgentManager(Database(folder), self.remote, self.bus)
+
+            initial = open_host()
+            self.assertFalse(initial.get_status()["allow_all"])
+            initial.set_permission("", True)
+            restarted = open_host()
+            self.assertTrue(restarted.get_status()["allow_all"])
+            restarted.set_permission("", False)
+            self.assertFalse(open_host().get_status()["allow_all"])
+
+    def test_permission_requires_explicit_boolean_and_successful_storage(self):
+        with self.assertRaises(ValueError):
+            self.manager.set_permission("", "false")
+        self.manager.db.set_kv.side_effect = OSError("read-only database")
+        with self.assertRaises(OSError):
+            self.manager.set_permission("", True)
+        self.assertFalse(self.manager.get_status()["allow_all"])
+
+    def test_allow_all_preserves_send_once_and_window_checks(self):
+        self.manager.set_permission("", True)
+        self.observe_desktop.return_value = Desktop(Window(7, 2, "TeamChat"))
+        self.manager._confirm_action = Mock(return_value=False)
+        task = self.run_task([
+            {"action": "type", "purpose": "draft", "text": "hello"},
+            {"action": "hotkey", "keys": ["enter"]},
+            {"action": "hotkey", "keys": ["enter"]},
+        ], "回复 Alex")
+        self.assertIn("重复发送", task["error"])
+        self.assertTrue(task["allow_all"])
+        self.manager._confirm_action.assert_not_called()
+        self.remote.injector.inject_combo.assert_called_once_with(["enter"])
+
+    def test_permission_change_while_waiting_rejects_stale_approval(self):
+        ready = threading.Event()
+        self.model.side_effect = [json.dumps(a) for a in [
+            {"action": "ask_confirm", "question": "允许操作？"},
+            {"action": "hotkey", "keys": ["delete"]}, {"action": "done"},
+        ]]
+        self.bus.publish.side_effect = lambda *_: (
+            ready.set() if self.manager.get_status()["state"] == "waiting_confirm" else None)
+        task = self.manager.start_task("测试")
+        try:
+            self.assertTrue(ready.wait(2))
+            pending = self.manager.get_status()
+            tid = task["task_id"]
+            with self.assertRaises(RuntimeError):
+                self.manager.set_permission("wrong", True, pending["confirm_id"])
+            with self.assertRaises(RuntimeError):
+                self.manager.set_permission(tid, True, "old")
+            with self.assertRaises(RuntimeError):
+                self.manager.resolve_confirmation(True, task_id=tid, confirm_id="old")
+            self.assertFalse(self.manager.get_status()["allow_all"])
+            self.manager.set_permission(tid, True, pending["confirm_id"])
+            self.manager._worker.join(2)
+            self.assertEqual(self.manager.get_status()["state"], "completed")
+            self.remote.injector.inject_combo.assert_called_once_with(["delete"])
+            self.assertTrue(self.manager.get_status()["allow_all"])
+        finally:
+            self.manager.stop_task()
+            self.manager._worker.join(2)
+
+    def test_permission_revocation_during_model_call_invalidates_action(self):
+        def request(*_):
+            task = self.manager.get_status()
+            if task["step"] == 1:
+                self.manager.set_permission(task["task_id"], False)
+                return '{"action":"hotkey","keys":["delete"]}'
+            return '{"action":"done"}'
+        self.model.side_effect = request
+        self.manager.set_permission("", True)
+        self.manager.start_task("测试")
+        self.manager._worker.join(2)
+        self.remote.injector.inject_combo.assert_not_called()
+        self.assertEqual(self.manager.get_status()["state"], "completed")
+        self.assertIn("等待用户手机端确认", self.model.call_args.args[1])
+
+    def test_repeated_auto_confirmation_cannot_loop_without_an_action(self):
+        self.manager.set_permission("", True)
+        task = self.run_task([{"action": "ask_confirm"}] * 3)
+        self.assertEqual(task["state"], "error")
+        self.assertIn("反复请求确认", task["error"])
+        self.assertTrue(task["allow_all"])
+        self.assertFalse(self.remote.injector.mock_calls)
 
     def test_navigation_rejects_local_file_schemes(self):
         with patch("ai_agent.webbrowser.open") as launch:

@@ -388,7 +388,9 @@ def create_app(port: int = 8787, start_watcher: bool = True):
             return jsonify({"ok": False, "error": "未授权"}), 403
         if not db.get_settings().get("remote_control_enabled", True):
             return jsonify({"ok": False, "error": "宿主机已在设置中关闭远程控制"}), 403
-        data = request.get_json(silent=True) or {}
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or "allow_all" in data:
+            return jsonify({"ok": False, "error": "任务或权限参数无效"}), 400
         instruction = str(data.get("instruction") or "").strip()
         monitor_id = int(data.get("monitor", 0))
         try:
@@ -406,13 +408,32 @@ def create_app(port: int = 8787, start_watcher: bool = True):
         snap = ai_mgr.stop_task(reason=reason)
         return jsonify({"ok": True, "task": snap})
 
+    @app.route("/api/ai/permission", methods=["POST"])
+    def api_ai_permission():
+        if not _verify_ai_access() or not db.get_settings().get("remote_control_enabled", True):
+            return jsonify({"ok": False, "error": "未授权或远程控制已关闭"}), 403
+        data = request.get_json(silent=True)
+        if (not isinstance(data, dict) or type(data.get("allow_all")) is not bool
+                or not isinstance(data.get("task_id"), str)):
+            return jsonify({"ok": False, "error": "需要指定任务和操作权限"}), 400
+        try:
+            snap = ai_mgr.set_permission(data["task_id"], data["allow_all"], data.get("confirm_id", ""))
+        except RuntimeError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 409
+        return jsonify({"ok": True, "task": snap})
+
     @app.route("/api/ai/confirm", methods=["POST"])
     def api_ai_confirm():
-        if not _verify_ai_access():
+        if not _verify_ai_access() or not db.get_settings().get("remote_control_enabled", True):
             return jsonify({"ok": False, "error": "未授权"}), 403
-        data = request.get_json(silent=True) or {}
-        approved = bool(data.get("approved", False))
-        snap = ai_mgr.resolve_confirmation(approved=approved)
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or type(data.get("approved")) is not bool:
+            return jsonify({"ok": False, "error": "确认参数无效"}), 400
+        try:
+            snap = ai_mgr.resolve_confirmation(data["approved"], task_id=data.get("task_id"),
+                                               confirm_id=data.get("confirm_id"))
+        except RuntimeError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 409
         return jsonify({"ok": True, "task": snap})
 
     @app.route("/api/ai/transcribe", methods=["POST"])
@@ -426,6 +447,8 @@ def create_app(port: int = 8787, start_watcher: bool = True):
         fname = f.filename or "voice.wav"
         mtype = f.mimetype or "audio/wav"
         auto_exec = str(request.form.get("auto_execute", "1")).strip() in ("1", "true", "yes")
+        if auto_exec and request.headers.get("Sec-Fetch-Site") == "cross-site":
+            return jsonify({"ok": False, "error": "禁止跨站执行语音指令"}), 403
         monitor_id = int(request.form.get("monitor", "0") or 0)
         try:
             transcript = ai_mgr.transcribe_audio(raw_audio, filename=fname, mime_type=mtype)

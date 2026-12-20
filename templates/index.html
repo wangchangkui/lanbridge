@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>LanBridge · 局域网剪贴板、传文件与 AI 远程桌面</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=34">
+  <link rel="stylesheet" href="/static/css/style.css?v=36">
 </head>
 <body>
   <!-- Top Utility Bar -->
@@ -458,7 +458,8 @@
           </div>
           <div class="ai-confirm-actions">
             <button id="aiConfirmRejectBtn" type="button" class="ai-confirm-btn reject">取消任务</button>
-            <button id="aiConfirmApproveBtn" type="button" class="ai-confirm-btn approve">允许执行</button>
+            <button id="aiConfirmApproveBtn" type="button" class="ai-confirm-btn approve">允许这次</button>
+            <button id="aiConfirmAllBtn" type="button" class="ai-confirm-btn allow-all">设置为始终允许</button>
           </div>
         </div>
 
@@ -507,9 +508,29 @@
           <button id="aiRunBtn" type="button" class="rk-send-btn primary ai-run-btn" aria-label="执行 AI 指令">执行</button>
         </div>
         <div class="ai-backend-row">
+          <button id="aiPermissionBtn" type="button" class="ai-browser-btn ai-permission-btn" aria-haspopup="dialog" aria-controls="aiPermissionDialog">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3 4 6v6c0 4 4 7.5 8 9 4-1.5 8-5 8-9V6L12 3Z"/><path d="m9 12 2 2 4-4"/>
+            </svg>
+            <span id="aiPermissionLabel">操作权限</span>
+          </button>
           <span id="aiBackendStatus" class="ai-backend-status" role="status" aria-live="polite">正在检测操控能力…</span>
           <button id="aiOpenBrowser" type="button" class="ai-browser-btn" hidden>打开 AI 浏览器</button>
         </div>
+        <dialog id="aiPermissionDialog" class="ai-permission-dialog" aria-labelledby="aiPermissionTitle" aria-describedby="aiPermissionNote">
+          <header>
+            <strong id="aiPermissionTitle">AI 操作权限</strong>
+            <button id="aiPermissionClose" type="button" aria-label="关闭操作权限">关闭</button>
+          </header>
+          <p id="aiPermissionNote">设置保存在这台电脑上，所有已连接设备共用。更改后立即生效，刷新或重启后仍然有效。</p>
+          <button type="button" data-permission="ask" aria-pressed="true">
+            <strong>逐次确认</strong><small>遇到敏感操作时先询问我</small>
+          </button>
+          <button type="button" data-permission="all" aria-pressed="false">
+            <strong>全部允许</strong><small>放行当前和今后的任务，包括发送、删除等操作，直到手动关闭</small>
+          </button>
+          <p class="ai-permission-footnote">系统和网站自身的授权提示仍然有效。</p>
+        </dialog>
         <section id="aiOperationLog" class="ai-operation-log" aria-label="AI 操作与模型输出">
           <button id="aiOperationLogToggle" type="button" class="ai-operation-log-head" aria-expanded="true" aria-controls="aiOperationLogList aiModelLogList">
             <span class="ai-operation-log-dot" aria-hidden="true"></span>
@@ -675,6 +696,6 @@
   <script src="/static/js/qrcode.js?v=29"></script>
   <script src="/static/js/app.js?v=30"></script>
   <script src="/static/js/remote.js?v=30"></script>
-  <script src="/static/js/ai_control.js?v=35"></script>
+  <script src="/static/js/ai_control.js?v=36"></script>
 </body>
 </html>

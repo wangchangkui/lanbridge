@@ -9,6 +9,7 @@
   const aiState = {
     aiMode: false,
     task: null,
+    permissionPending: false,
     modelIndex: 0,
     followModel: true,
     topPillOverride: null,
@@ -103,6 +104,11 @@
     dom.aiConfirmTitle = qs("aiConfirmTitle");
     dom.aiConfirmRejectBtn = qs("aiConfirmRejectBtn");
     dom.aiConfirmApproveBtn = qs("aiConfirmApproveBtn");
+    dom.aiConfirmAllBtn = qs("aiConfirmAllBtn");
+    dom.aiPermissionBtn = qs("aiPermissionBtn");
+    dom.aiPermissionLabel = qs("aiPermissionLabel");
+    dom.aiPermissionDialog = qs("aiPermissionDialog");
+    dom.aiPermissionClose = qs("aiPermissionClose");
   }
 
   // ==================== HTTPS Secure Context Helper (for Mobile Mic) ====================
@@ -161,6 +167,7 @@
     const isAi = Boolean(enableAi);
     const persist = !opts || opts.persist !== false;
     aiState.aiMode = isAi;
+    if (!isAi && dom.aiPermissionDialog?.open) dom.aiPermissionDialog.close();
     if (!isAi && dom.aiModelDialog?.open) dom.aiModelDialog.close();
 
     if (persist) {
@@ -560,6 +567,52 @@
     return Boolean(aiState.task && ACTIVE_STATES.has(aiState.task.state));
   }
 
+  function renderPermission() {
+    const allowed = aiState.task?.allow_all === true;
+    dom.aiPermissionBtn.dataset.allowed = String(allowed);
+    dom.aiPermissionLabel.textContent = allowed ? "全部允许" : "操作权限";
+    dom.aiPermissionBtn.setAttribute("aria-label", "操作权限，当前" + (allowed ? "全部允许" : "逐次确认"));
+    for (const button of dom.aiPermissionDialog.querySelectorAll("[data-permission]")) {
+      button.setAttribute("aria-pressed", String((button.dataset.permission === "all") === allowed));
+      button.disabled = aiState.permissionPending;
+    }
+    for (const button of [dom.aiPermissionBtn, dom.aiConfirmAllBtn, dom.aiConfirmApproveBtn, dom.aiConfirmRejectBtn]) {
+      button.disabled = aiState.permissionPending;
+    }
+  }
+
+  function openPermission() {
+    const dialog = dom.aiPermissionDialog;
+    dialog.dataset.taskId = aiState.task?.task_id || "";
+    dialog.dataset.confirmId = aiState.task?.confirm_id || "";
+    renderPermission();
+    dialog.showModal();
+  }
+
+  async function choosePermission(allowAll) {
+    if (aiState.permissionPending) return;
+    const { taskId, confirmId } = dom.aiPermissionDialog.dataset;
+    aiState.permissionPending = true;
+    renderPermission();
+    try {
+      const data = await aiFetchJson("/api/ai/permission", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ task_id: taskId, confirm_id: confirmId, allow_all: allowAll }),
+      });
+      if (!window.LanBridgeRemote?.isConnected()) return;
+      onTaskEvent(data.task);
+      toast(allowAll ? "电脑已保存全部允许，以后不再逐次确认" : "已恢复逐次确认");
+    } catch (err) {
+      toast(err.message || "未能保存操作权限");
+      refreshTask();
+    } finally {
+      dom.aiPermissionDialog.close();
+      aiState.permissionPending = false;
+      renderPermission();
+    }
+  }
+
   async function submitAiInstruction(customText) {
     if (isTaskRunning()) {
       await stopAiTask("已手动停止并接管");
@@ -611,15 +664,23 @@
   }
 
   async function answerConfirmation(approved) {
+    if (aiState.permissionPending || aiState.task?.state !== "waiting_confirm") return;
+    aiState.permissionPending = true;
+    renderPermission();
     try {
       const data = await aiFetchJson("/api/ai/confirm", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ approved: Boolean(approved) }),
+        body: JSON.stringify({ approved: Boolean(approved), task_id: aiState.task.task_id,
+          confirm_id: aiState.task.confirm_id }),
       });
       if (data.task) onTaskEvent(data.task);
     } catch (err) {
       toast(err.message || "确认操作失败");
+      refreshTask();
+    } finally {
+      aiState.permissionPending = false;
+      renderPermission();
     }
   }
 
@@ -859,6 +920,9 @@
     aiState.task = snap;
     const st = snap.state || "idle";
     const running = ACTIVE_STATES.has(st);
+    if (dom.aiPermissionDialog.open && (reset || prior?.confirm_id !== snap.confirm_id ||
+        ACTIVE_STATES.has(prior?.state) !== running)) dom.aiPermissionDialog.close();
+    renderPermission();
     ensureTaskPoll(running);
     renderOperationLog(snap);
     if (st === "waiting_confirm" && prior?.state !== st && dom.aiModelDialog?.open) dom.aiModelDialog.close();
@@ -991,6 +1055,12 @@
   // ==================== Event Wiring ====================
 
   function bindEvents() {
+    dom.aiPermissionBtn.addEventListener("click", openPermission);
+    dom.aiConfirmAllBtn.addEventListener("click", openPermission);
+    dom.aiPermissionClose.addEventListener("click", () => dom.aiPermissionDialog.close());
+    for (const button of dom.aiPermissionDialog.querySelectorAll("[data-permission]")) {
+      button.addEventListener("click", () => choosePermission(button.dataset.permission === "all"));
+    }
     dom.aiModelOpen.addEventListener("click", () => showModel(0, true));
     dom.aiModelPrev.addEventListener("click", () => showModel(aiState.modelIndex - 1));
     dom.aiModelNext.addEventListener("click", () => showModel(aiState.modelIndex + 1));
@@ -1090,6 +1160,7 @@
     initDom();
     if (!dom.remoteAiDrawer) return;
     bindEvents();
+    renderPermission();
     renderOperationLog({state: "idle", task_id: ""});
     for (const list of [dom.aiOperationLogList, dom.aiModelLogList]) {
       if (!window.ResizeObserver || !list) continue;
@@ -1121,6 +1192,7 @@
     onRemoteConnected,
     onRemoteDisconnected: () => {
       aiState.lastSubmittedPrompt = "";
+      if (dom.aiPermissionDialog.open) dom.aiPermissionDialog.close();
       onTaskEvent({ state: "idle", task_id: "" });
     },
     onConfigEvent: () => {},

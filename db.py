@@ -4,7 +4,8 @@ import sqlite3
 import threading
 import time
 import hashlib
-from typing import Optional, List, Dict, Any
+from contextlib import closing, contextmanager
+from typing import Optional, List, Dict, Any, Iterator
 
 from paths import get_default_save_dir
 
@@ -28,12 +29,14 @@ class Database:
         self._lock = threading.RLock()
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=15, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        return conn
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        # SQLite's transaction context commits or rolls back but leaves the file open.
+        with closing(sqlite3.connect(self.db_path, timeout=15, check_same_thread=False)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            yield conn
 
     def _init_schema(self):
         with self._lock, self._connect() as conn:
