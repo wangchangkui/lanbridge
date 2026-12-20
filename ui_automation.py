@@ -17,10 +17,13 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 
@@ -29,6 +32,7 @@ class UIActionResult:
     handled: bool
     backend: str = ""
     detail: str = ""
+    needs_observation: bool = False
 
 
 def _text(value: Any) -> str:
@@ -145,16 +149,17 @@ class BrowserDomBridge:
         # string syntax. The script only searches visible, interactive elements.
         values = {
             "selector": _text(payload.get("selector")),
-            "target": _text(payload.get("target") or payload.get("name") or payload.get("text")),
+            "target": _text(payload.get("target") or payload.get("name")),
             "role": _text(payload.get("role")),
             "action": action,
-            "value": _text(payload.get("text")),
+            "value": str(payload.get("text") or ""),
             "clear": bool(payload.get("clear_first", False)),
         }
         encoded = json.dumps(values, ensure_ascii=False)
         return f"""
 (() => {{
   const q = {encoded};
+  if (document.visibilityState !== 'visible') return {{ok:false}};
   const norm = v => String(v || '').replace(/\\s+/g, ' ').trim().toLowerCase();
   const visible = el => {{
     if (!el || !(el instanceof Element)) return false;
@@ -164,6 +169,7 @@ class BrowserDomBridge:
   }};
   let nodes = [];
   if (q.selector) {{ try {{ nodes = Array.from(document.querySelectorAll(q.selector)); }} catch (_) {{ nodes = []; }} }}
+  if (q.selector && !nodes.length) return {{ok:false}};
   if (!nodes.length) nodes = Array.from(document.querySelectorAll(
     'button,a,input,textarea,select,[role],[aria-label],[title],[data-testid],[contenteditable="true"]'
   ));
@@ -174,21 +180,22 @@ class BrowserDomBridge:
     const label = norm(el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('data-testid'));
     const text = norm(el.innerText || el.value || el.getAttribute('placeholder'));
     const r = norm(el.getAttribute('role') || el.tagName);
-    if (q.selector && el.matches(q.selector)) return 100;
+    if (q.selector) return el.matches(q.selector) ? 100 : -1;
     const roleAliases = {{
       button: ['button', 'a'], link: ['a'], textbox: ['input', 'textarea', 'select'],
       checkbox: ['input'], menuitem: ['menuitem', 'li']
     }};
     const roleMatch = role && (r === role || (roleAliases[role] || []).includes(r));
-    if (roleMatch) return target && (label === target || text === target) ? 95 : 70;
+    if (role && !roleMatch) return -1;
     if (target && (label === target || text === target)) return 90;
     if (target && (label.includes(target) || text.includes(target))) return 60;
     return 0;
   }};
   nodes = nodes.map(el => [score(el), el]).filter(x => x[0] >= 0).sort((a,b) => b[0]-a[0]);
-  if (!nodes.length || nodes[0][0] <= 0) return {{ok:false}};
+  if (!nodes.length || nodes[0][0] <= 0 || (nodes[1] && nodes[1][0] === nodes[0][0])) return {{ok:false}};
   const el = nodes[0][1];
   if (q.action === 'type') {{
+    if (!el.isContentEditable && !el.matches('input,textarea')) return {{ok:false}};
     el.focus();
     if (q.clear) {{ if ('value' in el) el.value = ''; else el.textContent = ''; }}
     if ('value' in el) el.value = q.value; else el.textContent = q.value;
@@ -222,6 +229,7 @@ class WindowsUIAutomationBackend:
 
     def __init__(self) -> None:
         self._uia = None
+        self._local = threading.local()
         if sys.platform == "win32":
             try:
                 import uiautomation as uia  # type: ignore
@@ -234,16 +242,44 @@ class WindowsUIAutomationBackend:
     def available(self) -> bool:
         return self._uia is not None
 
+    @contextmanager
+    def worker_session(self, stop_event=None):
+        """Balance COM initialization on the thread that owns the controls."""
+        guard = None
+        if self.available:
+            try:
+                guard = self._uia.UIAutomationInitializerInThread()
+            except Exception:
+                # Keep DOM and coordinate input usable if this thread cannot use COM.
+                pass
+        self._local.disabled = guard is None
+        self._local.stop_event = stop_event
+        try:
+            yield guard is not None
+        finally:
+            self._local.disabled = False
+            self._local.stop_event = None
+            if guard is not None:
+                guard.Uninitialize()
+
+    def probe(self) -> bool:
+        """Check the actual provider from a request thread without sending input."""
+        try:
+            with self.worker_session() as ready:
+                return ready and self._uia.GetRootControl() is not None
+        except Exception:
+            return False
+
     @staticmethod
     def _matches(control: Any, payload: Dict[str, Any]) -> bool:
-        name = _text(payload.get("target") or payload.get("name") or payload.get("text"))
+        name = _text(payload.get("target") or payload.get("name"))
         role = _text(payload.get("role")).lower()
         automation_id = _text(payload.get("automation_id") or payload.get("test_id"))
         control_name = _text(_safe_control_attr(control, "Name"))
         control_id = _text(_safe_control_attr(control, "AutomationId"))
         control_role = _text(_safe_control_attr(control, "ControlTypeName")).lower()
-        if automation_id and control_id == automation_id:
-            return True
+        if automation_id and control_id != automation_id:
+            return False
         if role:
             aliases = {
                 "button": ("button",),
@@ -256,7 +292,7 @@ class WindowsUIAutomationBackend:
             if not any(term in control_role for term in role_terms):
                 return False
         if not name:
-            return bool(role or automation_id)
+            return bool(automation_id)
         needle = " ".join(name.lower().split())
         haystack = " ".join(control_name.lower().split())
         return haystack == needle or needle in haystack
@@ -277,13 +313,22 @@ class WindowsUIAutomationBackend:
             return None
         uia = self._uia
         if _semantic_requested(payload):
+            if not any(_text(payload.get(k)) for k in ("name", "target", "automation_id", "test_id")):
+                return None
             try:
                 root = uia.GetForegroundControl()
             except Exception:
                 root = None
-            for control in self._walk(root):
+            match = None
+            stop_event = getattr(self._local, "stop_event", None)
+            for control in islice(self._walk(root), 500):
+                if stop_event is not None and stop_event.is_set():
+                    return None
                 if self._matches(control, payload):
-                    return control
+                    if match is not None:
+                        return None
+                    match = control
+            return match
         # A semantic request must never silently click a different control at the
         # supplied point. Coordinate hit-testing is reserved for coordinate-only
         # actions, where UIA can still identify a native button or edit control
@@ -292,28 +337,31 @@ class WindowsUIAutomationBackend:
             try:
                 control = uia.ControlFromPoint(int(point[0]), int(point[1]))
                 role = _text(getattr(control, "ControlTypeName", "")).lower()
-                if control is not None and role not in ("windowcontrol", "panecontrol", "customcontrol", ""):
+                if role in ("buttoncontrol", "checkboxcontrol", "hyperlinkcontrol", "menuitemcontrol", "radiobuttoncontrol"):
                     return control
             except Exception:
                 pass
         return None
 
     @staticmethod
-    def _invoke(control: Any, action: str) -> bool:
-        try:
-            if action == "double_click" and hasattr(control, "DoubleClick"):
-                control.DoubleClick()
-            elif action == "right_click" and hasattr(control, "RightClick"):
-                control.RightClick()
-            elif hasattr(control, "Invoke"):
-                control.Invoke()
-            elif hasattr(control, "Click"):
-                control.Click()
-            else:
-                return False
-            return True
-        except Exception:
-            return False
+    def _method(control: Any, action: str):
+        # The Python UIA package exposes Invoke and SetValue on *patterns*.
+        # Resolve a method before dispatch so a failed lookup can safely fall back.
+        if action == "double_click":
+            return getattr(control, "DoubleClick", None)
+        if action == "right_click":
+            return getattr(control, "RightClick", None)
+        is_type = action == "type"
+        pattern = getattr(control, "GetValuePattern" if is_type else "GetInvokePattern", None)
+        method = "SetValue" if is_type else "Invoke"
+        if pattern:
+            try:
+                fn = getattr(pattern(), method, None)
+                if fn:
+                    return fn
+            except Exception:
+                pass
+        return getattr(control, method, None) or (None if is_type else getattr(control, "Click", None))
 
     def execute(
         self,
@@ -325,21 +373,31 @@ class WindowsUIAutomationBackend:
     ) -> UIActionResult:
         if not self.available or action not in ("click", "double_click", "right_click", "type"):
             return UIActionResult(False)
+        if getattr(self._local, "disabled", False):
+            return UIActionResult(False, detail="UI Automation 初始化失败")
         control = self._find(payload, _screen_point(mon, nx, ny))
-        if control is None:
+        stop_event = getattr(self._local, "stop_event", None)
+        if control is None or (stop_event is not None and stop_event.is_set()):
             return UIActionResult(False)
-        if action == "type":
-            value = _text(payload.get("text"))
-            try:
-                if hasattr(control, "SetValue"):
-                    control.SetValue(value)
-                    return UIActionResult(True, "windows-uia", _text(getattr(control, "Name", "")))
-            except Exception:
-                pass
+        fn = self._method(control, action)
+        if not fn:
             return UIActionResult(False)
-        if self._invoke(control, action):
-            return UIActionResult(True, "windows-uia", _text(_safe_control_attr(control, "Name")))
-        return UIActionResult(False)
+        label = _text(_safe_control_attr(control, "Name"))
+        if action == "type" and payload.get("press_enter"):
+            focus = getattr(control, "SetFocus", None)
+            if not focus or focus() is False:
+                return UIActionResult(False)
+        if stop_event is not None and stop_event.is_set():
+            return UIActionResult(False)
+        try:
+            ok = fn(str(payload.get("text") or "")) if action == "type" else fn()
+        except Exception:
+            # The provider can disappear *because* the click closed its window.
+            # A second input at the same position would target whatever is behind it.
+            return UIActionResult(False, "windows-uia", "控件响应中断，正在核对画面", needs_observation=True)
+        if ok is False:
+            return UIActionResult(False)
+        return UIActionResult(True, "windows-uia", label)
 
 
 class MacAccessibilityBackend:
@@ -375,7 +433,7 @@ class MacAccessibilityBackend:
             yield from self._walk(child, depth + 1)
 
     def _matches(self, element: Any, payload: Dict[str, Any]) -> bool:
-        name = _text(payload.get("target") or payload.get("name") or payload.get("text"))
+        name = _text(payload.get("target") or payload.get("name"))
         role = _text(payload.get("role")).lower()
         title = _text(self._attr(element, self._q.kAXTitleAttribute))
         desc = _text(self._attr(element, self._q.kAXDescriptionAttribute))
@@ -392,7 +450,7 @@ class MacAccessibilityBackend:
             if not any(term in ax_role for term in role_terms):
                 return False
         if not name:
-            return bool(role)
+            return False
         needle = " ".join(name.lower().split())
         return needle == " ".join(title.lower().split()) or needle in " ".join(desc.lower().split())
 
@@ -403,11 +461,15 @@ class MacAccessibilityBackend:
         if _semantic_requested(payload):
             try:
                 system = q.AXUIElementCreateSystemWide()
-                for element in self._walk(system):
+                match = None
+                for element in islice(self._walk(system), 500):
                     if self._matches(element, payload):
-                        return element
+                        if match is not None:
+                            return None
+                        match = element
+                return match
             except Exception:
-                pass
+                return None
         if point is not None:
             try:
                 result = q.AXUIElementCopyElementAtPosition(q.AXUIElementCreateSystemWide(), point[0], point[1], None)
@@ -432,9 +494,11 @@ class MacAccessibilityBackend:
         q = self._q
         try:
             if action == "type":
-                q.AXUIElementSetAttributeValue(element, q.kAXValueAttribute, _text(payload.get("text")))
+                error = q.AXUIElementSetAttributeValue(element, q.kAXValueAttribute, str(payload.get("text") or ""))
             else:
-                q.AXUIElementPerformAction(element, q.kAXPressAction)
+                error = q.AXUIElementPerformAction(element, q.kAXPressAction)
+            if error:
+                return UIActionResult(False)
             return UIActionResult(True, "macos-accessibility", _text(self._attr(element, q.kAXTitleAttribute)))
         except Exception:
             return UIActionResult(False)

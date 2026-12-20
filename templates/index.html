@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>LanBridge · 局域网剪贴板、传文件与 AI 远程桌面</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=29">
+  <link rel="stylesheet" href="/static/css/style.css?v=30">
 </head>
 <body>
   <!-- Top Utility Bar -->
@@ -445,7 +445,7 @@
         <!-- Slim AI Live Execution Pill (Only shown when topbar is hidden in Fullscreen or actively running) -->
         <div id="aiTelemetryHud" class="ai-telemetry-hud" hidden role="status" aria-live="polite">
           <span id="aiHudDot" class="ai-hud-dot" aria-hidden="true"></span>
-          <span id="aiHudStep" class="ai-hud-step">1/15</span>
+          <span id="aiHudStep" class="ai-hud-step">第 1 步</span>
           <span id="aiHudText" class="ai-hud-text">正在观察桌面画面...</span>
           <button id="aiHudStopBtn" type="button" class="ai-hud-stop-btn" title="立即中断 AI 并接管鼠标 (Esc)">停止</button>
         </div>
@@ -508,17 +508,16 @@
         </div>
         <div id="aiBackendStatus" class="ai-backend-status" role="status" aria-live="polite">正在检测电脑操控后端...</div>
         <section id="aiOperationLog" class="ai-operation-log" aria-label="当前 AI 操作记录">
-          <div class="ai-operation-log-head">
-            <div class="ai-operation-log-title">
-              <span class="ai-operation-log-dot" aria-hidden="true"></span>
-              <span>当前操作流程</span>
-              <span id="aiOperationLogCount" class="ai-operation-log-count">0 步</span>
-            </div>
-            <button id="aiOperationLogToggle" type="button" class="ai-operation-log-toggle" aria-expanded="true">收起</button>
-          </div>
-          <div id="aiOperationLogList" class="ai-operation-log-list" role="log" aria-live="polite">
-            <div class="ai-operation-log-empty">等待 AI 开始操作</div>
-          </div>
+          <button id="aiOperationLogToggle" type="button" class="ai-operation-log-head" aria-expanded="true" aria-controls="aiOperationLogList">
+            <span class="ai-operation-log-dot" aria-hidden="true"></span>
+            <span>操作记录</span>
+            <span id="aiOperationLogCount" class="ai-operation-log-count">等待指令</span>
+            <span id="aiOperationLogToggleLabel" class="ai-operation-log-toggle">收起</span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="m6 9 6 6 6-6"/>
+            </svg>
+          </button>
+          <ol id="aiOperationLogList" class="ai-operation-log-list" role="log" aria-label="AI 操作步骤" aria-live="polite" tabindex="0"></ol>
         </section>
       </div>
 
@@ -650,8 +649,8 @@
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
   <script src="/static/js/qrcode.js?v=29"></script>
-  <script src="/static/js/app.js?v=29"></script>
-  <script src="/static/js/remote.js?v=29"></script>
-  <script src="/static/js/ai_control.js?v=29"></script>
+  <script src="/static/js/app.js?v=30"></script>
+  <script src="/static/js/remote.js?v=30"></script>
+  <script src="/static/js/ai_control.js?v=30"></script>
 </body>
 </html>

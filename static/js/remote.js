@@ -608,6 +608,7 @@
       rState.lastFpsTick = performance.now();
       dom.remoteGate.hidden = true;
       dom.remoteStageWrap.hidden = false;
+      window.LanBridgeAI?.onRemoteConnected();
       syncBodyConnectedShell();
       syncPointerModeUI();
       if (!wasReconnecting) {
@@ -983,6 +984,7 @@
       setImmersiveFullscreen(false);
     }
     dom.remoteStageWrap.hidden = true;
+    window.LanBridgeAI?.onRemoteDisconnected();
     dom.remoteGate.hidden = false;
     syncBodyConnectedShell();
     refreshRemoteStatus({ quiet: true }).then(() => {
@@ -2163,6 +2165,10 @@
     bindMouseAndTouchInput();
     bindPhysicalKeyboard();
     bindLifecycleRecovery();
+    if (window.ResizeObserver && dom.remoteViewport) {
+      // Expanding the task log changes the screen area without a window resize.
+      new ResizeObserver(fitCanvasLayout).observe(dom.remoteViewport);
+    }
     syncQualityButtons();
     syncPointerModeUI();
     probeClientDisplayHz();

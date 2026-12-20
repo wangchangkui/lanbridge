@@ -84,6 +84,7 @@
     dom.aiOperationLogList = qs("aiOperationLogList");
     dom.aiOperationLogCount = qs("aiOperationLogCount");
     dom.aiOperationLogToggle = qs("aiOperationLogToggle");
+    dom.aiOperationLogToggleLabel = qs("aiOperationLogToggleLabel");
 
     // Viewport Overlays
     dom.aiTargetReticle = qs("aiTargetReticle");
@@ -162,7 +163,10 @@
     }
 
     if (isAi) {
-      refreshAiCapabilities();
+      // A status update may already have arrived while the drawer was hidden.
+      const list = dom.aiOperationLogList;
+      if (list) list.scrollTop = list.scrollHeight;
+      if (window.LanBridgeRemote?.isConnected()) onRemoteConnected();
       if (window.LanBridgeRemote && typeof window.LanBridgeRemote.closeManualDrawers === "function") {
         window.LanBridgeRemote.closeManualDrawers();
       }
@@ -593,18 +597,39 @@
     }
   }
 
-  function ensureTaskPoll(running) {
-    if (running) {
-      if (!aiState.pollTimer) {
-        aiState.pollTimer = setInterval(async () => {
-          if (document.visibilityState === "hidden") return;
-          try {
-            const res = await aiFetchJson("/api/ai/status");
-            if (res.task) onTaskEvent(res.task);
-          } catch (_) {}
-        }, 1600);
+  let fetchingTask = false;
+  let refreshPending = false;
+
+  async function refreshTask() {
+    if (document.hidden || !window.LanBridgeRemote?.isConnected()) return;
+    if (fetchingTask) {
+      refreshPending = true;
+      return;
+    }
+    fetchingTask = true;
+    try {
+      const res = await aiFetchJson("/api/ai/status");
+      if (res.task && window.LanBridgeRemote.isConnected()) onTaskEvent(res.task);
+    } catch (_) {
+      // Polling and the next connection event retry a missed update.
+    } finally {
+      fetchingTask = false;
+      if (refreshPending) {
+        refreshPending = false;
+        refreshTask();
       }
-    } else if (aiState.pollTimer) {
+    }
+  }
+
+  function onRemoteConnected() {
+    if (aiState.aiMode) refreshAiCapabilities();
+    refreshTask();
+  }
+
+  function ensureTaskPoll(running) {
+    if (running && !aiState.pollTimer) {
+      aiState.pollTimer = setInterval(refreshTask, 1600);
+    } else if (!running && aiState.pollTimer) {
       clearInterval(aiState.pollTimer);
       aiState.pollTimer = null;
     }
@@ -622,76 +647,63 @@
     return max > 0 ? `AI ${step}/${max}` : `AI 第 ${step} 步`;
   }
 
+  const stateLabels = {
+    idle: "等待指令", transcribing: "识别语音", thinking: "观察画面", aiming: "定位控件",
+    acting: "执行中", waiting_confirm: "等待确认", completed: "已完成", stopped: "已停止", error: "执行失败",
+  };
+
+  function logRow(entry) {
+    const row = document.createElement("li");
+    row.className = "ai-operation-log-entry";
+    row.dataset.kind = entry.kind || "action";
+    const step = document.createElement("span");
+    step.className = "ai-operation-log-step";
+    step.textContent = String(entry.step);
+    const detail = document.createElement("span");
+    detail.className = "ai-operation-log-detail";
+    detail.textContent = entry.action;
+    const time = document.createElement("time");
+    if (entry.ts) {
+      const date = new Date(entry.ts * 1000);
+      time.textContent = date.toTimeString().slice(0, 8);
+    }
+    row.append(step, detail, time);
+    return row;
+  }
+
   function renderOperationLog(snap) {
-    if (!dom.aiOperationLogList) return;
-    const entries = Array.isArray(snap.steps_log) ? snap.steps_log.slice(-30) : [];
-    const state = String(snap.state || "idle");
+    const list = dom.aiOperationLogList;
+    if (!list) return;
+    const state = snap.state || "idle";
     const active = ACTIVE_STATES.has(state);
-    const lastEntry = entries.length ? entries[entries.length - 1] : null;
-    const currentStep = Number(snap.step) || 0;
-    const needsCurrentRow = active && currentStep > 0 && (!lastEntry || Number(lastEntry.step) < currentStep);
+    const entries = snap.steps_log || [];
+    const newTask = list.dataset.task !== snap.task_id;
+    const follow = newTask || list.scrollHeight - list.clientHeight - list.scrollTop < 24;
+    dom.aiOperationLog.dataset.state = state;
+    dom.aiOperationLogCount.textContent = state === "idle" ? stateLabels.idle
+      : `第 ${snap.step} 步 · ${stateLabels[state] || "执行中"}`;
+    dom.aiOperationLogToggle.disabled = state === "idle";
 
-    dom.aiOperationLogList.textContent = "";
-    if (!entries.length && !needsCurrentRow) {
-      const empty = document.createElement("div");
-      empty.className = "ai-operation-log-empty";
-      empty.textContent = "等待 AI 开始操作";
-      dom.aiOperationLogList.appendChild(empty);
-    } else {
-      entries.forEach((entry) => {
-        const row = document.createElement("div");
-        const action = String(entry.action || "操作");
-        row.className = `ai-operation-log-entry${action.startsWith("错误") ? " is-error" : ""}`;
-
-        const step = document.createElement("span");
-        step.className = "ai-operation-log-step";
-        step.textContent = `第${Number(entry.step) || "?"}步`;
-
-        const detail = document.createElement("span");
-        detail.className = "ai-operation-log-detail";
-        const actionText = document.createElement("span");
-        actionText.className = "ai-operation-log-action";
-        actionText.textContent = action;
-        detail.appendChild(actionText);
-        if (entry.thought) {
-          const thought = document.createElement("span");
-          thought.className = "ai-operation-log-thought";
-          thought.textContent = String(entry.thought);
-          detail.appendChild(thought);
-        }
-        row.append(step, detail);
-        dom.aiOperationLogList.appendChild(row);
-      });
-
-      if (needsCurrentRow) {
-        const row = document.createElement("div");
-        row.className = "ai-operation-log-entry";
-        const step = document.createElement("span");
-        step.className = "ai-operation-log-step";
-        step.textContent = `第${currentStep}步`;
-        const detail = document.createElement("span");
-        detail.className = "ai-operation-log-detail";
-        const action = document.createElement("span");
-        action.className = "ai-operation-log-action";
-        action.textContent = state === "waiting_confirm" ? "等待用户确认" : "正在观察并规划下一步";
-        detail.appendChild(action);
-        const thought = document.createElement("span");
-        thought.className = "ai-operation-log-thought";
-        thought.textContent = String(snap.confirm_question || snap.thought || "");
-        detail.appendChild(thought);
-        row.append(step, detail);
-        dom.aiOperationLogList.appendChild(row);
-      }
+    // Append only new rows, so polling doesn't interrupt scrolling or re-announce history.
+    if (newTask) {
+      list.replaceChildren();
+      list.dataset.task = snap.task_id;
     }
-
-    if (dom.aiOperationLogCount) {
-      dom.aiOperationLogCount.textContent = currentStep > 0 ? `${currentStep} 步` : `${entries.length} 步`;
+    if (list.lastElementChild?.dataset.kind === "current") list.lastElementChild.remove();
+    for (let i = list.childElementCount; i < entries.length; i++) {
+      list.appendChild(logRow(entries[i]));
     }
-    dom.aiOperationLogList.scrollTop = dom.aiOperationLogList.scrollHeight;
+    if (active && (!entries.length || entries[entries.length - 1].step < snap.step)) {
+      list.appendChild(logRow({
+        step: snap.step, kind: "current",
+        action: snap.confirm_question || snap.thought || stateLabels[state],
+      }));
+    }
+    if (follow) list.scrollTop = list.scrollHeight;
   }
 
   function onTaskEvent(snap) {
-    if (!snap) return;
+    if (!snap || (aiState.task?.updated_at && snap.updated_at <= aiState.task.updated_at)) return;
     aiState.task = snap;
     const st = snap.state || "idle";
     const running = ACTIVE_STATES.has(st);
@@ -741,7 +753,7 @@
         kind: st === "error" ? "error" : "done",
         text: errText,
       };
-      if (st === "error" && errText) {
+      if (st === "error" && errText && !aiState.aiMode) {
         const errKey = `${snap.task_id || ""}:${snap.step || 0}:${errText}`;
         if (aiState.lastErrorToastKey !== errKey) {
           aiState.lastErrorToastKey = errKey;
@@ -789,7 +801,7 @@
           dom.aiHudStep.textContent = formatStepLabel(snap).replace(/^AI\s+/, "");
         }
         if (dom.aiHudText) {
-          dom.aiHudText.textContent = snap.thought || snap.summary || snap.error || "执行中...";
+          dom.aiHudText.textContent = snap.error || snap.summary || snap.thought || "执行中...";
         }
         if (dom.aiHudStopBtn) {
           dom.aiHudStopBtn.hidden = !running;
@@ -817,6 +829,7 @@
 
     if (dom.aiRunBtn) {
       dom.aiRunBtn.textContent = running ? "停止" : "执行";
+      dom.aiRunBtn.setAttribute("aria-label", running ? "停止 AI 任务" : "执行 AI 指令");
       dom.aiRunBtn.classList.toggle("is-stop", running);
     }
   }
@@ -892,7 +905,8 @@
       dom.aiOperationLogToggle.addEventListener("click", () => {
         const collapsed = dom.aiOperationLogList.hidden;
         dom.aiOperationLogList.hidden = !collapsed;
-        dom.aiOperationLogToggle.textContent = collapsed ? "收起" : "展开";
+        dom.aiOperationLogToggleLabel.textContent = collapsed ? "收起" : "展开";
+        if (collapsed) dom.aiOperationLogList.scrollTop = dom.aiOperationLogList.scrollHeight;
         dom.aiOperationLogToggle.setAttribute("aria-expanded", collapsed ? "true" : "false");
       });
     }
@@ -909,6 +923,19 @@
     initDom();
     if (!dom.remoteAiDrawer) return;
     bindEvents();
+    renderOperationLog({state: "idle", task_id: ""});
+    if (window.ResizeObserver && dom.aiOperationLogList) {
+      const list = dom.aiOperationLogList;
+      let oldHeight = 0;
+      new ResizeObserver(() => {
+        if (!list.clientHeight) return;
+        if (!oldHeight || list.scrollHeight - list.scrollTop - oldHeight < 24) {
+          list.scrollTop = list.scrollHeight;
+        }
+        oldHeight = list.clientHeight;
+      }).observe(list);
+    }
+    document.addEventListener("visibilitychange", refreshTask);
     try {
       const savedMode = localStorage.getItem(CTRL_MODE_STORAGE_KEY);
       if (savedMode === "ai") {
@@ -923,7 +950,12 @@
     setMode: (mode) => setControlMode(mode === "ai"),
     getTopPillStatus: () => aiState.topPillOverride,
     closeDrawer: () => {},
-    onTaskEvent: onTaskEvent,
+    refreshTask,
+    onRemoteConnected,
+    onRemoteDisconnected: () => {
+      aiState.lastSubmittedPrompt = "";
+      onTaskEvent({ state: "idle", task_id: "" });
+    },
     onConfigEvent: () => {},
     onAppReady: () => {},
   };

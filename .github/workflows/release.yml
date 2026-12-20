@@ -83,6 +83,11 @@ jobs:
               try {
                 $st = Invoke-RestMethod -Uri "http://127.0.0.1:18787/api/remote/status" -TimeoutSec 2
                 if ($st.webrtc_available -eq $true -and $st.engine -eq "rust-webrtc-h264") {
+                  $ai = Invoke-RestMethod -Uri "http://127.0.0.1:18787/api/ai/capabilities" -TimeoutSec 5
+                  if (-not $ai.capabilities.windows_uia.active) {
+                    Write-Host "Packaged Windows UI Automation provider unavailable"
+                    break
+                  }
                   Write-Host "Verified bundled Rust WebRTC engine: $($st | ConvertTo-Json -Compress)"
                   $ready = $true
                   break

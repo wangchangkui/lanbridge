@@ -1311,6 +1311,7 @@
       clearAlert();
       if (wasDisconnected) {
         syncAllAfterReconnect(true);
+        window.LanBridgeAI?.refreshTask();
         if (window.LanBridgeRemote && typeof window.LanBridgeRemote.onHostAlive === "function") {
           window.LanBridgeRemote.onHostAlive();
         }
@@ -1397,13 +1398,9 @@
       } catch (_) {}
     });
 
-    es.addEventListener("ai_task_update", (e) => {
+    es.addEventListener("ai_task_update", () => {
       sseState.lastActivityAt = Date.now();
-      try {
-        if (window.LanBridgeAI && typeof window.LanBridgeAI.onTaskEvent === "function") {
-          window.LanBridgeAI.onTaskEvent(JSON.parse(e.data));
-        }
-      } catch (_) {}
+      window.LanBridgeAI?.refreshTask();
     });
 
     es.addEventListener("ai_config_updated", (e) => {

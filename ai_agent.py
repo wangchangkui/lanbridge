@@ -16,6 +16,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
+from collections import deque
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PIL import Image
@@ -36,6 +37,20 @@ MASK_SENTINEL = "__KEEP_EXISTING_KEY__"
 # Tasks normally run until the model returns `done`. This ceiling only protects
 # against a model that never emits a terminal action.
 AI_HARD_STEP_LIMIT = 200
+
+
+class _TaskStopped(Exception):
+    """A stop was requested while the worker was preparing an action."""
+
+
+def _configured_step_limit(agent: Dict[str, Any]) -> int:
+    try:
+        value = int(agent.get("max_steps") or 0)
+    except (ValueError, TypeError, OverflowError):
+        return 0
+    # 15 was the implicit default in legacy profiles.
+    return 0 if value <= 0 or value == 15 else min(value, AI_HARD_STEP_LIMIT)
+
 
 VISION_PRESETS: List[Dict[str, Any]] = [
     {
@@ -254,7 +269,7 @@ def _open_http_request(req: urllib.request.Request, timeout: float = 35.0) -> by
 
 def _compute_image_ahash(im: Image.Image) -> int:
     small = im.convert("L").resize((12, 12), Image.Resampling.BILINEAR)
-    pixels = list(small.getdata())
+    pixels = small.tobytes()
     avg = sum(pixels) / float(len(pixels))
     bits = 0
     for idx, px in enumerate(pixels):
@@ -416,7 +431,7 @@ def _build_system_prompt(os_name: str, img_w: int, img_h: int, coord_mode: str, 
         )
 
     safety_rule = (
-        "安全红线：如果下一步操作涉及【支付转账、永久删除重要文件、正式对外点击发送消息/邮件、执行破坏性终端命令】，"
+        "安全红线：如果下一步操作涉及【支付转账、批量删除邮件或文件、永久删除、正式对外点击发送消息/邮件、执行破坏性终端命令】，"
         "请勿直接点击，必须先输出 action='ask_confirm' 并在 question 中说明即将执行的操作，等待用户手机端确认！"
         if confirm_sensitive
         else ""
@@ -461,7 +476,8 @@ def _build_system_prompt(os_name: str, img_w: int, img_h: int, coord_mode: str, 
         '  "question": "需要用户确认的问题",\n'
         '  "summary": "任务完成或失败的简明结论"\n'
         '}\n'
-        "（仅保留当前 action 所需的字段即可。当界面已经达成用户目标时立即输出 action='done'。）\n"
+        "仅保留当前 action 所需字段。请根据最新画面核对目标是否已达成，确认后才输出 action='done'。"
+        "如果未生效请换一种方法，无法继续时用 action='fail' 说明原因。\n"
         f"{safety_rule}"
     )
 
@@ -602,29 +618,6 @@ def _coerce_xy_pair(val: Any) -> Optional[Tuple[float, float]]:
     return None
 
 
-def _query_os_cursor_norm(mon: Dict[str, Any]) -> Optional[Tuple[float, float]]:
-    if sys.platform == "win32":
-        try:
-            import ctypes
-            from remote_control import CURSORINFO, CURSOR_SHOWING, user32
-
-            if user32 is not None:
-                ci = CURSORINFO()
-                ci.cbSize = ctypes.sizeof(CURSORINFO)
-                if user32.GetCursorInfo(ctypes.byref(ci)) and (ci.flags & CURSOR_SHOWING):
-                    px, py = int(ci.ptScreenPos.x), int(ci.ptScreenPos.y)
-                    mx, my = int(mon.get("x", 0)), int(mon.get("y", 0))
-                    mw, mh = max(1, int(mon.get("w", 1920))), max(1, int(mon.get("h", 1080)))
-                    if mx <= px <= mx + mw and my <= py <= my + mh:
-                        return (
-                            max(0.002, min(0.998, (px - mx) / float(mw))),
-                            max(0.002, min(0.998, (py - my) / float(mh))),
-                        )
-        except Exception:
-            pass
-    return None
-
-
 def _parse_agent_response(raw_text: str) -> Dict[str, Any]:
     cleaned = re.sub(r"<think>.*?</think>", "", raw_text or "", flags=re.S).strip()
 
@@ -694,9 +687,7 @@ def _parse_agent_response(raw_text: str) -> Dict[str, Any]:
         except Exception:
             continue
 
-    # 3. Last-resort fallback: if model answered directly in natural language without JSON
-    if cleaned:
-        return {"thought": cleaned[:120], "action": "done", "summary": cleaned[:240]}
+    # A prose answer (including a truncated tool call) is not a completion signal.
     raise ValueError("模型未返回可解析的操作指令")
 
 
@@ -756,11 +747,7 @@ class ComputerUseAgentManager:
             agent = default_cfg["agent"].copy()
             if isinstance(loaded.get("agent"), dict):
                 agent.update(loaded["agent"])
-            try:
-                if int(agent.get("max_steps", 0)) == 15:
-                    agent["max_steps"] = 0
-            except (TypeError, ValueError):
-                agent["max_steps"] = 0
+            agent["max_steps"] = _configured_step_limit(agent)
             loaded["agent"] = agent
             return loaded
         except Exception:
@@ -872,7 +859,7 @@ class ComputerUseAgentManager:
             self._save_raw_config(existing)
             pub = self.get_public_config()
             if self.bus:
-                self.bus.publish("ai_config_updated", pub)
+                self.bus.publish("ai_config_updated", {})
             return pub
 
     def _resolve_profile_with_secret(self, partial_profile: Dict[str, Any]) -> Dict[str, Any]:
@@ -1129,6 +1116,7 @@ class ComputerUseAgentManager:
                 cdp_connected = False
 
         windows_uia = bool(self.ui_executor.windows.available)
+        windows_active = windows_uia and self.ui_executor.windows.probe()
         mac_accessibility = bool(self.ui_executor.macos.available)
         mac_permission = False
         if mac_accessibility:
@@ -1140,7 +1128,7 @@ class ComputerUseAgentManager:
         semantic_backends = []
         if cdp_connected:
             semantic_backends.append("browser_dom")
-        if windows_uia:
+        if windows_active:
             semantic_backends.append("windows_uia")
         if mac_accessibility and mac_permission:
             semantic_backends.append("macos_accessibility")
@@ -1148,7 +1136,7 @@ class ComputerUseAgentManager:
         return {
             "platform": sys.platform,
             "browser_dom": {"configured": cdp_configured, "connected": cdp_connected},
-            "windows_uia": {"installed": windows_uia, "active": sys.platform == "win32" and windows_uia},
+            "windows_uia": {"installed": windows_uia, "active": windows_active},
             "macos_accessibility": {
                 "installed": mac_accessibility,
                 "permission": mac_permission,
@@ -1159,52 +1147,50 @@ class ComputerUseAgentManager:
             "dynamic_download_required": False,
         }
 
+    def _notify_task(self) -> None:
+        # /api/events is shared with clipboard-only clients. Fetch task details
+        # separately via /api/ai/status, which verifies the remote session.
+        if self.bus:
+            self.bus.publish("ai_task_update", {})
+
     def _emit_state(self, **updates) -> None:
         with self._lock:
+            if self._stop_evt.is_set():
+                raise _TaskStopped()
             self._task_state.update(updates)
             self._task_state["updated_at"] = time.time()
-            snap = dict(self._task_state)
-            snap["steps_log"] = list(self._task_state.get("steps_log") or [])
-        if self.bus:
-            self.bus.publish("ai_task_update", snap)
+        self._notify_task()
 
-    def _append_step_log(self, step_num: int, thought: str, action_desc: str, nx: Optional[float] = None, ny: Optional[float] = None):
+    def _append_step_log(self, step_num: int, action_desc: str, nx: Optional[float] = None, ny: Optional[float] = None, *, kind: str = "action"):
         entry = {
             "step": step_num,
-            "thought": thought,
-            "action": action_desc,
+            "kind": kind,
+            "action": action_desc[:500],
             "x": round(nx, 4) if nx is not None else None,
             "y": round(ny, 4) if ny is not None else None,
             "ts": time.time(),
         }
         with self._lock:
-            logs = list(self._task_state.get("steps_log") or [])
-            logs.append(entry)
-            self._task_state["steps_log"] = logs[-30:]
+            if self._stop_evt.is_set():
+                return
+            self._task_state["steps_log"].append(entry)
             self._task_state["updated_at"] = time.time()
-            snap = dict(self._task_state)
-            snap["steps_log"] = list(self._task_state.get("steps_log") or [])
-        # Publish immediately so the mobile operation log is live between model
-        # rounds instead of waiting for the next poll or state transition.
-        if self.bus:
-            self.bus.publish("ai_task_update", snap)
+        self._notify_task()
 
     def stop_task(self, reason: str = "已手动停止并接管控制权") -> Dict[str, Any]:
         with self._lock:
-            cur_state = self._task_state.get("state")
+            if self._task_state.get("state") not in ("thinking", "aiming", "acting", "waiting_confirm", "transcribing"):
+                return self.get_status()
+            self._append_step_log(self._task_state["step"], reason, kind="stopped")
             self._stop_evt.set()
             self._confirm_approved = False
             self._confirm_evt.set()
-            if cur_state in ("thinking", "aiming", "acting", "waiting_confirm", "transcribing"):
-                self._task_state["state"] = "stopped"
-                self._task_state["summary"] = reason
-                self._task_state["confirm_question"] = ""
-                self._task_state["target_x"] = None
-                self._task_state["target_y"] = None
-                self._task_state["updated_at"] = time.time()
+            self._task_state.update(
+                state="stopped", summary=reason, thought=reason, confirm_question="",
+                target_x=None, target_y=None, updated_at=time.time(),
+            )
             snap = self.get_status()
-        if self.bus:
-            self.bus.publish("ai_task_update", snap)
+        self._notify_task()
         return snap
 
     def resolve_confirmation(self, approved: bool) -> Dict[str, Any]:
@@ -1236,25 +1222,16 @@ class ComputerUseAgentManager:
         if not _is_local_or_lan_url(base_url) and not api_key:
             raise ValueError(f"模型「{prof.get('name')}」尚未填写 API Key，请在电脑端 LanBridge「设置 → AI 远程操控模型」中配置")
 
-        # If a previous worker is still running, signal it to stop cleanly first
-        prev_worker = None
-        with self._lock:
-            if self._worker is not None and self._worker.is_alive():
-                self._stop_evt.set()
-                self._confirm_approved = False
-                self._confirm_evt.set()
-                prev_worker = self._worker
-        if prev_worker is not None:
-            prev_worker.join(timeout=1.5)
-
-        configured_steps = int((cfg.get("agent") or {}).get("max_steps", 0) or 0)
-        # A positive value remains an explicit escape hatch. The default 0
-        # means the model runs until it returns done, with only the hard guard
-        # enforced inside the worker.
-        max_steps = min(max(3, configured_steps), AI_HARD_STEP_LIMIT) if configured_steps > 0 else 0
+        max_steps = _configured_step_limit(cfg.get("agent") or {})
         task_id = f"ai_{uuid.uuid4().hex[:10]}"
 
         with self._lock:
+            # A stopped worker may still be blocked on a model request. Replacing
+            # its stop event would let that old response operate the new task.
+            if self._worker is not None and self._worker.is_alive():
+                if self._stop_evt.is_set():
+                    raise RuntimeError("上一项任务正在退出，请稍后再试")
+                raise RuntimeError("已有 AI 任务在运行，请先停止当前任务")
             self._stop_evt = threading.Event()
             self._confirm_evt = threading.Event()
             self._confirm_approved = False
@@ -1278,15 +1255,14 @@ class ComputerUseAgentManager:
             }
             snap = self.get_status()
             self._worker = threading.Thread(
-                target=self._run_agent_loop,
+                target=self._run_worker,
                 args=(task_id, clean_inst, int(monitor_id), prof, dict(cfg.get("agent") or {})),
                 name=f"LanBridge-AIAgent-{task_id}",
                 daemon=True,
             )
             self._worker.start()
 
-        if self.bus:
-            self.bus.publish("ai_task_update", snap)
+        self._notify_task()
         return snap
 
     # ---------------- Vision VLM Invocation Adapters ----------------
@@ -1468,44 +1444,54 @@ class ComputerUseAgentManager:
         """Sleep up to `seconds`; returns False immediately if stop_evt was triggered."""
         return not self._stop_evt.wait(timeout=max(0.0, float(seconds)))
 
+    def _run_worker(self, task_id, instruction, monitor_id, prof, agent_cfg):
+        try:
+            self._run_agent_loop(instruction, monitor_id, prof, agent_cfg)
+        except _TaskStopped:
+            pass
+        except Exception as exc:
+            with self._lock:
+                if not self._stop_evt.is_set() and self._task_state["task_id"] == task_id:
+                    msg = (str(exc) or type(exc).__name__)[:500]
+                    self._append_step_log(self._task_state["step"], msg, kind="error")
+                    self._emit_state(
+                        state="error", error=msg, thought=msg, summary=msg,
+                        target_x=None, target_y=None, confirm_question="",
+                    )
+        finally:
+            release_ai_capture(self.remote_mgr.active_count)
+
     def _run_agent_loop(
         self,
-        task_id: str,
         instruction: str,
         monitor_id: int,
         prof: Dict[str, Any],
         agent_cfg: Dict[str, Any],
     ):
         os_name = "macOS" if sys.platform == "darwin" else ("Windows" if sys.platform == "win32" else "Linux")
-        configured_steps = int(agent_cfg.get("max_steps", 0) or 0)
-        autonomous_completion = configured_steps <= 0
-        step_limit = (
-            AI_HARD_STEP_LIMIT
-            if autonomous_completion
-            else min(max(3, configured_steps), AI_HARD_STEP_LIMIT)
-        )
+        configured_steps = _configured_step_limit(agent_cfg)
+        step_limit = configured_steps or AI_HARD_STEP_LIMIT
         confirm_sensitive = bool(agent_cfg.get("confirm_sensitive", True))
         step_delay_s = max(0.2, min(3.0, int(agent_cfg.get("step_delay_ms", 650)) / 1000.0))
         coord_mode = _infer_coord_mode(prof)
 
-        history_lines: List[str] = []
+        history_lines = deque(maxlen=10)
         prev_ahash: Optional[int] = None
-        prev_action_sig: str = ""
-        unchanged_streak = 0
-        last_nx: Optional[float] = None
-        last_ny: Optional[float] = None
+        prev_action_sig = None
+        repeat_count = 0
         format_retries = 0
         is_local_vlm = _is_local_or_lan_url(str(prof.get("base_url") or ""))
         cap_max_w = 960 if is_local_vlm else 1280
         jpeg_quality = 76 if is_local_vlm else 80
 
-        step_idx = 0
-        try:
+        with self.ui_executor.windows.worker_session(self._stop_evt):
             for step_idx in range(1, step_limit + 1):
                 if self._stop_evt.is_set():
                     return
 
                 mons = list_host_monitors()
+                if not mons:
+                    raise RuntimeError("未检测到可用显示器")
                 mon = next(
                     (m for m in mons if m["id"] == monitor_id),
                     next((m for m in mons if m["id"] >= 0), mons[0]),
@@ -1516,7 +1502,7 @@ class ComputerUseAgentManager:
                     state="thinking",
                     target_x=None,
                     target_y=None,
-                    thought=f"第 {step_idx} 步：正在观察屏幕并思考下一步...",
+                    thought="正在观察屏幕并规划下一步",
                 )
 
                 shot_im = capture_monitor_pil(mon, max_width=cap_max_w)
@@ -1524,15 +1510,12 @@ class ComputerUseAgentManager:
                 cur_ahash = _compute_image_ahash(shot_im)
 
                 stuck_warning = ""
-                if prev_ahash is not None and _hamming_distance(cur_ahash, prev_ahash) <= 2:
-                    unchanged_streak += 1
-                    if unchanged_streak >= 1 and prev_action_sig:
-                        stuck_warning = (
-                            "\n【系统反馈】：上一步操作执行后，屏幕画面几乎没有发生任何变化！"
-                            "请检查是否需要双击图标、先点击激活输入框、换个准确位置，或改用快捷键 / open_app / open_url。"
-                        )
-                else:
-                    unchanged_streak = 0
+                unchanged = prev_ahash is not None and _hamming_distance(cur_ahash, prev_ahash) <= 2
+                if unchanged and prev_action_sig:
+                    stuck_warning = (
+                        "\n上一步后画面几乎没有变化，请核对操作是否生效。"
+                        "必要时换一种定位方式或改用快捷键，避免重复点击。"
+                    )
                 prev_ahash = cur_ahash
 
                 jpeg_buf = io.BytesIO()
@@ -1541,13 +1524,13 @@ class ComputerUseAgentManager:
 
                 sys_prompt = _build_system_prompt(os_name, img_w, img_h, coord_mode, confirm_sensitive)
                 hist_block = (
-                    "\n已执行的历史步骤：\n" + "\n".join(history_lines[-10:])
+                    "\n已执行的历史步骤：\n" + "\n".join(history_lines)
                     if history_lines
                     else "\n（当前为第 1 步，尚未执行任何动作）"
                 )
                 progress_line = (
                     f"当前执行第 {step_idx} 步。请持续观察并操作，直到目标真正完成，再输出 action='done'。"
-                    if autonomous_completion
+                    if not configured_steps
                     else f"当前进度：第 {step_idx} / {step_limit} 步。"
                 )
                 user_prompt = (
@@ -1570,23 +1553,19 @@ class ComputerUseAgentManager:
                 except ValueError as ve:
                     if format_retries < 2:
                         format_retries += 1
+                        self._append_step_log(step_idx, "模型指令格式有误，正在重试", kind="retry")
                         history_lines.append(
                             f"【系统格式纠错】：你上一次回复未能解析（{ve}）。请严格只输出一个包含 action 及必要字段（如 x, y）的 JSON 对象！"
                         )
                         continue
                     raise
-                # A later malformed response should get its own recovery budget.
-                # Do not let an isolated formatting error near the beginning of a
-                # task permanently disable retries for all subsequent steps.
-                format_retries = 0
-
                 act = str(parsed.get("action") or "").strip().lower()
                 thought = str(parsed.get("thought") or "").strip()[:140]
 
                 # Terminal actions
                 if act in ("done", "finish", "finished"):
                     summary = str(parsed.get("summary") or thought or "已完成指令").strip()
-                    self._append_step_log(step_idx, thought or summary, f"完成：{summary}")
+                    self._append_step_log(step_idx, summary, kind="completed")
                     self._emit_state(
                         state="completed",
                         thought=summary,
@@ -1599,7 +1578,7 @@ class ComputerUseAgentManager:
 
                 if act == "fail":
                     summary = str(parsed.get("summary") or thought or "无法完成当前指令").strip()
-                    self._append_step_log(step_idx, thought, f"中止：{summary}")
+                    self._append_step_log(step_idx, summary, kind="error")
                     self._emit_state(
                         state="error",
                         thought=summary,
@@ -1615,7 +1594,7 @@ class ComputerUseAgentManager:
                         parsed.get("question") or thought or "AI 请求执行敏感操作，是否允许继续？"
                     ).strip()
                     tx, ty = None, None
-                    if "x" in parsed and "y" in parsed:
+                    if parsed.get("x") is not None and parsed.get("y") is not None:
                         tx, ty = _normalize_xy(parsed["x"], parsed["y"], img_w, img_h, coord_mode)
                     self._confirm_evt.clear()
                     self._confirm_approved = False
@@ -1629,14 +1608,15 @@ class ComputerUseAgentManager:
                     # Wait up to 120 seconds for mobile user confirmation
                     if not self._confirm_evt.wait(timeout=120.0) or self._stop_evt.is_set():
                         if not self._stop_evt.is_set():
+                            self._append_step_log(step_idx, "等待确认超时", kind="stopped")
                             self._emit_state(
-                                state="stopped",
+                                state="stopped", target_x=None, target_y=None,
                                 summary="等待确认超时，已自动取消任务",
                                 confirm_question="",
                             )
                         return
                     if not self._confirm_approved:
-                        self._append_step_log(step_idx, question, "用户已拒绝执行")
+                        self._append_step_log(step_idx, "已拒绝操作", kind="stopped")
                         self._emit_state(
                             state="stopped",
                             summary="你已取消该敏感操作",
@@ -1645,45 +1625,36 @@ class ComputerUseAgentManager:
                             target_y=None,
                         )
                         return
-                    self._emit_state(confirm_question="")
-                    self._append_step_log(step_idx, question, "用户已确认放行")
+                    self._emit_state(state="thinking", confirm_question="")
+                    self._append_step_log(step_idx, "已确认操作")
+                    format_retries = 0
                     history_lines.append(
                         f"Step {step_idx}: 已向用户请求确认（{question}），用户已批准，现在请直接执行该动作（不要再次重复 ask_confirm）。"
                     )
                     continue
 
+                # Compare actual action parameters, ignoring wording changes in the model's description.
+                signature = {k: v for k, v in parsed.items() if k != "thought"}
+                if unchanged and signature == prev_action_sig and act != "wait":
+                    repeat_count += 1
+                    if repeat_count >= 4:
+                        msg = "连续执行相同操作后画面没有变化，已停止。请检查目标窗口或调整指令。"
+                        self._append_step_log(step_idx, msg, kind="stopped")
+                        self._emit_state(state="stopped", summary=msg, thought=msg)
+                        return
+                else:
+                    repeat_count = 0
+
                 injector = self.remote_mgr.injector
                 action_desc = act
                 aim_x: Optional[float] = None
                 aim_y: Optional[float] = None
+                needs_observation = False
 
                 if act in ("click", "left_click", "double_click", "right_click", "move"):
-                    semantic_target = act in ("click", "double_click", "right_click") and any(
-                        str(parsed.get(key) or "").strip()
-                        for key in ("selector", "target", "name", "role", "automation_id", "test_id")
-                    )
-                    if "x" in parsed and "y" in parsed and parsed["x"] is not None and parsed["y"] is not None:
+                    nx, ny = None, None
+                    if parsed.get("x") is not None and parsed.get("y") is not None:
                         nx, ny = _normalize_xy(parsed["x"], parsed["y"], img_w, img_h, coord_mode)
-                    elif semantic_target:
-                        # Semantic backends do not need a screenshot coordinate.  If
-                        # they fail, the fallback block below will use the cursor or
-                        # ask the model for coordinates before injecting a click.
-                        nx, ny = None, None
-                    elif last_nx is not None and last_ny is not None:
-                        # Official Computer Use behavior: click/double_click without coordinates acts at current cursor
-                        nx, ny = last_nx, last_ny
-                    else:
-                        cur_os = _query_os_cursor_norm(mon)
-                        if cur_os is not None:
-                            nx, ny = cur_os
-                        elif format_retries < 2:
-                            format_retries += 1
-                            history_lines.append(
-                                f"【系统格式纠错】：上一步你输出了 {act} 但缺少目标坐标 x 和 y！请重新输出包含整数 x 和 y 的 JSON。"
-                            )
-                            continue
-                        else:
-                            raise ValueError(f"模型输出 {act} 缺少坐标 x, y")
 
                     aim_x, aim_y = nx, ny
                     btn = str(parsed.get("button") or ("right" if act == "right_click" else "left")).lower()
@@ -1697,7 +1668,10 @@ class ComputerUseAgentManager:
                     )
                     ui_action = "click" if act == "left_click" else act
                     ui_result = self.ui_executor.execute(ui_action, parsed, mon, nx, ny)
-                    if ui_result.handled:
+                    if ui_result.needs_observation:
+                        action_desc = ui_result.detail
+                        needs_observation = True
+                    elif ui_result.handled:
                         self._emit_state(state="acting", last_action=act)
                         label = {
                             "double_click": "双击",
@@ -1706,21 +1680,17 @@ class ComputerUseAgentManager:
                         target_label = ui_result.detail or str(parsed.get("target") or parsed.get("name") or "语义控件")
                         action_desc = f"{label}「{target_label[:32]}」[{ui_result.backend}]"
                     else:
-                        fallback_detail = ui_result.detail or "截图坐标回退"
+                        if self._stop_evt.is_set():
+                            return
+                        fallback_detail = ui_result.detail or "截图坐标"
                         if nx is None or ny is None:
-                            cur_os = _query_os_cursor_norm(mon)
-                            if cur_os is not None:
-                                nx, ny = cur_os
-                                aim_x, aim_y = nx, ny
-                            elif format_retries < 2:
-                                format_retries += 1
-                                history_lines.append(
-                                    f"【系统格式纠错】：语义定位失败，上一步 {act} 需要回退坐标 x 和 y，请重新输出坐标。"
-                                )
-                                continue
-                            else:
-                                raise ValueError(f"模型输出 {act} 缺少可执行的语义定位和坐标 x, y")
-                        last_nx, last_ny = nx, ny
+                            # A stale cursor may now point at an unrelated (even destructive) control.
+                            if format_retries >= 2:
+                                raise ValueError("无法定位目标控件，模型未提供有效的截图坐标")
+                            format_retries += 1
+                            self._append_step_log(step_idx, "未找到控件，正在重新定位", kind="retry")
+                            history_lines.append("刚才没有执行点击。请根据新截图提供目标的 x、y 坐标或改用其他操作。")
+                            continue
                         injector.inject_mouse(mon, {"a": "move", "x": nx, "y": ny, "b": "left"})
                         if not self._sleep_interruptible(0.18):
                             return
@@ -1740,6 +1710,7 @@ class ComputerUseAgentManager:
                     if "x" not in parsed or "y" not in parsed:
                         if format_retries < 2:
                             format_retries += 1
+                            self._append_step_log(step_idx, "缺少拖拽坐标，正在重试", kind="retry")
                             history_lines.append("【系统格式纠错】：drag 动作必须包含起点 x, y 和终点 to_x, to_y！")
                             continue
                         raise ValueError("模型输出 drag 缺少起点坐标 x, y")
@@ -1747,7 +1718,6 @@ class ComputerUseAgentManager:
                     tx_raw = parsed.get("to_x", parsed.get("end_x", parsed["x"]))
                     ty_raw = parsed.get("to_y", parsed.get("end_y", parsed["y"]))
                     nx2, ny2 = _normalize_xy(tx_raw, ty_raw, img_w, img_h, coord_mode)
-                    last_nx, last_ny = nx2, ny2
                     aim_x, aim_y = nx2, ny2
                     self._emit_state(state="acting", thought=thought, target_x=nx1, target_y=ny1, last_action="drag")
                     injector.inject_drag(mon, nx1, ny1, nx2, ny2)
@@ -1780,24 +1750,45 @@ class ComputerUseAgentManager:
                     clear_first = bool(parsed.get("clear_first", False))
                     self._emit_state(state="acting", thought=thought, last_action="type")
                     ui_result = self.ui_executor.execute("type", parsed, mon)
-                    if ui_result.handled:
-                        action_desc = f"设置「{txt[:24]}」[{ui_result.backend}]"
+                    if ui_result.needs_observation:
+                        action_desc = ui_result.detail
+                        needs_observation = True
+                    elif ui_result.handled:
+                        action_desc = f"设置文本（{len(txt)} 字符）[{ui_result.backend}]"
                     else:
-                        fallback_detail = ui_result.detail or "原生键盘回退"
+                        if self._stop_evt.is_set():
+                            return
+                        fallback_detail = ui_result.detail or "原生键盘"
+                        if any(parsed.get(k) for k in ("selector", "target", "name", "automation_id", "test_id")):
+                            if parsed.get("x") is None or parsed.get("y") is None:
+                                if format_retries >= 2:
+                                    raise ValueError("无法定位输入框，已停止以免误输入")
+                                format_retries += 1
+                                self._append_step_log(step_idx, "未找到输入框，正在重新定位", kind="retry")
+                                history_lines.append("未输入文字。请先通过截图坐标点击输入框，确认焦点后再直接输入。")
+                                continue
+                            aim_x, aim_y = _normalize_xy(parsed["x"], parsed["y"], img_w, img_h, coord_mode)
+                            injector.inject_mouse(mon, {"a": "click", "x": aim_x, "y": aim_y, "b": "left"})
+                            if not self._sleep_interruptible(0.18):
+                                return
+                            fallback_detail = "截图坐标与原生键盘"
                         if clear_first:
                             injector.inject_hotkey("ctrl_a")
-                            time.sleep(0.05)
+                            if not self._sleep_interruptible(0.05):
+                                return
                             injector.inject_combo(["backspace"])
-                            time.sleep(0.05)
+                            if not self._sleep_interruptible(0.05):
+                                return
                         if txt:
                             # Use instant clipboard paste for Chinese or >=2 char strings to bypass IME candidate popup issues
                             use_paste = len(txt) >= 2 or any(ord(ch) > 127 for ch in txt)
                             injector.inject_text(txt, via_clipboard_paste=use_paste)
-                            time.sleep(0.08)
-                        if press_enter:
-                            injector.inject_combo(["enter"])
-                        short_txt = txt[:24] + ("..." if len(txt) > 24 else "")
-                        action_desc = f"输入「{short_txt}」" + (" 并回车" if press_enter else "") + f" [{fallback_detail}]"
+                            if not self._sleep_interruptible(0.08):
+                                return
+                        action_desc = f"输入文本（{len(txt)} 字符）[{fallback_detail}]"
+                    if press_enter and not needs_observation and not self._stop_evt.is_set():
+                        injector.inject_combo(["enter"])
+                        action_desc += " 并回车"
 
                 elif act in ("hotkey", "key", "keypress"):
                     raw_keys = parsed.get("keys") or parsed.get("key") or []
@@ -1815,9 +1806,9 @@ class ComputerUseAgentManager:
                         url = "https://" + url
                     self._emit_state(state="acting", thought=thought, last_action="open_url")
                     if url:
-                        if not self.ui_executor.navigate(url):
+                        if not self.ui_executor.navigate(url) and not self._stop_evt.is_set():
                             webbrowser.open(url)
-                    action_desc = f"打开网页 {url[:38]}"
+                    action_desc = f"打开网页 {urllib.parse.urlsplit(url).hostname or ''}"
 
                 elif act == "open_app":
                     app_name = str(parsed.get("app") or parsed.get("name") or "").strip()
@@ -1838,35 +1829,25 @@ class ComputerUseAgentManager:
                 else:
                     if format_retries < 2:
                         format_retries += 1
+                        self._append_step_log(step_idx, "模型指令格式有误，正在重试", kind="retry")
                         history_lines.append(
                             f"【系统格式纠错】：未知的 action='{act}'，请仅从 click, double_click, right_click, drag, scroll, type, hotkey, open_url, open_app, wait, ask_confirm, done, fail 中选择！"
                         )
                         continue
                     raise ValueError(f"未知的模型动作类型: {act}")
 
-                prev_action_sig = f"{act}:{aim_x}:{aim_y}"
-                self._append_step_log(step_idx, thought, action_desc, aim_x, aim_y)
-                history_lines.append(f"Step {step_idx}: Thought={thought} | Executed={action_desc}")
+                format_retries = 0
+                prev_action_sig = signature
+                if needs_observation:
+                    self._append_step_log(step_idx, action_desc, kind="retry")
+                    history_lines.append(f"第 {step_idx} 步的 {act} 可能已生效。先核对新画面，切勿直接重复执行。")
+                else:
+                    self._append_step_log(step_idx, action_desc, aim_x, aim_y)
+                    history_lines.append(f"Step {step_idx}: Thought={thought} | Executed={action_desc}")
 
                 if not self._sleep_interruptible(step_delay_s):
                     return
 
-            # The loop only reaches here when the runaway guard is exhausted.
-            msg = f"AI 已达到安全保护上限 ({step_limit} 步)，但模型尚未返回完成状态。请检查当前画面后重试。"
-            self._append_step_log(step_idx or 1, msg, "安全保护：达到操作步数上限")
-            self._emit_state(state="completed", thought=msg, summary=msg, target_x=None, target_y=None)
-
-        except Exception as exc:
-            if not self._stop_evt.is_set():
-                err_msg = str(exc)
-                self._append_step_log(step_idx or 1, f"执行出错：{err_msg}", f"错误：{err_msg}")
-                self._emit_state(
-                    state="error",
-                    error=err_msg,
-                    thought=f"执行出错：{err_msg}",
-                    summary=err_msg,
-                    target_x=None,
-                    target_y=None,
-                )
-        finally:
-            release_ai_capture(self.remote_mgr.active_count)
+        msg = f"已执行到第 {step_limit} 步，模型尚未确认目标完成，已停止。"
+        self._append_step_log(step_limit, msg, kind="stopped")
+        self._emit_state(state="stopped", thought=msg, summary=msg, target_x=None, target_y=None)

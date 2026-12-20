@@ -74,6 +74,8 @@ def build_windows(version: str, release_dir: str, dist_dir: str):
         "websocket",
         "--hidden-import",
         "uiautomation",
+        "--collect-binaries",
+        "uiautomation",
         "--hidden-import",
         "comtypes",
         "--exclude-module",
