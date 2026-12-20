@@ -33,6 +33,9 @@ from ui_automation import HybridUIExecutor
 
 AI_CONFIG_DB_KEY = "ai_harness_config_v1"
 MASK_SENTINEL = "__KEEP_EXISTING_KEY__"
+# Tasks normally run until the model returns `done`. This ceiling only protects
+# against a model that never emits a terminal action.
+AI_HARD_STEP_LIMIT = 200
 
 VISION_PRESETS: List[Dict[str, Any]] = [
     {
@@ -288,7 +291,9 @@ def _build_default_config() -> Dict[str, Any]:
             },
         ],
         "agent": {
-            "max_steps": 15,
+            # 0 means autonomous completion. Older configs using the legacy
+            # default of 15 are migrated below.
+            "max_steps": 0,
             "confirm_sensitive": True,
             "step_delay_ms": 650,
         },
@@ -720,7 +725,7 @@ class ComputerUseAgentManager:
             "profile_name": "",
             "model": "",
             "step": 0,
-            "max_steps": 15,
+            "max_steps": 0,
             "thought": "",
             "last_action": "",
             "target_x": None,
@@ -751,6 +756,11 @@ class ComputerUseAgentManager:
             agent = default_cfg["agent"].copy()
             if isinstance(loaded.get("agent"), dict):
                 agent.update(loaded["agent"])
+            try:
+                if int(agent.get("max_steps", 0)) == 15:
+                    agent["max_steps"] = 0
+            except (TypeError, ValueError):
+                agent["max_steps"] = 0
             loaded["agent"] = agent
             return loaded
         except Exception:
@@ -1171,6 +1181,13 @@ class ComputerUseAgentManager:
             logs = list(self._task_state.get("steps_log") or [])
             logs.append(entry)
             self._task_state["steps_log"] = logs[-30:]
+            self._task_state["updated_at"] = time.time()
+            snap = dict(self._task_state)
+            snap["steps_log"] = list(self._task_state.get("steps_log") or [])
+        # Publish immediately so the mobile operation log is live between model
+        # rounds instead of waiting for the next poll or state transition.
+        if self.bus:
+            self.bus.publish("ai_task_update", snap)
 
     def stop_task(self, reason: str = "已手动停止并接管控制权") -> Dict[str, Any]:
         with self._lock:
@@ -1230,7 +1247,11 @@ class ComputerUseAgentManager:
         if prev_worker is not None:
             prev_worker.join(timeout=1.5)
 
-        max_steps = max(3, min(40, int((cfg.get("agent") or {}).get("max_steps", 15))))
+        configured_steps = int((cfg.get("agent") or {}).get("max_steps", 0) or 0)
+        # A positive value remains an explicit escape hatch. The default 0
+        # means the model runs until it returns done, with only the hard guard
+        # enforced inside the worker.
+        max_steps = min(max(3, configured_steps), AI_HARD_STEP_LIMIT) if configured_steps > 0 else 0
         task_id = f"ai_{uuid.uuid4().hex[:10]}"
 
         with self._lock:
@@ -1456,7 +1477,13 @@ class ComputerUseAgentManager:
         agent_cfg: Dict[str, Any],
     ):
         os_name = "macOS" if sys.platform == "darwin" else ("Windows" if sys.platform == "win32" else "Linux")
-        max_steps = max(3, min(40, int(agent_cfg.get("max_steps", 15))))
+        configured_steps = int(agent_cfg.get("max_steps", 0) or 0)
+        autonomous_completion = configured_steps <= 0
+        step_limit = (
+            AI_HARD_STEP_LIMIT
+            if autonomous_completion
+            else min(max(3, configured_steps), AI_HARD_STEP_LIMIT)
+        )
         confirm_sensitive = bool(agent_cfg.get("confirm_sensitive", True))
         step_delay_s = max(0.2, min(3.0, int(agent_cfg.get("step_delay_ms", 650)) / 1000.0))
         coord_mode = _infer_coord_mode(prof)
@@ -1472,8 +1499,9 @@ class ComputerUseAgentManager:
         cap_max_w = 960 if is_local_vlm else 1280
         jpeg_quality = 76 if is_local_vlm else 80
 
+        step_idx = 0
         try:
-            for step_idx in range(1, max_steps + 1):
+            for step_idx in range(1, step_limit + 1):
                 if self._stop_evt.is_set():
                     return
 
@@ -1517,9 +1545,14 @@ class ComputerUseAgentManager:
                     if history_lines
                     else "\n（当前为第 1 步，尚未执行任何动作）"
                 )
+                progress_line = (
+                    f"当前执行第 {step_idx} 步。请持续观察并操作，直到目标真正完成，再输出 action='done'。"
+                    if autonomous_completion
+                    else f"当前进度：第 {step_idx} / {step_limit} 步。"
+                )
                 user_prompt = (
                     f"用户目标指令：{instruction}\n"
-                    f"当前进度：第 {step_idx} / {max_steps} 步。"
+                    f"{progress_line}"
                     f"{hist_block}"
                     f"{stuck_warning}\n"
                     "请结合最新桌面截图决定下一步唯一动作。"
@@ -1673,6 +1706,7 @@ class ComputerUseAgentManager:
                         target_label = ui_result.detail or str(parsed.get("target") or parsed.get("name") or "语义控件")
                         action_desc = f"{label}「{target_label[:32]}」[{ui_result.backend}]"
                     else:
+                        fallback_detail = ui_result.detail or "截图坐标回退"
                         if nx is None or ny is None:
                             cur_os = _query_os_cursor_norm(mon)
                             if cur_os is not None:
@@ -1694,13 +1728,13 @@ class ComputerUseAgentManager:
                         self._emit_state(state="acting", last_action=act)
                         if act == "double_click":
                             injector.inject_mouse(mon, {"a": "dblclick", "x": nx, "y": ny, "b": "left"})
-                            action_desc = f"双击 ({int(nx * 100)}%, {int(ny * 100)}%)"
+                            action_desc = f"双击 ({int(nx * 100)}%, {int(ny * 100)}%) [{fallback_detail}]"
                         elif act == "move":
-                            action_desc = f"移动光标至 ({int(nx * 100)}%, {int(ny * 100)}%)"
+                            action_desc = f"移动光标至 ({int(nx * 100)}%, {int(ny * 100)}%) [{fallback_detail}]"
                         else:
                             injector.inject_mouse(mon, {"a": "click", "x": nx, "y": ny, "b": btn})
                             label = "右键点击" if btn == "right" else "点击"
-                            action_desc = f"{label} ({int(nx * 100)}%, {int(ny * 100)}%)"
+                            action_desc = f"{label} ({int(nx * 100)}%, {int(ny * 100)}%) [{fallback_detail}]"
 
                 elif act == "drag":
                     if "x" not in parsed or "y" not in parsed:
@@ -1749,6 +1783,7 @@ class ComputerUseAgentManager:
                     if ui_result.handled:
                         action_desc = f"设置「{txt[:24]}」[{ui_result.backend}]"
                     else:
+                        fallback_detail = ui_result.detail or "原生键盘回退"
                         if clear_first:
                             injector.inject_hotkey("ctrl_a")
                             time.sleep(0.05)
@@ -1762,7 +1797,7 @@ class ComputerUseAgentManager:
                         if press_enter:
                             injector.inject_combo(["enter"])
                         short_txt = txt[:24] + ("..." if len(txt) > 24 else "")
-                        action_desc = f"输入「{short_txt}」" + (" 并回车" if press_enter else "")
+                        action_desc = f"输入「{short_txt}」" + (" 并回车" if press_enter else "") + f" [{fallback_detail}]"
 
                 elif act in ("hotkey", "key", "keypress"):
                     raw_keys = parsed.get("keys") or parsed.get("key") or []
@@ -1816,13 +1851,15 @@ class ComputerUseAgentManager:
                 if not self._sleep_interruptible(step_delay_s):
                     return
 
-            # Reached max_steps
-            msg = f"已执行满最大步数 ({max_steps} 步)，为安全起见已自动暂停，请检查画面或继续补充指令"
+            # The loop only reaches here when the runaway guard is exhausted.
+            msg = f"AI 已达到安全保护上限 ({step_limit} 步)，但模型尚未返回完成状态。请检查当前画面后重试。"
+            self._append_step_log(step_idx or 1, msg, "安全保护：达到操作步数上限")
             self._emit_state(state="completed", thought=msg, summary=msg, target_x=None, target_y=None)
 
         except Exception as exc:
             if not self._stop_evt.is_set():
                 err_msg = str(exc)
+                self._append_step_log(step_idx or 1, f"执行出错：{err_msg}", f"错误：{err_msg}")
                 self._emit_state(
                     state="error",
                     error=err_msg,

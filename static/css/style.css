@@ -2592,6 +2592,133 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
   color: #86EFAC;
 }
 
+/* Live AI operation history stays at the bottom of the mobile command bar. */
+.ai-operation-log {
+  width: 100%;
+  max-width: 860px;
+  margin: 7px auto 0;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 10px;
+  background: rgba(2, 6, 23, 0.52);
+  overflow: hidden;
+}
+
+.ai-operation-log-head {
+  min-height: 32px;
+  padding: 0 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.ai-operation-log-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #E2E8F0;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.ai-operation-log-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #38BDF8;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.7);
+}
+
+.ai-operation-log-count {
+  color: #94A3B8;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.ai-operation-log-toggle {
+  min-height: 26px;
+  padding: 0 7px;
+  border-radius: 6px;
+  color: #7DD3FC;
+  background: transparent;
+  font-size: 10.5px;
+}
+
+.ai-operation-log-toggle:hover {
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.ai-operation-log-list {
+  max-height: 142px;
+  padding: 5px 8px 7px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.ai-operation-log-list[hidden] {
+  display: none !important;
+}
+
+.ai-operation-log-entry,
+.ai-operation-log-empty {
+  min-height: 27px;
+  padding: 4px 5px;
+  display: grid;
+  grid-template-columns: 35px minmax(0, 1fr);
+  align-items: start;
+  gap: 6px;
+  color: #CBD5E1;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.ai-operation-log-empty {
+  display: block;
+  color: #64748B;
+  text-align: center;
+}
+
+.ai-operation-log-step {
+  color: #7DD3FC;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.ai-operation-log-detail {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ai-operation-log-action {
+  display: block;
+  color: #F8FAFC;
+}
+
+.ai-operation-log-thought {
+  display: block;
+  margin-top: 1px;
+  color: #94A3B8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ai-operation-log-entry.is-error {
+  color: #FCA5A5;
+  background: rgba(127, 29, 29, 0.24);
+  border-radius: 6px;
+}
+
+.ai-operation-log-entry.is-error .ai-operation-log-step,
+.ai-operation-log-entry.is-error .ai-operation-log-action {
+  color: #FCA5A5;
+}
+
 /* ==================== Responsive ==================== */
 @media (max-width: 1024px) {
   .topbar-inner {

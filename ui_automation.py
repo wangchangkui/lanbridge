@@ -35,6 +35,14 @@ def _text(value: Any) -> str:
     return str(value or "").strip()
 
 
+def _safe_control_attr(control: Any, name: str, default: Any = "") -> Any:
+    """Read a UIA property without letting a stale COM provider abort the task."""
+    try:
+        return getattr(control, name, default)
+    except Exception:
+        return default
+
+
 def _semantic_requested(payload: Dict[str, Any]) -> bool:
     return any(
         _text(payload.get(key))
@@ -231,9 +239,9 @@ class WindowsUIAutomationBackend:
         name = _text(payload.get("target") or payload.get("name") or payload.get("text"))
         role = _text(payload.get("role")).lower()
         automation_id = _text(payload.get("automation_id") or payload.get("test_id"))
-        control_name = _text(getattr(control, "Name", ""))
-        control_id = _text(getattr(control, "AutomationId", ""))
-        control_role = _text(getattr(control, "ControlTypeName", "")).lower()
+        control_name = _text(_safe_control_attr(control, "Name"))
+        control_id = _text(_safe_control_attr(control, "AutomationId"))
+        control_role = _text(_safe_control_attr(control, "ControlTypeName")).lower()
         if automation_id and control_id == automation_id:
             return True
         if role:
@@ -330,7 +338,7 @@ class WindowsUIAutomationBackend:
                 pass
             return UIActionResult(False)
         if self._invoke(control, action):
-            return UIActionResult(True, "windows-uia", _text(getattr(control, "Name", "")))
+            return UIActionResult(True, "windows-uia", _text(_safe_control_attr(control, "Name")))
         return UIActionResult(False)
 
 
@@ -450,13 +458,27 @@ class HybridUIExecutor:
     ) -> UIActionResult:
         # DOM gets the first opportunity whenever the model supplied a semantic
         # target. Coordinate-only browser actions intentionally fall through.
-        result = self.browser.execute(action, payload)
+        try:
+            result = self.browser.execute(action, payload)
+        except Exception:
+            # DOM/CDP providers are optional. A stale page or closed debugging
+            # socket must fall through to the next backend.
+            result = UIActionResult(False, detail="网页 DOM 不可用，已回退")
         if result.handled:
             return result
         if sys.platform == "win32":
-            return self.windows.execute(action, payload, mon, nx, ny)
+            try:
+                return self.windows.execute(action, payload, mon, nx, ny)
+            except Exception:
+                # UIA providers occasionally raise COM errors such as
+                # "事件无法调用任何订户" while a window is rebuilding. The
+                # caller will now use screenshot-coordinate injection instead.
+                return UIActionResult(False, detail="Windows UI Automation 异常，已回退坐标")
         if sys.platform == "darwin":
-            return self.macos.execute(action, payload, mon, nx, ny)
+            try:
+                return self.macos.execute(action, payload, mon, nx, ny)
+            except Exception:
+                return UIActionResult(False, detail="macOS Accessibility 异常，已回退坐标")
         return UIActionResult(False)
 
     def navigate(self, url: str) -> bool:

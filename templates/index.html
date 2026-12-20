@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>LanBridge · 局域网剪贴板、传文件与 AI 远程桌面</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=26">
+  <link rel="stylesheet" href="/static/css/style.css?v=29">
 </head>
 <body>
   <!-- Top Utility Bar -->
@@ -507,6 +507,19 @@
           <button id="aiRunBtn" type="button" class="rk-send-btn primary ai-run-btn" aria-label="执行 AI 指令">执行</button>
         </div>
         <div id="aiBackendStatus" class="ai-backend-status" role="status" aria-live="polite">正在检测电脑操控后端...</div>
+        <section id="aiOperationLog" class="ai-operation-log" aria-label="当前 AI 操作记录">
+          <div class="ai-operation-log-head">
+            <div class="ai-operation-log-title">
+              <span class="ai-operation-log-dot" aria-hidden="true"></span>
+              <span>当前操作流程</span>
+              <span id="aiOperationLogCount" class="ai-operation-log-count">0 步</span>
+            </div>
+            <button id="aiOperationLogToggle" type="button" class="ai-operation-log-toggle" aria-expanded="true">收起</button>
+          </div>
+          <div id="aiOperationLogList" class="ai-operation-log-list" role="log" aria-live="polite">
+            <div class="ai-operation-log-empty">等待 AI 开始操作</div>
+          </div>
+        </section>
       </div>
 
       <!-- Slide-Up Text & Special Key Input Drawer (Chinese IME & Mobile Soft Keyboard Friendly) -->
@@ -636,9 +649,9 @@
   <!-- Auto-dismissing Confirmation Toasts -->
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
-  <script src="/static/js/qrcode.js?v=28"></script>
-  <script src="/static/js/app.js?v=28"></script>
-  <script src="/static/js/remote.js?v=28"></script>
-  <script src="/static/js/ai_control.js?v=28"></script>
+  <script src="/static/js/qrcode.js?v=29"></script>
+  <script src="/static/js/app.js?v=29"></script>
+  <script src="/static/js/remote.js?v=29"></script>
+  <script src="/static/js/ai_control.js?v=29"></script>
 </body>
 </html>

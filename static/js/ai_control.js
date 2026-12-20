@@ -80,6 +80,10 @@
     dom.aiPromptInput = qs("aiPromptInput");
     dom.aiRunBtn = qs("aiRunBtn");
     dom.aiBackendStatus = qs("aiBackendStatus");
+    dom.aiOperationLog = qs("aiOperationLog");
+    dom.aiOperationLogList = qs("aiOperationLogList");
+    dom.aiOperationLogCount = qs("aiOperationLogCount");
+    dom.aiOperationLogToggle = qs("aiOperationLogToggle");
 
     // Viewport Overlays
     dom.aiTargetReticle = qs("aiTargetReticle");
@@ -612,12 +616,87 @@
     }
   }
 
+  function formatStepLabel(snap) {
+    const step = Number(snap && snap.step) || 1;
+    const max = Number(snap && snap.max_steps) || 0;
+    return max > 0 ? `AI ${step}/${max}` : `AI 第 ${step} 步`;
+  }
+
+  function renderOperationLog(snap) {
+    if (!dom.aiOperationLogList) return;
+    const entries = Array.isArray(snap.steps_log) ? snap.steps_log.slice(-30) : [];
+    const state = String(snap.state || "idle");
+    const active = ACTIVE_STATES.has(state);
+    const lastEntry = entries.length ? entries[entries.length - 1] : null;
+    const currentStep = Number(snap.step) || 0;
+    const needsCurrentRow = active && currentStep > 0 && (!lastEntry || Number(lastEntry.step) < currentStep);
+
+    dom.aiOperationLogList.textContent = "";
+    if (!entries.length && !needsCurrentRow) {
+      const empty = document.createElement("div");
+      empty.className = "ai-operation-log-empty";
+      empty.textContent = "等待 AI 开始操作";
+      dom.aiOperationLogList.appendChild(empty);
+    } else {
+      entries.forEach((entry) => {
+        const row = document.createElement("div");
+        const action = String(entry.action || "操作");
+        row.className = `ai-operation-log-entry${action.startsWith("错误") ? " is-error" : ""}`;
+
+        const step = document.createElement("span");
+        step.className = "ai-operation-log-step";
+        step.textContent = `第${Number(entry.step) || "?"}步`;
+
+        const detail = document.createElement("span");
+        detail.className = "ai-operation-log-detail";
+        const actionText = document.createElement("span");
+        actionText.className = "ai-operation-log-action";
+        actionText.textContent = action;
+        detail.appendChild(actionText);
+        if (entry.thought) {
+          const thought = document.createElement("span");
+          thought.className = "ai-operation-log-thought";
+          thought.textContent = String(entry.thought);
+          detail.appendChild(thought);
+        }
+        row.append(step, detail);
+        dom.aiOperationLogList.appendChild(row);
+      });
+
+      if (needsCurrentRow) {
+        const row = document.createElement("div");
+        row.className = "ai-operation-log-entry";
+        const step = document.createElement("span");
+        step.className = "ai-operation-log-step";
+        step.textContent = `第${currentStep}步`;
+        const detail = document.createElement("span");
+        detail.className = "ai-operation-log-detail";
+        const action = document.createElement("span");
+        action.className = "ai-operation-log-action";
+        action.textContent = state === "waiting_confirm" ? "等待用户确认" : "正在观察并规划下一步";
+        detail.appendChild(action);
+        const thought = document.createElement("span");
+        thought.className = "ai-operation-log-thought";
+        thought.textContent = String(snap.confirm_question || snap.thought || "");
+        detail.appendChild(thought);
+        row.append(step, detail);
+        dom.aiOperationLogList.appendChild(row);
+      }
+    }
+
+    if (dom.aiOperationLogCount) {
+      dom.aiOperationLogCount.textContent = currentStep > 0 ? `${currentStep} 步` : `${entries.length} 步`;
+    }
+    dom.aiOperationLogList.scrollTop = dom.aiOperationLogList.scrollHeight;
+  }
+
   function onTaskEvent(snap) {
     if (!snap) return;
     aiState.task = snap;
     const st = snap.state || "idle";
     const running = ACTIVE_STATES.has(st);
     ensureTaskPoll(running);
+    renderOperationLog(snap);
 
     if (aiState.hudHideTimer) {
       clearTimeout(aiState.hudHideTimer);
@@ -628,7 +707,7 @@
       aiState.pillResetTimer = null;
     }
 
-    const stepLabel = `AI ${snap.step || 1}/${snap.max_steps || 15}`;
+    const stepLabel = formatStepLabel(snap);
     if (running) {
       const detail = String(snap.thought || snap.summary || "正在分析画面...").trim();
       aiState.topPillOverride = {
@@ -707,7 +786,7 @@
         dom.aiTelemetryHud.classList.toggle("is-done", st === "completed");
         dom.aiTelemetryHud.classList.toggle("is-error", st === "error" || st === "stopped");
         if (dom.aiHudStep) {
-          dom.aiHudStep.textContent = `${snap.step || 1}/${snap.max_steps || 15}`;
+          dom.aiHudStep.textContent = formatStepLabel(snap).replace(/^AI\s+/, "");
         }
         if (dom.aiHudText) {
           dom.aiHudText.textContent = snap.thought || snap.summary || snap.error || "执行中...";
@@ -808,6 +887,14 @@
     }
     if (dom.aiConfirmRejectBtn) {
       dom.aiConfirmRejectBtn.addEventListener("click", () => answerConfirmation(false));
+    }
+    if (dom.aiOperationLogToggle && dom.aiOperationLogList) {
+      dom.aiOperationLogToggle.addEventListener("click", () => {
+        const collapsed = dom.aiOperationLogList.hidden;
+        dom.aiOperationLogList.hidden = !collapsed;
+        dom.aiOperationLogToggle.textContent = collapsed ? "收起" : "展开";
+        dom.aiOperationLogToggle.setAttribute("aria-expanded", collapsed ? "true" : "false");
+      });
     }
 
     document.addEventListener("keydown", (e) => {
