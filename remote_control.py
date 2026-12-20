@@ -20,6 +20,7 @@ import threading
 import time
 import urllib.request
 import zlib
+from contextlib import contextmanager
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PIL import Image, ImageChops, ImageDraw, ImageGrab
@@ -777,6 +778,40 @@ def macos_open_screen_capture_settings() -> None:
 # =============================================================================
 
 
+@contextmanager
+def physical_desktop_coordinates():
+    """Keep capture, monitor enumeration and UIA on the same DPI-aware worker thread."""
+    previous = None
+    if sys.platform == "win32" and user32 is not None:
+        try:
+            set_context = user32.SetThreadDpiAwarenessContext
+            set_context.argtypes = [ctypes.c_void_p]
+            set_context.restype = ctypes.c_void_p
+            previous = set_context(-4)  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        except (AttributeError, OSError):
+            pass
+    try:
+        yield
+    finally:
+        if previous:
+            set_context(previous)
+
+
+def monitor_point(mon: Dict[str, Any], nx: float, ny: float) -> Tuple[int, int]:
+    """Map a point in the captured image to the same pixel for hit-testing and input."""
+    def axis(origin, extent, fraction):
+        size = max(1, int(extent))
+        return int(origin) + max(0, min(size - 1, int(fraction * size)))
+
+    return axis(mon["x"], mon["w"], nx), axis(mon["y"], mon["h"], ny)
+
+
+def _win_absolute(pixel: int, origin: int, extent: int) -> int:
+    # SendInput divides the virtual desktop into 65536 bins. Aim at the pixel
+    # centre, including monitors with a negative desktop origin.
+    return min(65535, max(0, ((pixel - origin) * 65536 + 32768) // extent))
+
+
 def list_host_monitors() -> List[Dict[str, Any]]:
     """
     Return physical displays + optional combined virtual screen when multi-monitor.
@@ -1249,10 +1284,10 @@ class _Win32DibCapturer:
         self._alloc_size = (0, 0)
 
 
-def capture_monitor_pil(mon: Dict[str, Any], max_width: int = 1280) -> Image.Image:
+def capture_monitor_pil(mon: Dict[str, Any], max_width: int = 1280, *, alignment: int = 2) -> Image.Image:
     """
-    Capture a single high-speed screenshot of `mon` proportionally scaled so width <= `max_width`
-    (even dimensions), including the visible cursor where supported. Used by the AI Computer Use loop.
+    Capture the whole monitor in a single resize. Alignment affects only the
+    model's image, never the remote video, monitor bounds or cursor coordinates.
     """
     src_x = int(mon.get("x", 0))
     src_y = int(mon.get("y", 0))
@@ -1265,6 +1300,9 @@ def capture_monitor_pil(mon: Dict[str, Any], max_width: int = 1280) -> Image.Ima
     else:
         tw = max(64, src_w & ~1)
         th = max(64, src_h & ~1)
+    if alignment > 2 and min(tw, th) >= 320:
+        tw = (tw // alignment) * alignment
+        th = round(tw * src_h / src_w / alignment) * alignment
 
     if sys.platform == "win32" and user32 is not None and gdi32 is not None:
         grabber = _Win32DibCapturer()
@@ -1310,7 +1348,7 @@ def capture_monitor_pil(mon: Dict[str, Any], max_width: int = 1280) -> Image.Ima
 
     # Generic PIL ImageGrab fallback (Windows/Linux)
     bbox = (src_x, src_y, src_x + src_w, src_y + src_h) if sys.platform == "win32" else None
-    im = ImageGrab.grab(bbox=bbox).convert("RGB")
+    im = (ImageGrab.grab(bbox=bbox, all_screens=True) if bbox else ImageGrab.grab()).convert("RGB")
     if im.size != (tw, th):
         im = im.resize((tw, th), Image.Resampling.BILINEAR)
     return im
@@ -1407,8 +1445,7 @@ class HostInputInjector:
         ny = max(0.0, min(1.0, float(payload.get("y", 0.5))))
         btn = str(payload.get("b") or "left")
 
-        sx = int(round(mon["x"] + nx * max(1, mon["w"] - 1)))
-        sy = int(round(mon["y"] + ny * max(1, mon["h"] - 1)))
+        sx, sy = monitor_point(mon, nx, ny)
 
         if sys.platform == "win32" and user32 is not None:
             self._win_mouse(action, sx, sy, btn, payload)
@@ -1423,8 +1460,8 @@ class HostInputInjector:
         vw = max(2, int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)))
         vh = max(2, int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)))
 
-        abs_x = int(round((sx - vx) * 65535.0 / float(vw - 1)))
-        abs_y = int(round((sy - vy) * 65535.0 / float(vh - 1)))
+        abs_x = _win_absolute(sx, vx, vw)
+        abs_y = _win_absolute(sy, vy, vh)
         base_move = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
 
         down_flag = {

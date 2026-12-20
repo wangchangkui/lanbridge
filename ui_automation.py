@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from itertools import islice
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from remote_control import monitor_point
+
 
 @dataclass
 class UIActionResult:
@@ -58,10 +60,7 @@ def _screen_point(mon: Dict[str, Any], nx: Optional[float], ny: Optional[float])
     if nx is None or ny is None:
         return None
     try:
-        return (
-            float(mon.get("x", 0)) + float(nx) * max(1, int(mon.get("w", 1)) - 1),
-            float(mon.get("y", 0)) + float(ny) * max(1, int(mon.get("h", 1)) - 1),
-        )
+        return monitor_point(mon, nx, ny)
     except Exception:
         return None
 

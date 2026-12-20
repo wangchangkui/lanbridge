@@ -75,6 +75,23 @@ class AgentTaskTests(unittest.TestCase):
         self.assertEqual(task["state"], "stopped")
         self.assertEqual(self.remote.injector.inject_combo.call_count, 4)
 
+    def test_invalid_point_and_incomplete_drag_do_not_inject_input(self):
+        task = self.run_task([
+            {"action": "click", "x": 1055, "y": 780},
+            {"action": "drag", "x": 10, "y": 87},
+            {"action": "fail"},
+        ])
+        self.assertEqual([e["kind"] for e in task["steps_log"]], ["retry", "retry", "error"])
+        self.remote.injector.inject_mouse.assert_not_called()
+        self.remote.injector.inject_drag.assert_not_called()
+
+    def test_missing_monitor_never_falls_back_to_another_screen(self):
+        with patch("ai_agent.list_host_monitors", return_value=[{"id": 1}]):
+            task = self.run_task([{"action": "click", "x": 20, "y": 30}])
+        self.assertIn("显示器", task["error"])
+        self.model.assert_not_called()
+        self.remote.injector.inject_mouse.assert_not_called()
+
     def test_arbitrary_running_app_is_restored_before_planning(self):
         editor = Window(20, 400, "QuartzPad.exe", minimized=True)
         self.observe_desktop.side_effect = [

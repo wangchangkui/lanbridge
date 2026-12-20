@@ -2,6 +2,7 @@ import base64
 import io
 import ipaddress
 import json
+import math
 import os
 import re
 import shutil
@@ -30,6 +31,7 @@ from remote_control import (
     list_host_monitors,
     macos_has_accessibility_access,
     macos_has_screen_capture_access,
+    physical_desktop_coordinates,
     release_ai_capture,
 )
 from updater import _get_ssl_context, _make_opener
@@ -403,24 +405,42 @@ def _normalize_xy(
 
     fx = _extract_scalar(raw_x, False)
     fy = _extract_scalar(raw_y, True)
-
-    if 0.0 < fx <= 1.0 and 0.0 < fy <= 1.0 and coord_mode != "pixel":
-        nx, ny = fx, fy
+    if not math.isfinite(fx) or not math.isfinite(fy):
+        raise ValueError("坐标不是有限数值")
+    if coord_mode == "norm_1000":
+        # Some models emit unit fractions. Integer (1, 1) remains near the origin.
+        fractions = (0 <= fx <= 1 and 0 <= fy <= 1
+                     and (not fx.is_integer() or not fy.is_integer()))
+        nx, ny = (fx, fy) if fractions else (fx / 1000, fy / 1000)
     elif coord_mode == "norm_1":
         nx, ny = fx, fy
-    elif coord_mode == "norm_1000":
-        # If a 1000-mode model accidentally returned >1000 pixel coords on a 1280px image, fall back gracefully
-        if fx > 1000.0 or fy > 1000.0:
-            nx = fx / float(max(1, img_w))
-            ny = fy / float(max(1, img_h))
-        else:
-            nx = fx / 1000.0
-            ny = fy / 1000.0
+    elif coord_mode == "pixel":
+        nx, ny = fx / img_w, fy / img_h
     else:
-        nx = fx / float(max(1, img_w))
-        ny = fy / float(max(1, img_h))
+        raise ValueError("未知坐标系")
+    if not (0 <= nx <= 1 and 0 <= ny <= 1):
+        raise ValueError("坐标超出当前截图")
+    return nx, ny
 
-    return (max(0.002, min(0.998, nx)), max(0.002, min(0.998, ny)))
+
+def _action_points(parsed, img_w, img_h, default_mode):
+    """Resolve coordinates once for all execution paths, including the phone reticle."""
+    action = str(parsed.get("action") or "").strip().lower()
+    if action not in (*CLICK_ACTIONS, "move", "scroll", "drag", "type", "ask_confirm"):
+        return (None, None), None
+    mode = str(parsed.get("coord_mode") or default_mode).strip().lower()
+    x, y = parsed.get("x"), parsed.get("y")
+    if x is None and y is None:
+        if action == "scroll":
+            return (0.5, 0.5), None
+        if action != "drag":
+            return (None, None), None
+    start = _normalize_xy(x, y, img_w, img_h, mode)
+    if action != "drag":
+        return start, None
+    end = _normalize_xy(parsed.get("to_x", parsed.get("end_x")),
+                        parsed.get("to_y", parsed.get("end_y")), img_w, img_h, mode)
+    return start, end
 
 
 def _build_system_prompt(os_name: str, img_w: int, img_h: int, coord_mode: str, confirm_sensitive: bool) -> str:
@@ -428,6 +448,8 @@ def _build_system_prompt(os_name: str, img_w: int, img_h: int, coord_mode: str, 
         coord_rule = (
             "坐标系统：使用 0 到 1000 的归一化整数坐标（左上角为 x=0, y=0，右下角为 x=1000, y=1000）。"
         )
+    elif coord_mode == "norm_1":
+        coord_rule = "坐标系统：使用 0 到 1 的小数坐标，左上角 (0,0)，右下角 (1,1)。"
     else:
         coord_rule = (
             f"坐标系统：使用当前截图的像素坐标（左上角 x=0, y=0，右下角 x={img_w}, y={img_h}）。"
@@ -1544,8 +1566,11 @@ class ComputerUseAgentManager:
         is_local_vlm = _is_local_or_lan_url(str(prof.get("base_url") or ""))
         cap_max_w = 960 if is_local_vlm else 1280
         jpeg_quality = 76 if is_local_vlm else 80
+        # Qwen can pull edge targets inward on a 960x540 image. Capture directly
+        # at a 32px-aligned size, preserving the full field of view on both axes.
+        alignment = 32 if "qwen" in str(prof.get("model") or "").casefold() else 2
 
-        with self.ui_executor.windows.worker_session(self._stop_evt):
+        with physical_desktop_coordinates(), self.ui_executor.windows.worker_session(self._stop_evt):
             for step_idx in range(1, step_limit + 1):
                 if self._stop_evt.is_set():
                     return
@@ -1553,10 +1578,9 @@ class ComputerUseAgentManager:
                 mons = list_host_monitors()
                 if not mons:
                     raise RuntimeError("未检测到可用显示器")
-                mon = next(
-                    (m for m in mons if m["id"] == monitor_id),
-                    next((m for m in mons if m["id"] >= 0), mons[0]),
-                )
+                mon = next((m for m in mons if m["id"] == monitor_id), None)
+                if mon is None:
+                    raise RuntimeError("选中的显示器已不可用，请重新选择屏幕")
 
                 self._emit_state(
                     step=step_idx,
@@ -1579,7 +1603,7 @@ class ComputerUseAgentManager:
                             return
                         continue
 
-                shot_im = capture_monitor_pil(mon, max_width=cap_max_w)
+                shot_im = capture_monitor_pil(mon, max_width=cap_max_w, alignment=alignment)
                 img_w, img_h = shot_im.size
                 cur_ahash = _compute_image_ahash(shot_im)
 
@@ -1657,6 +1681,17 @@ class ComputerUseAgentManager:
                     history_lines.append(msg)
                     continue
 
+                try:
+                    (nx, ny), drag_end = _action_points(parsed, img_w, img_h, coord_mode)
+                except (TypeError, ValueError, OverflowError):
+                    if format_retries >= 2:
+                        raise ValueError("模型多次返回无效坐标，已停止以免误点")
+                    format_retries += 1
+                    msg = f"已拦截无效坐标，请按 {img_w}×{img_h} 截图和 {coord_mode} 坐标系重新定位"
+                    self._append_step_log(step_idx, msg, kind="retry")
+                    history_lines.append(msg)
+                    continue
+
                 # Terminal actions
                 if act in ("done", "finish", "finished"):
                     if skill.requires_send and skill.draft and not skill.sent:
@@ -1694,12 +1729,9 @@ class ComputerUseAgentManager:
 
                 if act == "ask_confirm":
                     question = str(parsed.get("question") or thought or "AI 请求执行敏感操作，是否允许继续？").strip()
-                    tx, ty = None, None
-                    if parsed.get("x") is not None and parsed.get("y") is not None:
-                        tx, ty = _normalize_xy(parsed["x"], parsed["y"], img_w, img_h, coord_mode)
                     if skill.draft:
                         question = skill.confirmation()
-                    if not self._confirm_action(step_idx, question, tx, ty):
+                    if not self._confirm_action(step_idx, question, nx, ny):
                         return
                     if skill.draft:
                         approved_draft = (desktop.front, desktop.focus, cur_ahash, skill.draft)
@@ -1744,7 +1776,7 @@ class ComputerUseAgentManager:
                         return
                     if not foreground_matches(desktop.front):
                         raise RuntimeError("确认期间窗口已切换，已取消发送")
-                    fresh = capture_monitor_pil(mon, max_width=cap_max_w)
+                    fresh = capture_monitor_pil(mon, max_width=cap_max_w, alignment=alignment)
                     if _hamming_distance(cur_ahash, _compute_image_ahash(fresh)) > 2:
                         raise RuntimeError("确认期间画面已变化，已取消发送，请核对当前会话")
                 if act not in CLICK_ACTIONS and act != "wait":
@@ -1752,10 +1784,6 @@ class ComputerUseAgentManager:
                     blocked = 0
 
                 if act in ("click", "left_click", "double_click", "right_click", "move"):
-                    nx, ny = None, None
-                    if parsed.get("x") is not None and parsed.get("y") is not None:
-                        nx, ny = _normalize_xy(parsed["x"], parsed["y"], img_w, img_h, coord_mode)
-
                     aim_x, aim_y = nx, ny
                     if act in CLICK_ACTIONS and clicks.repeated(desktop, cur_ahash, nx, ny, parsed):
                         blocked += 1
@@ -1811,35 +1839,23 @@ class ComputerUseAgentManager:
                         self._emit_state(state="acting", last_action=act)
                         if act == "double_click":
                             injector.inject_mouse(mon, {"a": "dblclick", "x": nx, "y": ny, "b": "left"})
-                            action_desc = f"双击 ({int(nx * 100)}%, {int(ny * 100)}%) [{fallback_detail}]"
+                            action_desc = f"双击 ({nx:.1%}, {ny:.1%}) [{fallback_detail}]"
                         elif act == "move":
-                            action_desc = f"移动光标至 ({int(nx * 100)}%, {int(ny * 100)}%) [{fallback_detail}]"
+                            action_desc = f"移动光标至 ({nx:.1%}, {ny:.1%}) [{fallback_detail}]"
                         else:
                             injector.inject_mouse(mon, {"a": "click", "x": nx, "y": ny, "b": btn})
                             label = "右键点击" if btn == "right" else "点击"
-                            action_desc = f"{label} ({int(nx * 100)}%, {int(ny * 100)}%) [{fallback_detail}]"
+                            action_desc = f"{label} ({nx:.1%}, {ny:.1%}) [{fallback_detail}]"
 
                 elif act == "drag":
-                    if "x" not in parsed or "y" not in parsed:
-                        if format_retries < 2:
-                            format_retries += 1
-                            self._append_step_log(step_idx, "缺少拖拽坐标，正在重试", kind="retry")
-                            history_lines.append("【系统格式纠错】：drag 动作必须包含起点 x, y 和终点 to_x, to_y！")
-                            continue
-                        raise ValueError("模型输出 drag 缺少起点坐标 x, y")
-                    nx1, ny1 = _normalize_xy(parsed["x"], parsed["y"], img_w, img_h, coord_mode)
-                    tx_raw = parsed.get("to_x", parsed.get("end_x", parsed["x"]))
-                    ty_raw = parsed.get("to_y", parsed.get("end_y", parsed["y"]))
-                    nx2, ny2 = _normalize_xy(tx_raw, ty_raw, img_w, img_h, coord_mode)
+                    nx1, ny1 = nx, ny
+                    nx2, ny2 = drag_end
                     aim_x, aim_y = nx2, ny2
                     self._emit_state(state="acting", thought=thought, target_x=nx1, target_y=ny1, last_action="drag")
                     injector.inject_drag(mon, nx1, ny1, nx2, ny2)
                     action_desc = f"拖拽 ({int(nx1 * 100)}%,{int(ny1 * 100)}%) → ({int(nx2 * 100)}%,{int(ny2 * 100)}%)"
 
                 elif act == "scroll":
-                    rx = parsed.get("x", img_w / 2 if coord_mode == "pixel" else 500)
-                    ry = parsed.get("y", img_h / 2 if coord_mode == "pixel" else 500)
-                    nx, ny = _normalize_xy(rx, ry, img_w, img_h, coord_mode)
                     aim_x, aim_y = nx, ny
                     direction = str(parsed.get("direction") or "down").lower()
                     amt = max(1, min(20, int(parsed.get("amount", 5))))
@@ -1880,7 +1896,7 @@ class ComputerUseAgentManager:
                                 self._append_step_log(step_idx, "未找到输入框，正在重新定位", kind="retry")
                                 history_lines.append("未输入文字。请先通过截图坐标点击输入框，确认焦点后再直接输入。")
                                 continue
-                            aim_x, aim_y = _normalize_xy(parsed["x"], parsed["y"], img_w, img_h, coord_mode)
+                            aim_x, aim_y = nx, ny
                             if skill.messaging:
                                 if format_retries >= 2:
                                     raise ValueError("无法确认消息输入框，已阻止误输入")

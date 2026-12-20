@@ -2488,6 +2488,7 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
 
 /* Single-Row Minimal AI Voice & Command Bar */
 .remote-ai-drawer {
+  flex: 0 0 auto;
   background: var(--stage-surface);
   border-top: 1px solid var(--stage-border);
   padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
@@ -2599,6 +2600,7 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
 
 /* Live AI operation history stays at the bottom of the mobile command bar. */
 .ai-operation-log {
+  flex: none;
   width: 100%;
   max-width: 860px;
   margin: 7px auto 0;
@@ -2621,13 +2623,6 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
   font-weight: 600;
 }
 
-.ai-operation-log-head:disabled {
-  cursor: default;
-  opacity: 1;
-}
-
-.ai-operation-log-head:disabled :is(svg, .ai-operation-log-toggle),
-.ai-operation-log-list:empty,
 .ai-operation-log-list[hidden] {
   display: none;
 }
@@ -2662,13 +2657,25 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
 .ai-operation-log-head[aria-expanded="false"] svg { transform: rotate(180deg); }
 
 .ai-operation-log-list {
+  box-sizing: border-box;
+  height: 112px;
+  height: clamp(84px, 15dvh, 124px);
   margin: 0;
   padding: 3px 12px 6px;
   border-top: 1px solid var(--stage-border);
-  max-height: min(21dvh, 168px);
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
+  touch-action: pan-y;
   scrollbar-width: thin;
+}
+
+.ai-operation-log-list:empty::before {
+  content: "任务开始后，可上下滑动查看步骤";
+  display: block;
+  padding-top: 8px;
+  color: #94A3B8;
+  font-size: 12px;
 }
 
 .ai-operation-log :focus-visible {
@@ -2701,7 +2708,7 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
 .ai-operation-log-entry:is([data-kind="retry"], [data-kind="stopped"]) { color: #FCD34D; }
 
 @media (max-height: 500px) {
-  .ai-operation-log-list { max-height: 16dvh; }
+  .ai-operation-log-list { height: 54px; height: clamp(40px, 14dvh, 64px); }
   .ai-operation-log-head { min-height: 34px; }
   .ai-backend-status { display: none; }
   .ai-confirm-card {

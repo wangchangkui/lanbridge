@@ -2,13 +2,15 @@ import sys
 import unittest
 from unittest.mock import Mock, patch
 
-from ai_agent import _normalize_xy, _parse_agent_response
+from ai_agent import _action_points, _normalize_xy, _parse_agent_response
+from remote_control import HostInputInjector, _win_absolute, capture_monitor_pil, monitor_point
 from ui_automation import (
     BrowserDomBridge,
     HybridUIExecutor,
     MacAccessibilityBackend,
     UIActionResult,
     WindowsUIAutomationBackend,
+    _screen_point,
 )
 
 
@@ -56,6 +58,50 @@ class BrowserDomBridgeTests(unittest.TestCase):
 
 
 class CoordinateTests(unittest.TestCase):
+    def test_capture_alignment_keeps_entire_secondary_monitor(self):
+        mon = {"x": -1920, "y": 296, "w": 1920, "h": 1080}
+        with patch("remote_control.sys.platform", "win32"), patch("remote_control.user32", Mock()), \
+                patch("remote_control.gdi32", Mock()), patch("remote_control._Win32DibCapturer") as grabber:
+            grab = grabber.return_value.grab_frame
+            grab.return_value = (Mock(), None)
+            capture_monitor_pil(mon, max_width=960)
+            grab.assert_called_with(-1920, 296, 1920, 1080, 960, 540, None)
+            capture_monitor_pil(mon, max_width=960, alignment=32)
+            grab.assert_called_with(-1920, 296, 1920, 1080, 960, 544, None)
+
+    def test_windows_virtual_desktop_maps_every_pixel_including_negative_origin(self):
+        for origin, span in ((-1920, 4480), (0, 1440), (-1080, 3240)):
+            for pixel in range(origin, origin + span):
+                value = _win_absolute(pixel, origin, span)
+                self.assertEqual(origin + (value * span // 65536), pixel)
+
+    def test_uia_and_mouse_point_are_identical_on_secondary_monitor(self):
+        mon = {"x": -1920, "y": 296, "w": 1920, "h": 1080}
+        injector = HostInputInjector()
+        injector._win_mouse = Mock()
+        with patch("remote_control.sys.platform", "win32"), patch("remote_control.user32", Mock()):
+            for x, y in [(0, 0), (1, 1), (0.131, 0.076), (0.783, 0.834), (0.5, 0.5)]:
+                injector.inject_mouse(mon, {"a": "click", "x": x, "y": y})
+                self.assertEqual(injector._win_mouse.call_args.args[1:3], _screen_point(mon, x, y))
+        self.assertEqual(monitor_point(mon, 0, 0), (-1920, 296))
+        self.assertEqual(monitor_point(mon, 1, 1), (-1, 1375))
+        self.assertEqual(monitor_point(mon, .5, .5), (-960, 836))
+
+    def test_invalid_and_fractional_coordinates(self):
+        for x, y in [(-1, 500), (0, float("inf")), (float("nan"), 3), (1010, 10)]:
+            with self.assertRaises(ValueError):
+                _normalize_xy(x, y, 1280, 720, "norm_1000")
+        self.assertEqual(_normalize_xy(1, 1, 960, 544, "norm_1000"), (.001, .001))
+        self.assertEqual(_normalize_xy(0, .5, 960, 544, "norm_1000"), (0, .5))
+        self.assertEqual(_normalize_xy(1, 1, 960, 544, "norm_1"), (1, 1))
+
+    def test_coordinate_units_for_drag_scroll_and_click(self):
+        drag = dict(action="drag", x=240, y=136, to_x=720, to_y=408, coord_mode="pixel")
+        self.assertEqual(_action_points(drag, 960, 544, "norm_1000"), ((.25, .25), (.75, .75)))
+        self.assertEqual(_action_points({"action": "scroll"}, 960, 544, "norm_1"), ((.5, .5), None))
+        click = _parse_agent_response('{"action":"click","bbox_2d":[100,200,300,600]}')
+        self.assertEqual(_action_points(click, 960, 544, "norm_1000"), ((.2, .4), None))
+
     def test_normalized_1000_coordinates(self):
         self.assertEqual(_normalize_xy(500, 250, 1280, 720, "norm_1000"), (0.5, 0.25))
 

@@ -679,11 +679,10 @@
     const active = ACTIVE_STATES.has(state);
     const entries = snap.steps_log || [];
     const newTask = list.dataset.task !== snap.task_id;
-    const follow = newTask || list.scrollHeight - list.clientHeight - list.scrollTop < 24;
+    const follow = newTask || list.scrollHeight - list.clientHeight - list.scrollTop <= 4;
     dom.aiOperationLog.dataset.state = state;
     dom.aiOperationLogCount.textContent = state === "idle" ? stateLabels.idle
       : `第 ${snap.step} 步 · ${stateLabels[state] || "执行中"}`;
-    dom.aiOperationLogToggle.disabled = state === "idle";
 
     // Append only new rows, so polling doesn't interrupt scrolling or re-announce history.
     if (newTask) {
@@ -930,7 +929,7 @@
       let oldHeight = 0;
       new ResizeObserver(() => {
         if (!list.clientHeight) return;
-        if (!oldHeight || list.scrollHeight - list.scrollTop - oldHeight < 24) {
+        if (!oldHeight || list.scrollHeight - list.scrollTop - oldHeight <= 4) {
           list.scrollTop = list.scrollHeight;
         }
         oldHeight = list.clientHeight;
