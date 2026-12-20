@@ -366,6 +366,18 @@ def create_app(port: int = 8787, start_watcher: bool = True):
             return jsonify({"ok": False, "error": "未授权"}), 403
         return jsonify({"ok": True, "capabilities": ai_mgr.get_capabilities()})
 
+    @app.route("/api/ai/browser/open", methods=["POST"])
+    def api_ai_browser_open():
+        if not _verify_ai_access() or not db.get_settings().get("remote_control_enabled", True):
+            return jsonify({"ok": False, "error": "未授权或远程控制已关闭"}), 403
+        if not request.is_json or request.get_json(silent=True) != {"open": True}:
+            return jsonify({"ok": False, "error": "请从 AI 操控面板打开浏览器"}), 400
+        try:
+            ai_mgr.open_ai_browser()
+        except RuntimeError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 409
+        return jsonify({"ok": True})
+
     @app.route("/api/ai/start", methods=["POST"])
     def api_ai_start():
         if not _verify_ai_access():

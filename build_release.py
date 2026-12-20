@@ -31,6 +31,17 @@ def normalize_arch() -> str:
     return raw
 
 
+def playwright_args():
+    """Bundle the build platform's own driver and preserve execute permission."""
+    import playwright
+
+    node = "node.exe" if sys.platform == "win32" else "node"
+    path = os.path.join(os.path.dirname(playwright.__file__), "driver", node)
+    if not os.path.isfile(path):
+        raise RuntimeError(f"Missing Playwright driver: {path}")
+    return ["--collect-data", "playwright", "--add-binary", f"{path}{os.pathsep}playwright/driver"]
+
+
 def build_windows(version: str, release_dir: str, dist_dir: str):
     sys.path.insert(0, ROOT_DIR)
     from tray import ensure_tray_icon_file
@@ -70,8 +81,7 @@ def build_windows(version: str, release_dir: str, dist_dir: str):
     cmd.extend([
         "--hidden-import",
         "win32timezone",
-        "--hidden-import",
-        "websocket",
+        *playwright_args(),
         "--hidden-import",
         "uiautomation",
         "--collect-binaries",
@@ -270,8 +280,7 @@ def build_macos(version: str, release_dir: str, dist_dir: str, build_dir: str):
     cmd.extend([
         "--collect-data",
         "certifi",
-        "--hidden-import",
-        "websocket",
+        *playwright_args(),
         "--hidden-import",
         "Quartz",
         os.path.join(ROOT_DIR, "launcher.py"),
@@ -380,8 +389,7 @@ def build_linux(version: str, release_dir: str, dist_dir: str):
         f"{os.path.join(ROOT_DIR, 'static')}{os.pathsep}static",
         "--collect-data",
         "certifi",
-        "--hidden-import",
-        "websocket",
+        *playwright_args(),
         os.path.join(ROOT_DIR, "launcher.py"),
     ]
     print(f"Running PyInstaller (Linux {arch}):", " ".join(cmd))

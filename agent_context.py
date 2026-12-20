@@ -6,6 +6,8 @@ import json
 import re
 from dataclasses import dataclass
 
+from control_tree import comparable_controls
+
 from PIL import Image
 
 MAX_IMAGE_SIDE = 3840
@@ -114,7 +116,7 @@ class TaskMemory:
             prior.important = True
         if previous.focus != desktop.focus:
             changes.append("焦点变化")
-        if previous.controls != desktop.controls:
+        if comparable_controls(previous.controls) != comparable_controls(desktop.controls):
             changes.append("控件变化")
         prior.change = "、".join(changes) or ("画面近似不变" if unchanged else "画面变化")
 

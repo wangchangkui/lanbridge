@@ -5,56 +5,12 @@ from unittest.mock import Mock, patch
 from ai_agent import _action_points, _normalize_xy, _parse_agent_response
 from remote_control import HostInputInjector, _win_absolute, capture_monitor_pil, monitor_point
 from ui_automation import (
-    BrowserDomBridge,
     HybridUIExecutor,
     MacAccessibilityBackend,
     UIActionResult,
     WindowsUIAutomationBackend,
     _screen_point,
 )
-
-
-class BrowserDomBridgeTests(unittest.TestCase):
-    def test_dom_observation_requires_focused_page_and_skips_passwords(self):
-        bridge = BrowserDomBridge()
-        bridge._evaluate = Mock(return_value={"inactive": True})
-        self.assertIsNone(bridge.observe())
-        expression = bridge._evaluate.call_args.args[0]
-        self.assertIn("document.hasFocus()", expression)
-        self.assertIn("el.type === 'password'", expression)
-        self.assertNotIn("el.value", expression)
-
-    def test_semantic_click_uses_dom_evaluator(self):
-        bridge = BrowserDomBridge()
-        bridge._evaluate = Mock(return_value={"ok": True, "label": "登录"})
-
-        result = bridge.execute("click", {"target": "登录", "role": "button"})
-
-        self.assertTrue(result.handled)
-        self.assertEqual(result.backend, "browser-dom")
-        expression = bridge._evaluate.call_args.args[0]
-        self.assertIn('"target": "登录"', expression)
-        self.assertIn("el.click()", expression)
-
-    def test_coordinate_only_action_leaves_browser_for_fallback(self):
-        bridge = BrowserDomBridge()
-        bridge._evaluate = Mock()
-
-        result = bridge.execute("click", {"x": 200, "y": 100})
-
-        self.assertFalse(result.handled)
-        bridge._evaluate.assert_not_called()
-
-    def test_type_uses_target_separately_from_input_text(self):
-        bridge = BrowserDomBridge()
-        bridge._evaluate = Mock(return_value={"ok": True, "label": "搜索"})
-
-        result = bridge.execute("type", {"target": "搜索", "text": "LanBridge"})
-
-        self.assertTrue(result.handled)
-        expression = bridge._evaluate.call_args.args[0]
-        self.assertIn('"target": "搜索"', expression)
-        self.assertIn('"value": "LanBridge"', expression)
 
 
 class CoordinateTests(unittest.TestCase):
@@ -117,6 +73,47 @@ class CoordinateTests(unittest.TestCase):
 
 
 class BackendFallbackTests(unittest.TestCase):
+    def test_browser_document_tree_paging_and_stale_rows(self):
+        def control(kind, text, children=()):
+            node = Mock(ControlTypeName=kind + "Control", Name=text, AutomationId="",
+                        IsEnabled=True, IsOffscreen=False, IsPassword=False, HasKeyboardFocus=False)
+            node.GetChildren.return_value = list(children)
+            return node
+
+        exe = HybridUIExecutor()
+        exe.browser.observe = Mock(return_value=None)
+        uia = exe.windows._uia = Mock()
+        uia.GetForegroundControl.return_value = control("Window", "Browser", [control("Edit", "Address")])
+        uia.GetFocusedControl.return_value = None
+        check = control("CheckBox", "Select")
+        check2 = control("CheckBox", "Select")
+        group = control("DataItem", "Order 72", [check])
+        for node in (check, check2):
+            toggle = node.GetTogglePattern.return_value
+            toggle.ToggleState = 0
+            toggle.Toggle.side_effect = lambda t=toggle: setattr(t, "ToggleState", 1)
+        doc = control("Document", "", [control("Button", f"Test {i}") for i in range(46)] +
+                      [control("DataItem", "Order 70", [check2]), group])
+        exe.windows._document = Mock(return_value=doc)
+        with patch("ui_automation.sys.platform", "win32"):
+            _, items = exe.observe_controls(keyword="Test", offset=40)
+            self.assertEqual(len(items), 6)
+            _, items = exe.observe_controls(keyword="Order 72")
+            uia.GetForegroundControl.return_value.GetChildren.assert_not_called()
+            item = next(i for i in items if i["role"] == "checkbox")
+            self.assertEqual(item["scope"], "Order 72")
+            self.assertTrue(exe.execute("click", dict(target="Select"), {}).needs_observation)
+            request = dict(ref=item["ref"], checked=True)
+            self.assertTrue(exe.execute("click", request, {}).handled)
+            self.assertTrue(exe.execute("click", request, {}).needs_observation)
+            _, items = exe.observe_controls(keyword="Order 72")
+            self.assertTrue(exe.execute("click", request, {}).needs_observation)
+            group.Name = "Order 99"
+            current = next(i for i in items if i["role"] == "checkbox")
+            self.assertTrue(exe.execute("click", current, {}).needs_observation)
+            check.GetTogglePattern.return_value.Toggle.assert_called_once()
+            check2.GetTogglePattern.return_value.Toggle.assert_not_called()
+
     def test_native_observation_excludes_password_and_offscreen_controls(self):
         exe = HybridUIExecutor()
         exe.browser.observe = Mock()
@@ -131,7 +128,8 @@ class BackendFallbackTests(unittest.TestCase):
             focus, items = exe.observe_controls(allow_dom=False)
         exe.browser.observe.assert_not_called()
         self.assertIn("查找", focus)
-        self.assertEqual(items, [{"target": "查找", "role": "button", "automation_id": "find"}])
+        self.assertRegex(items[0].pop("ref"), r"^w\d+-1$")
+        self.assertEqual(items, [{"target": "查找", "role": "button", "automation_id": "find", "focused": True}])
 
     def test_missing_optional_backends_are_safe(self):
         # The test runner is normally Linux. This also exercises the no-dependency
@@ -155,7 +153,7 @@ class BackendFallbackTests(unittest.TestCase):
     def test_hybrid_executor_returns_backend_result(self):
         executor = HybridUIExecutor()
         executor.browser = Mock()
-        executor.browser.execute.return_value = UIActionResult(True, "browser-dom", "OK")
+        executor.browser.execute.return_value = UIActionResult(True, "playwright", "OK")
 
         result = executor.execute(
             "click",
@@ -166,7 +164,7 @@ class BackendFallbackTests(unittest.TestCase):
         )
 
         self.assertTrue(result.handled)
-        self.assertEqual(result.backend, "browser-dom")
+        self.assertEqual(result.backend, "playwright")
 
 
 if __name__ == "__main__":

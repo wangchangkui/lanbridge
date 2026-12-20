@@ -3,7 +3,7 @@
 The vision loop still provides a useful coordinate fallback, but this module tries
 to execute actions through a real UI surface first:
 
-* Browser DOM through a Chrome/Edge DevTools Protocol endpoint.
+* Browser DOM through Playwright (dedicated profile or CDP).
 * Windows UI Automation through the optional ``uiautomation`` package.
 * macOS Accessibility through the optional PyObjC Accessibility APIs.
 
@@ -14,27 +14,16 @@ and keyboard injector can execute the action.
 
 from __future__ import annotations
 
-import json
-import os
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from contextlib import contextmanager
-from dataclasses import dataclass
+from control_tree import ControlTree, UIActionResult, retry
+from playwright_bridge import PlaywrightBridge
 from itertools import islice
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Optional, Tuple
 
 from remote_control import monitor_point
-
-
-@dataclass
-class UIActionResult:
-    handled: bool
-    backend: str = ""
-    detail: str = ""
-    needs_observation: bool = False
 
 
 def _text(value: Any) -> str:
@@ -52,7 +41,7 @@ def _safe_control_attr(control: Any, name: str, default: Any = "") -> Any:
 def _semantic_requested(payload: Dict[str, Any]) -> bool:
     return any(
         _text(payload.get(key))
-        for key in ("selector", "target", "name", "role", "automation_id", "test_id")
+        for key in ("ref", "selector", "target", "name", "role", "automation_id", "test_id")
     )
 
 
@@ -63,198 +52,6 @@ def _screen_point(mon: Dict[str, Any], nx: Optional[float], ny: Optional[float])
         return monitor_point(mon, nx, ny)
     except Exception:
         return None
-
-
-class BrowserDomBridge:
-    """Small CDP client used only when Chrome/Edge exposes a debug endpoint.
-
-    Set ``LANBRIDGE_CDP_URL`` to a browser debugging URL such as
-    ``http://127.0.0.1:9222``.  The browser can be started with
-    ``--remote-debugging-port=9222``.  Without the optional websocket-client
-    dependency or an endpoint, this backend stays disabled and UI Automation or
-    coordinate injection takes over.
-    """
-
-    def __init__(self) -> None:
-        self.http_url = os.environ.get("LANBRIDGE_CDP_URL", "http://127.0.0.1:9222").rstrip("/")
-        self._ws = None
-        self._next_probe = 0.0
-        self._msg_id = 0
-
-    def _connect(self) -> bool:
-        if self._ws is not None:
-            return True
-        if time.monotonic() < self._next_probe:
-            return False
-        self._next_probe = time.monotonic() + 2.0
-        try:
-            import websocket  # type: ignore
-
-            req = urllib.request.Request(f"{self.http_url}/json/list", headers={"User-Agent": "LanBridge"})
-            with urllib.request.urlopen(req, timeout=0.45) as response:
-                targets = json.loads(response.read().decode("utf-8"))
-            page = next((item for item in targets if item.get("type") == "page" and item.get("webSocketDebuggerUrl")), None)
-            if not page:
-                return False
-            self._ws = websocket.create_connection(
-                page["webSocketDebuggerUrl"], timeout=0.65, origin=self.http_url
-            )
-            return True
-        except Exception:
-            self._close()
-            return False
-
-    def _close(self) -> None:
-        if self._ws is not None:
-            try:
-                self._ws.close()
-            except Exception:
-                pass
-        self._ws = None
-
-    def _call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-        if not self._connect():
-            return None
-        try:
-            self._msg_id += 1
-            wanted = self._msg_id
-            self._ws.send(json.dumps({"id": wanted, "method": method, "params": params or {}}))
-            deadline = time.monotonic() + 1.0
-            while time.monotonic() < deadline:
-                item = json.loads(self._ws.recv())
-                if item.get("id") == wanted:
-                    return item
-        except Exception:
-            self._close()
-        return None
-
-    def _evaluate(self, expression: str) -> Optional[Any]:
-        reply = self._call(
-            "Runtime.evaluate",
-            {
-                "expression": expression,
-                "returnByValue": True,
-                "awaitPromise": True,
-            },
-        )
-        try:
-            return reply["result"]["result"].get("value") if reply else None
-        except Exception:
-            return None
-
-    def observe(self):
-        """Only collect short actionable labels from the focused page, never input values."""
-        result = self._evaluate("""
-(() => {
-  if (document.visibilityState !== 'visible' || !document.hasFocus()) return {inactive:true};
-  const controls = [];
-  const active = document.activeElement;
-  let focus = active?.type === 'password' ? '密码框' : active?.tagName || '';
-  for (const el of document.querySelectorAll(
-    'button, a, input, textarea, [role=button], [role=textbox], [contenteditable=true]'
-  )) {
-    if (controls.length >= 16) break;
-    if (el.type === 'password' || el.disabled || el.closest('[aria-hidden=true]')) continue;
-    const r = el.getBoundingClientRect();
-    if (!r.width || !r.height || r.bottom < 0 || r.top >= innerHeight ||
-        r.right < 0 || r.left >= innerWidth || getComputedStyle(el).visibility === 'hidden') continue;
-    const label = (el.getAttribute('aria-label') || el.title || el.placeholder ||
-                  (el.matches('button,a,[role=button]') ? el.innerText : '') || '').trim();
-    if (!label || label.length > 40) continue;
-    const item = {target:label};
-    if (el.id && el.id.length < 60) item.selector = '#' + CSS.escape(el.id);
-    if (el === active) focus += ' ' + label;
-    controls.push(item);
-  }
-  return {focus,controls};
-})()
-""")
-        if not isinstance(result, dict):
-            return None
-        if result.get("inactive"):
-            self._close()
-            return None
-        return result.get("focus", ""), result.get("controls", [])
-
-    @staticmethod
-    def _candidate_script(payload: Dict[str, Any], action: str) -> str:
-        # JSON encoding keeps model-provided text and selectors out of JavaScript
-        # string syntax. The script only searches visible, interactive elements.
-        values = {
-            "selector": _text(payload.get("selector")),
-            "target": _text(payload.get("target") or payload.get("name")),
-            "role": _text(payload.get("role")),
-            "action": action,
-            "value": str(payload.get("text") or ""),
-            "clear": bool(payload.get("clear_first", False)),
-        }
-        encoded = json.dumps(values, ensure_ascii=False)
-        return f"""
-(() => {{
-  const q = {encoded};
-  if (document.visibilityState !== 'visible' || !document.hasFocus()) return {{ok:false}};
-  const norm = v => String(v || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-  const visible = el => {{
-    if (!el || !(el instanceof Element)) return false;
-    const r = el.getBoundingClientRect();
-    const s = getComputedStyle(el);
-    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
-  }};
-  let nodes = [];
-  if (q.selector) {{ try {{ nodes = Array.from(document.querySelectorAll(q.selector)); }} catch (_) {{ nodes = []; }} }}
-  if (q.selector && !nodes.length) return {{ok:false}};
-  if (!nodes.length) nodes = Array.from(document.querySelectorAll(
-    'button,a,input,textarea,select,[role],[aria-label],[title],[data-testid],[contenteditable="true"]'
-  ));
-  const target = norm(q.target);
-  const role = norm(q.role);
-  const score = el => {{
-    if (!visible(el)) return -1;
-    const label = norm(el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('data-testid'));
-    const text = norm(el.innerText || el.value || el.getAttribute('placeholder'));
-    const r = norm(el.getAttribute('role') || el.tagName);
-    if (q.selector) return el.matches(q.selector) ? 100 : -1;
-    const roleAliases = {{
-      button: ['button', 'a'], link: ['a'], textbox: ['input', 'textarea', 'select'],
-      checkbox: ['input'], menuitem: ['menuitem', 'li']
-    }};
-    const roleMatch = role && (r === role || (roleAliases[role] || []).includes(r));
-    if (role && !roleMatch) return -1;
-    if (target && (label === target || text === target)) return 90;
-    if (target && (label.includes(target) || text.includes(target))) return 60;
-    return 0;
-  }};
-  nodes = nodes.map(el => [score(el), el]).filter(x => x[0] >= 0).sort((a,b) => b[0]-a[0]);
-  if (!nodes.length || nodes[0][0] <= 0 || (nodes[1] && nodes[1][0] === nodes[0][0])) return {{ok:false}};
-  const el = nodes[0][1];
-  if (q.action === 'type') {{
-    if (!el.isContentEditable && !el.matches('input,textarea')) return {{ok:false}};
-    el.focus();
-    if (q.clear) {{ if ('value' in el) el.value = ''; else el.textContent = ''; }}
-    if ('value' in el) el.value = q.value; else el.textContent = q.value;
-    el.dispatchEvent(new InputEvent('input', {{bubbles:true, inputType:'insertText', data:q.value}}));
-    el.dispatchEvent(new Event('change', {{bubbles:true}}));
-  }} else if (q.action === 'right_click') {{
-    el.dispatchEvent(new MouseEvent('contextmenu', {{bubbles:true, cancelable:true, view:window}}));
-  }} else if (q.action === 'double_click') {{
-    el.dispatchEvent(new MouseEvent('dblclick', {{bubbles:true, cancelable:true, view:window}}));
-  }} else {{ el.click(); }}
-  return {{ok:true, tag:el.tagName, label:el.getAttribute('aria-label') || el.innerText || ''}};
-}})()
-"""
-
-    def execute(self, action: str, payload: Dict[str, Any]) -> UIActionResult:
-        if action not in ("click", "double_click", "right_click", "type") or not _semantic_requested(payload):
-            return UIActionResult(False)
-        result = self._evaluate(self._candidate_script(payload, action))
-        if isinstance(result, dict) and result.get("ok"):
-            return UIActionResult(True, "browser-dom", _text(result.get("label")))
-        return UIActionResult(False)
-
-    def navigate(self, url: str) -> bool:
-        if not url or not self._connect():
-            return False
-        return bool(self._call("Page.navigate", {"url": url}))
 
 
 class WindowsUIAutomationBackend:
@@ -292,6 +89,7 @@ class WindowsUIAutomationBackend:
         finally:
             self._local.disabled = False
             self._local.stop_event = None
+            self._local.tree = self._local.web_root = self._local.group = None
             if guard is not None:
                 guard.Uninitialize()
 
@@ -303,39 +101,77 @@ class WindowsUIAutomationBackend:
         except Exception:
             return False
 
-    def observe(self):
+    def _document(self, root):
+        """Jump past browser chrome using UIA's provider-side document search."""
+        try:
+            from comtypes.automation import VARIANT
+            from uiautomation.uiautomation import _AutomationClient
+            client = _AutomationClient.instance().IUIAutomation
+            kind = client.CreatePropertyCondition(30003, VARIANT(50030))  # DocumentControl
+            visible = client.CreatePropertyCondition(30022, VARIANT(False))  # IsOffscreen
+            doc = root.Element.FindFirst(4, client.CreateAndCondition(kind, visible))  # Descendants
+            return self._uia.Control.CreateControlFromElement(doc) if doc else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _checked(control):
+        try:
+            state = control.GetTogglePattern().ToggleState
+            return "mixed" if state == 2 else bool(state) if state in (0, 1) else None
+        except Exception:
+            return None
+
+    def observe(self, web=False, keyword="", offset=0):
+        tree = self._local.tree = ControlTree("w")
+        self._local.web_root = None
+        self._local.group = None
         if not self.available or getattr(self._local, "disabled", False):
             return "", []
         root = self._uia.GetForegroundControl()
+        if web:
+            self._local.web_root = self._document(root)
+            root = self._local.web_root or root
         focused = self._uia.GetFocusedControl()
         focus = _text(_safe_control_attr(focused, "ControlTypeName"))
         if _safe_control_attr(focused, "IsPassword", False):
             focus = "密码框"
-        roles = {"ButtonControl": "button", "EditControl": "textbox",
-                 "HyperlinkControl": "link", "MenuItemControl": "menuitem",
-                 "CheckBoxControl": "checkbox"}
-        controls = []
-        deadline = time.monotonic() + 0.18
-        for control in islice(self._walk(root), 140):
-            if time.monotonic() >= deadline or len(controls) >= 16:
+        roles = {"ButtonControl": "button", "EditControl": "textbox", "ComboBoxControl": "combobox",
+                 "HyperlinkControl": "link", "MenuItemControl": "menuitem", "ListItemControl": "listitem",
+                 "CheckBoxControl": "checkbox", "RadioButtonControl": "radio", "TabItemControl": "tab",
+                 "TreeItemControl": "treeitem", "DataItemControl": "row", "SplitButtonControl": "button"}
+        deadline = time.monotonic() + (0.85 if keyword or offset else 0.42)
+        stop = getattr(self._local, "stop_event", None)
+        for control in islice(self._walk(root), 900):
+            if time.monotonic() >= deadline or (stop and stop.is_set()):
                 break
             role = roles.get(_safe_control_attr(control, "ControlTypeName"))
             if not role or _safe_control_attr(control, "IsPassword", False) or _safe_control_attr(control, "IsOffscreen", False):
                 continue
             name = _text(_safe_control_attr(control, "Name"))
             locator = _text(_safe_control_attr(control, "AutomationId"))
-            if not name and not locator:
+            group = self._local.group
+            scope = _text(_safe_control_attr(group, "Name")) if group is not None else ""
+            if not (name or locator or scope):
                 continue
             item = {"role": role}
-            if name and len(name) <= 40:
-                item["target"] = name
+            if name:
+                item["target"] = name[:72]
             if locator and len(locator) <= 60:
                 item["automation_id"] = locator
-            if len(item) > 1:
-                controls.append(item)
-                if _safe_control_attr(control, "HasKeyboardFocus", False):
-                    focus = f"{role} {item.get('target') or item.get('automation_id')}"
-        return focus, controls
+            if scope and scope != name:
+                item["scope"] = scope[:72]
+            if _safe_control_attr(control, "IsEnabled", True) is False:
+                item["disabled"] = True
+            if role == "checkbox":
+                checked = self._checked(control)
+                if checked is not None:
+                    item["checked"] = checked
+            if _safe_control_attr(control, "HasKeyboardFocus", False):
+                item["focused"] = True
+                focus = f"{role} {name[:48] or locator}"
+            tree.add(item, (control, name, group, scope))
+        return focus, tree.visible(keyword, offset)
 
     @staticmethod
     def _matches(control: Any, payload: Dict[str, Any]) -> bool:
@@ -364,16 +200,21 @@ class WindowsUIAutomationBackend:
         haystack = " ".join(control_name.lower().split())
         return haystack == needle or needle in haystack
 
-    def _walk(self, root: Any, depth: int = 0, limit: int = 500) -> Iterable[Any]:
-        if root is None or depth > 8 or limit <= 0:
+    def _walk(self, root: Any, depth: int = 0, limit: int = 900, group=None) -> Iterable[Any]:
+        if root is None or depth > 24 or limit <= 0:
             return
+        self._local.group = group
         yield root
+        if _safe_control_attr(root, "ControlTypeName") in (
+            "DataItemControl", "ListItemControl", "TreeItemControl", "GroupControl", "ToolBarControl"
+        ) and _text(_safe_control_attr(root, "Name")):
+            group = root
         try:
             children = root.GetChildren() or []
         except Exception:
             children = []
         for child in children[:limit]:
-            yield from self._walk(child, depth + 1, limit - 1)
+            yield from self._walk(child, depth + 1, limit - 1, group)
 
     def _find(self, payload: Dict[str, Any], point: Optional[Tuple[float, float]]) -> Any:
         if not self.available:
@@ -383,7 +224,7 @@ class WindowsUIAutomationBackend:
             if not any(_text(payload.get(k)) for k in ("name", "target", "automation_id", "test_id")):
                 return None
             try:
-                root = uia.GetForegroundControl()
+                root = getattr(self._local, "web_root", None) or uia.GetForegroundControl()
             except Exception:
                 root = None
             match = None
@@ -442,11 +283,40 @@ class WindowsUIAutomationBackend:
             return UIActionResult(False)
         if getattr(self._local, "disabled", False):
             return UIActionResult(False, detail="UI Automation 初始化失败")
-        control = self._find(payload, _screen_point(mon, nx, ny))
+        tree = getattr(self._local, "tree", None)
+        entry, error = tree.resolve(payload) if tree else (None, "")
+        if error:
+            return retry(error)
+        if payload.get("ref") and not entry:
+            return retry("Windows 控件编号已失效")
+        item = None
+        if entry:
+            item, (control, name, group, scope) = entry
+            if (item.get("disabled") or _safe_control_attr(control, "IsEnabled", False) is False
+                    or _safe_control_attr(control, "IsOffscreen", True)
+                    or _safe_control_attr(control, "IsPassword", True)
+                    or (item.get("automation_id") and _text(_safe_control_attr(control, "AutomationId")) != item["automation_id"])
+                    or _text(_safe_control_attr(control, "Name")) != name
+                    or (group is not None and _text(_safe_control_attr(group, "Name")) != scope)
+                    or ("checked" in item and self._checked(control) != item["checked"])):
+                return retry("Windows 控件或所属行已变化，未执行旧动作")
+            if action == "type" and item["role"] not in ("textbox", "combobox"):
+                return retry("目标不是可编辑控件")
+        else:
+            if tree and _semantic_requested(payload):
+                return retry("控件树中未找到唯一目标，请重新查找或根据新截图定位")
+            control = self._find(payload, _screen_point(mon, nx, ny))
         stop_event = getattr(self._local, "stop_event", None)
         if control is None or (stop_event is not None and stop_event.is_set()):
             return UIActionResult(False)
-        fn = self._method(control, action)
+        checkbox = action == "click" and item and "checked" in item
+        if action == "click" and "checked" in payload and (not checkbox or not isinstance(payload["checked"], bool)):
+            return retry("请先查找具有可核对勾选状态的控件")
+        if checkbox and payload.get("checked") is item["checked"]:
+            return UIActionResult(True, "windows-uia", "选择状态已符合要求")
+        if checkbox and item["checked"] == "mixed" and payload.get("checked") is False:
+            return retry("列表处于部分选中状态，请逐项核对取消范围")
+        fn = control.GetTogglePattern().Toggle if checkbox else self._method(control, action)
         if not fn:
             return UIActionResult(False)
         label = _text(_safe_control_attr(control, "Name"))
@@ -464,6 +334,11 @@ class WindowsUIAutomationBackend:
             return UIActionResult(False, "windows-uia", "控件响应中断，正在核对画面", needs_observation=True)
         if ok is False:
             return UIActionResult(False)
+        if checkbox:
+            actual = self._checked(control)
+            if actual != (item["checked"] is not True):
+                return retry("Windows 控件选择状态未确认，请先核对结果")
+            label += " · 已选中" if actual else " · 已取消选择"
         return UIActionResult(True, "windows-uia", label)
 
 
@@ -601,25 +476,25 @@ class HybridUIExecutor:
     """Try semantic backends in order, returning false for coordinate fallback."""
 
     def __init__(self) -> None:
-        self.browser = BrowserDomBridge()
+        self.browser = PlaywrightBridge()
         self.windows = WindowsUIAutomationBackend()
         self.macos = MacAccessibilityBackend()
 
-    def observe_controls(self, *, allow_dom=True):
+    def observe_controls(self, *, allow_dom=True, keyword="", offset=0):
+        self.browser.active = False
         if allow_dom:
-            try:
-                page = self.browser.observe()
-                if page is not None:
-                    return page
-            except Exception:
-                pass
+            page = self.browser.observe(keyword, offset)
+            if page is not None:
+                return page
         try:
             if sys.platform == "win32":
-                return self.windows.observe()
+                return self.windows.observe(web=allow_dom, keyword=keyword, offset=offset)
             if sys.platform == "darwin":
-                return self.macos.observe()
+                focus, controls = self.macos.observe()
+                return focus, [item for item in controls if keyword.casefold() in
+                               " ".join(item.values()).casefold()][offset:offset + 40]
         except Exception:
-            pass  # A partial or unavailable tree must not break screenshot observation.
+            pass  # An unavailable tree must not break screenshot observation.
         return "", []
 
     def execute(
@@ -632,31 +507,25 @@ class HybridUIExecutor:
         *,
         allow_dom: bool = True,
     ) -> UIActionResult:
-        # DOM gets the first opportunity whenever the model supplied a semantic
-        # target. Coordinate-only browser actions intentionally fall through.
+        ref = _text(payload.get("ref"))
+        if action == "click" and payload.get("button") == "right":
+            action = "right_click"
+        if allow_dom and self.browser.active and _semantic_requested(payload):
+            return self.browser.execute(action, payload)
+        if ref and (sys.platform != "win32" or not ref.startswith("w")):
+            return retry("控件所属页面已变化，请重新观察")
         try:
-            result = self.browser.execute(action, payload) if allow_dom else UIActionResult(False)
+            if sys.platform == "win32":
+                result = self.windows.execute(action, payload, mon, nx, ny)
+            elif sys.platform == "darwin":
+                result = self.macos.execute(action, payload, mon, nx, ny)
+            else:
+                result = UIActionResult(False)
         except Exception:
-            # DOM/CDP providers are optional. A stale page or closed debugging
-            # socket must fall through to the next backend.
-            result = UIActionResult(False, detail="网页 DOM 不可用，已回退")
-        if result.handled:
-            return result
-        if sys.platform == "win32":
-            try:
-                return self.windows.execute(action, payload, mon, nx, ny)
-            except Exception:
-                # UIA providers occasionally raise COM errors such as
-                # "事件无法调用任何订户" while a window is rebuilding. The
-                # caller will now use screenshot-coordinate injection instead.
-                return UIActionResult(False, detail="Windows UI Automation 异常，已回退坐标")
-        if sys.platform == "darwin":
-            try:
-                return self.macos.execute(action, payload, mon, nx, ny)
-            except Exception:
-                return UIActionResult(False, detail="macOS Accessibility 异常，已回退坐标")
-        return UIActionResult(False)
+            result = UIActionResult(False, detail="原生控件不可用")
+        if ref and not (result.handled or result.needs_observation):
+            return retry("当前控件不可操作，请核对最新控件树")
+        return result
 
     def navigate(self, url: str) -> bool:
         return self.browser.navigate(url)
-

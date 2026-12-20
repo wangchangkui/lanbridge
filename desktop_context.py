@@ -84,7 +84,8 @@ class Desktop:
     def native(self):
         return bool(self.front and self.front.key and self.front.key not in (
             "chrome", "msedge", "chromium", "firefox", "brave", "opera", "vivaldi",
-            "safari", "arc", "browser", "google chrome canary",
+            "safari", "arc", "browser", "google chrome canary", "microsoft-edge", "google-chrome",
+            "chrome-headless-shell", "chromium-browser",
         ))
 
     def matches(self, name):
@@ -241,7 +242,7 @@ def read_desktop():
         return Desktop()
 
 
-def observe_desktop(executor, instruction, mon, local=False):
+def observe_desktop(executor, instruction, mon, local=False, keyword="", offset=0):
     desktop = read_desktop()
     # Keep background document names, chat titles and unrelated app lists private.
     visible_keys = {w.key for w in desktop.background if not w.hidden}
@@ -253,7 +254,11 @@ def observe_desktop(executor, instruction, mon, local=False):
         desktop.background = [w for w in desktop.background if w.mentioned(instruction)]
     desktop.background = desktop.background[:16]
     if desktop.front and desktop.front.on_monitor(mon):
-        desktop.focus, desktop.controls = executor.observe_controls(allow_dom=not desktop.native)
+        desktop.focus, desktop.controls = executor.observe_controls(
+            allow_dom=not desktop.native, keyword=keyword, offset=offset)
+    elif desktop.front is None and sys.platform.startswith("linux"):
+        # xdotool may be unavailable. Playwright still checks the focused document.
+        desktop.focus, desktop.controls = executor.observe_controls(keyword=keyword, offset=offset)
     return desktop
 
 

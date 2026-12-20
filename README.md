@@ -175,19 +175,17 @@ flowchart LR
 
 程序在当前任务内保留操作记录，区分预期结果、窗口与控件变化、模型观察和失败原因。每一步会优先提供关键发现及最近进展。长任务中的记录可通过 `recall` 按起始步骤 `from_step` 或关键词 `keyword` 查回，每次最多 8 条。任务结束后不会把这些上下文带入下一项任务。模型的读数仍可能出错。
 
-截图、应用名、前台控件的简短标签和任务上下文会发送给你选择的模型。截图和模型提取的内容可能包含私人信息。程序不会把任务记录和截图写入文件，也不会主动读取输入框的值或把后台窗口标题发给模型。本机或局域网模型最多收到 16 个后台窗口的应用信息。其他模型默认只收到与目标有关的后台应用，明确要求查看后台时例外。模型能否进行推理由模型服务决定。
+截图、应用名、前台控件的简短标签和任务上下文会发送给你选择的模型。截图和模型提取的内容可能包含私人信息。程序不会把任务记录和截图写入文件，也不会把输入框的值作为控件标签采集或把后台窗口标题发给模型。Playwright 在本机核对刚写入的文本是否一致。本机或局域网模型最多收到 16 个后台窗口的应用信息。其他模型默认只收到与目标有关的后台应用，明确要求查看后台时例外。模型能否进行推理由模型服务决定。
 
-AI 操控会优先执行模型返回的语义定位字段。网页在检测到 Chrome / Edge DevTools 端点时使用 DOM，Windows 使用 UI Automation，macOS 使用 Accessibility API。语义控件不可用时，系统会回退到截图坐标和原生鼠标键盘注入。
+### 网页与桌面控件
 
-网页 DOM 后端是可选能力。启动 Chrome 或 Edge 时加入 `--remote-debugging-port=9222`，或设置 `LANBRIDGE_CDP_URL` 指向已有的 CDP 地址。没有调试端点时，Windows 网页仍会尝试通过 UI Automation 访问可见控件，最后才使用坐标。
+在手机端「远程桌面 → AI」中点「打开 AI 浏览器」，在电脑上新开的窗口访问目标网站，再输入任务。首次使用需要在该窗口登录，之后沿用数据目录下的独立 `ai-browser` 资料。程序不会复制日常浏览器的登录信息。退出服务前请保存网页上的工作。
 
-模型可以返回这些语义字段：
+发布包包含 [Playwright](https://playwright.dev/python/docs/api/class-browsertype) 及驱动，复用本机 Edge、Chrome 或 Chromium，无需另装 Node.js 或下载浏览器包。面板会显示驱动、浏览器检测和连接状态。默认使用本地管道启动独立浏览器。已有调试会话可通过本机 `127.0.0.1:9222` 或环境变量 `LANBRIDGE_CDP_URL` 接入，请勿将调试端口暴露到网络。
 
-```json
-{"action":"click","target":"提交","role":"button"}
-```
+程序先检查前台窗口和网页焦点。已连接的网页通过 Playwright 读取可见 DOM，支持表单、列表、表格、内嵌页面和开放的 Shadow DOM。Windows 普通窗口用 UI Automation。浏览器没有接入 Playwright 时，Windows 会优先查找网页文档区域，减少把地址栏当成站内搜索框的情况。macOS 原生窗口使用 Accessibility API，需要辅助功能授权。自绘界面、画布等没有可用控件时，模型仍可根据最新截图使用坐标。
 
-`target`、`role`、`name`、`selector` 和 `automation_id` 用于语义定位。`x`、`y` 只作为找不到控件时的视觉回退坐标。
+控件编号和网页文档优先的思路参考 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP)，无需运行单独的 MCP 服务。网页与 Windows 的控件带有本轮有效的 `ref`，同名控件可按 `scope` 区分所属行或分组。模型可用 `{"action":"find_control","keyword":"库存","offset":0}` 搜索当前可见控件，每次最多返回 40 项。用 `{"action":"click","ref":"p9-3","checked":true}` 选中指定复选框并核对结果。编号失效、匹配不唯一或点击结果不明时，程序会重新观察，不会按旧坐标补点。编号随观察刷新，示例编号不可复用。
 
 坐标以选定显示器的完整截图为基准。模型可用 `coord_mode` 指定 `norm_1000`（0 到 1000）、`norm_1`（0 到 1）或 `pixel`（截图像素）。针对 Qwen，16∶9 画面沿用此前已测试的 960∶544 宽高比，保留整屏范围，手机视频分辨率不受影响。超出截图的点会被拦截并重新定位。
 
@@ -278,6 +276,8 @@ lanbridge/
 ├── updater.py             # 国内免翻墙双通道查更新、多镜像测速下载、SHA-256 校验与三端原地覆盖更新引擎
 ├── version.py             # 全局版本号标识（构建 Release 时自动对齐 Git 标签）
 ├── remote_control.py      # 远程桌面 PIN/HMAC 鉴权、Rust WebRTC 守护桥接与跨平台脏矩形兼容流
+├── control_tree.py        # 控件编号、查找与分组校验
+├── playwright_bridge.py   # Playwright 网页观察与操作
 ├── ui_automation.py       # 浏览器 DOM / Windows UIA / macOS Accessibility 混合语义执行器
 ├── tests/                 # Computer Use 混合执行器基础测试
 ├── rust-rtc/              # 原生 Rust 60 FPS WebRTC 内核 (DXGI + D3D11 NV12 + MF H.264 + UDP Mux)

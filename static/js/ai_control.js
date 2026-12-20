@@ -80,6 +80,7 @@
     dom.aiPromptInput = qs("aiPromptInput");
     dom.aiRunBtn = qs("aiRunBtn");
     dom.aiBackendStatus = qs("aiBackendStatus");
+    dom.aiOpenBrowser = qs("aiOpenBrowser");
     dom.aiOperationLog = qs("aiOperationLog");
     dom.aiOperationLogList = qs("aiOperationLogList");
     dom.aiOperationLogCount = qs("aiOperationLogCount");
@@ -116,21 +117,38 @@
     try {
       const data = await aiFetchJson("/api/ai/capabilities");
       const c = data.capabilities || {};
-      const names = [];
-      if (c.desktop_context && c.desktop_context.active) names.push("前后台窗口识别");
-      if (c.browser_dom && c.browser_dom.connected) names.push("网页 DOM");
-      if (c.windows_uia && c.windows_uia.active) names.push("Windows UI Automation");
-      if (c.macos_accessibility && c.macos_accessibility.active) names.push("macOS Accessibility");
-      if (names.length) {
-        dom.aiBackendStatus.textContent = `已启用 ${names.join(" · ")} · 坐标回退`;
-        dom.aiBackendStatus.classList.add("is-ready");
-      } else {
-        dom.aiBackendStatus.textContent = "未检测到语义后端 · 将使用截图坐标回退";
-        dom.aiBackendStatus.classList.remove("is-ready");
+      const pw = c.playwright || {};
+      const status = !pw.driver ? "Playwright 驱动不可用" : pw.connected ? "Playwright 已连接"
+        : pw.browser ? "Playwright 就绪" : "未检测到 Edge / Chrome / Chromium";
+      const native = c.windows_uia?.active ? "Windows UIA" :
+        c.macos_accessibility?.active ? "macOS 辅助功能" : "坐标回退";
+      dom.aiBackendStatus.textContent = [status, native].join(" · ");
+      dom.aiBackendStatus.classList.toggle("is-ready", Boolean(pw.connected || c.windows_uia?.active || c.macos_accessibility?.active));
+      if (dom.aiOpenBrowser) {
+        dom.aiOpenBrowser.hidden = !pw.driver || !(pw.browser || pw.connected);
+        dom.aiOpenBrowser.textContent = pw.connected ? "切到 AI 浏览器" : "打开 AI 浏览器";
       }
     } catch (_) {
+      if (dom.aiOpenBrowser) dom.aiOpenBrowser.hidden = true;
       dom.aiBackendStatus.textContent = "后端检测失败 · 仍可使用截图坐标回退";
       dom.aiBackendStatus.classList.remove("is-ready");
+    }
+  }
+
+  async function openAiBrowser() {
+    dom.aiOpenBrowser.disabled = true;
+    try {
+      await aiFetchJson("/api/ai/browser/open", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ open: true }),
+      });
+      toast("请在打开的窗口访问目标网页。独立浏览器首次使用需要登录。");
+    } catch (err) {
+      toast(err.message || "浏览器启动失败");
+    } finally {
+      await refreshAiCapabilities();
+      dom.aiOpenBrowser.disabled = false;
     }
   }
 
@@ -837,6 +855,7 @@
   // ==================== Event Wiring ====================
 
   function bindEvents() {
+    if (dom.aiOpenBrowser) dom.aiOpenBrowser.addEventListener("click", openAiBrowser);
     if (dom.ctrlModeManualBtn) {
       dom.ctrlModeManualBtn.addEventListener("click", () => setControlMode(false));
     }

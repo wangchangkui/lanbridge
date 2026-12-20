@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>LanBridge · 局域网剪贴板、传文件与 AI 远程桌面</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=32">
+  <link rel="stylesheet" href="/static/css/style.css?v=33">
 </head>
 <body>
   <!-- Top Utility Bar -->
@@ -506,7 +506,10 @@
 
           <button id="aiRunBtn" type="button" class="rk-send-btn primary ai-run-btn" aria-label="执行 AI 指令">执行</button>
         </div>
-        <div id="aiBackendStatus" class="ai-backend-status" role="status" aria-live="polite">正在检测电脑操控后端...</div>
+        <div class="ai-backend-row">
+          <span id="aiBackendStatus" class="ai-backend-status" role="status" aria-live="polite">正在检测操控能力…</span>
+          <button id="aiOpenBrowser" type="button" class="ai-browser-btn" hidden>打开 AI 浏览器</button>
+        </div>
         <section id="aiOperationLog" class="ai-operation-log" aria-label="当前 AI 操作记录">
           <button id="aiOperationLogToggle" type="button" class="ai-operation-log-head" aria-expanded="true" aria-controls="aiOperationLogList">
             <span class="ai-operation-log-dot" aria-hidden="true"></span>
@@ -651,6 +654,6 @@
   <script src="/static/js/qrcode.js?v=29"></script>
   <script src="/static/js/app.js?v=30"></script>
   <script src="/static/js/remote.js?v=30"></script>
-  <script src="/static/js/ai_control.js?v=32"></script>
+  <script src="/static/js/ai_control.js?v=33"></script>
 </body>
 </html>

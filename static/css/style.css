@@ -2582,10 +2582,33 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
   color: #FFFFFF !important;
 }
 
-.ai-backend-status {
+.ai-backend-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
   width: 100%;
   max-width: 860px;
-  margin: 5px auto 0;
+  margin: 3px auto 0;
+  min-height: 32px;
+}
+
+.ai-browser-btn {
+  flex: none;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid #38BDF855;
+  border-radius: 9px;
+  background: #0EA5E91A;
+  color: #BAE6FD;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ai-browser-btn:disabled { opacity: .55; }
+
+.ai-backend-status {
+  min-width: 0;
   color: #94A3B8;
   font-size: 11px;
   text-align: center;
@@ -2710,7 +2733,8 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
 @media (max-height: 500px) {
   .ai-operation-log-list { height: 54px; height: clamp(40px, 14dvh, 64px); }
   .ai-operation-log-head { min-height: 34px; }
-  .ai-backend-status { display: none; }
+  .ai-backend-row { min-height: 26px; margin-top: 0; }
+  .ai-browser-btn { min-height: 26px; }
   .ai-confirm-card {
     bottom: 4px;
     max-height: calc(100% - 8px);

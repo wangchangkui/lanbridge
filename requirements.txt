@@ -7,5 +7,5 @@ pyobjc-framework-Cocoa>=10.0; sys_platform == "darwin"
 pyobjc-framework-Quartz>=10.0; sys_platform == "darwin"
 # Optional semantic computer-use backends.  The agent falls back gracefully if
 # these are unavailable, but installing them enables DOM/UIA/Accessibility paths.
-websocket-client>=1.8.0
+playwright>=1.60,<2
 uiautomation>=2.0.20; sys_platform == "win32"

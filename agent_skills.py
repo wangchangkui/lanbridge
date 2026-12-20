@@ -5,6 +5,8 @@ import json
 import re
 from collections import deque
 
+from control_tree import comparable_controls
+
 CLICK_ACTIONS = ("click", "left_click", "double_click", "right_click")
 
 
@@ -17,7 +19,7 @@ def observation_prompt(desktop, mon, previous, unchanged):
             changes.append("前台已切换")
         if previous.focus != desktop.focus:
             changes.append("焦点已变化")
-        if previous.controls != desktop.controls:
+        if comparable_controls(previous.controls) != comparable_controls(desktop.controls):
             changes.append("控件列表已变化")
         changes.append("画面近似不变" if unchanged else "画面有变化")
     data = json.dumps(desktop.describe(mon), ensure_ascii=False, separators=(",", ":"))
@@ -35,6 +37,8 @@ class ClickHistory:
     def repeated(self, desktop, image_hash, nx, ny, payload):
         front = desktop.front and desktop.front.identity
         target = payload.get("automation_id") or payload.get("target") or payload.get("name")
+        if target:
+            target = (target, payload.get("scope"), payload.get("role"), payload.get("checked"))
         matches = 0
         for window, focus, previous, x, y, name in self.recent:
             if window != front or focus != desktop.focus or bin(previous ^ image_hash).count("1") > 5:
@@ -87,6 +91,9 @@ class TaskSkills:
         mod = "Cmd" if os_name == "macOS" else "Ctrl"
         parts = ["【桌面操作】先核对应用、窗口、当前内容和焦点，跳过已完成环节。"
                  "窗口切换后重新观察。优先使用已列控件和可靠快捷键。不要猜测控件位置。"]
+        if desktop.controls:
+            parts.append("先按行名、角色和状态找到准确控件，优先用当前 ref。列表多选应逐项核实或用列表自身的全选框，"
+                         "不要假定 Ctrl+A 选中列表。删除前核对选择范围，目标不明就停止。")
         if self.plan:
             parts.append("任务检查点：" + json.dumps(self.plan, ensure_ascii=False))
         if self.expected:
@@ -109,6 +116,18 @@ class TaskSkills:
             elif self.draft:
                 parts.append("已尝试输入草稿。核对收件人、内容和焦点，勿重复输入。")
         return "\n".join(parts)
+
+    @staticmethod
+    def deletion(action, payload):
+        if action in ("hotkey", "key", "keypress"):
+            keys = payload.get("keys") or payload.get("key")
+            if re.search(r"\b(delete|del)\b", str(keys), re.I):
+                return "删除快捷键"
+        if action in ("click", "left_click", "double_click") and payload.get("button") != "right":
+            label = payload.get("target") or payload.get("name") or payload.get("automation_id") or payload.get("thought")
+            if re.search(r"删除|彻底清空|移至垃圾|移到回收站|\b(delete|trash|remove)\b", str(label), re.I):
+                return str(label)[:48]
+        return ""
 
     def submitting(self, action, payload, focus):
         if action in CLICK_ACTIONS:

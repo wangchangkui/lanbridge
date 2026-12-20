@@ -60,6 +60,43 @@ class AgentTaskTests(unittest.TestCase):
         self.assertNotIn("/ 15", self.model.call_args.args[2])
         self.assertEqual(task["steps_log"][-1]["kind"], "completed")
 
+    def test_control_search_returns_current_ref_and_never_replays_old_coordinates(self):
+        front = Window(12, 4, "Inventory.exe")
+        item = dict(ref="w7-33", role="checkbox", scope="Order 72", target="Select")
+        self.observe_desktop.side_effect = [Desktop(front), Desktop(front, controls=[item]),
+                                            Desktop(front), Desktop(front)]
+        execute = self.manager.ui_executor.execute = Mock(return_value=UIActionResult(True, "windows-uia"))
+        task = self.run_task([
+            {"action": "find_control", "keyword": "Order 72", "offset": 40},
+            {"action": "click", "ref": "w7-33", "checked": True, "x": 75, "y": 90},
+            {"action": "click", "ref": "w7-33", "x": 75, "y": 90},
+            {"action": "done"},
+        ])
+        self.assertEqual(task["state"], "completed")
+        query = self.observe_desktop.call_args_list[1].kwargs
+        self.assertEqual((query["keyword"], query["offset"]), ("Order 72", 40))
+        execute.assert_called_once()
+        self.assertEqual(execute.call_args.args[1]["scope"], "Order 72")
+        self.assertEqual(execute.call_args.args[3:5], (None, None))
+        self.remote.injector.inject_mouse.assert_not_called()
+
+    def test_destructive_control_by_ref_requires_approval(self):
+        self.observe_desktop.return_value = Desktop(Window(7, 2, "Inventory.exe"),
+            controls=[dict(ref="w1-3", target="删除", role="button")])
+        self.manager._confirm_action = Mock(return_value=False)
+        self.manager.ui_executor.execute = Mock()
+        self.run_task([{"action": "click", "ref": "w1-3", "x": 100, "y": 100}])
+        self.manager._confirm_action.assert_called_once()
+        self.assertIn("删除", self.manager._confirm_action.call_args.args[1])
+        self.manager.ui_executor.execute.assert_not_called()
+        self.remote.injector.inject_mouse.assert_not_called()
+
+    def test_navigation_rejects_local_file_schemes(self):
+        with patch("ai_agent.webbrowser.open") as launch:
+            task = self.run_task([{"action": "open_url", "url": "file:///sample.txt"}])
+        self.assertEqual(task["state"], "error")
+        launch.assert_not_called()
+
     def test_findings_earlier_actions_and_failures_survive_23_steps(self):
         task = self.run_task([
             {"action": "open_app", "app": "Inventory", "expected": "显示库存清单"},

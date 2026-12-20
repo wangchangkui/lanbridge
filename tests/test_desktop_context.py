@@ -26,8 +26,10 @@ class DesktopContextTests(unittest.TestCase):
         visible = Window(123, 99, "Desk.exe", minimized=True)
         hidden = Window(124, 99, "Desk.exe", hidden=True)
         others = [Window(i, i, f"OtherApp{i}") for i in range(1, 30)]
+        executor = Mock()
+        executor.observe_controls.return_value = ("", [])
         with patch("desktop_context.read_desktop", return_value=Desktop(background=others + [hidden, visible])):
-            desktop = observe_desktop(Mock(), "打开 Desk", self.mon, local=True)
+            desktop = observe_desktop(executor, "打开 Desk", self.mon, local=True)
         self.assertEqual(len(desktop.background), 16)
         self.assertEqual(desktop.resolve("1"), visible)
         self.assertNotIn(hidden, desktop.background)
