@@ -255,7 +255,7 @@ def observe_desktop(executor, instruction, mon, local=False, keyword="", offset=
     desktop.background = desktop.background[:16]
     if desktop.front and desktop.front.on_monitor(mon):
         desktop.focus, desktop.controls = executor.observe_controls(
-            allow_dom=not desktop.native, keyword=keyword, offset=offset)
+            allow_dom=not desktop.native, keyword=keyword, offset=offset, mon=mon)
     elif desktop.front is None and sys.platform.startswith("linux"):
         # xdotool may be unavailable. Playwright still checks the focused document.
         desktop.focus, desktop.controls = executor.observe_controls(keyword=keyword, offset=offset)

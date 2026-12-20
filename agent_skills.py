@@ -124,7 +124,9 @@ class TaskSkills:
             if re.search(r"\b(delete|del)\b", str(keys), re.I):
                 return "删除快捷键"
         if action in ("click", "left_click", "double_click") and payload.get("button") != "right":
-            label = payload.get("target") or payload.get("name") or payload.get("automation_id") or payload.get("thought")
+            label = payload.get("target") or payload.get("name") or payload.get("automation_id")
+            if not label:
+                label = " ".join(str(payload.get(k) or "") for k in ("aim", "thought")).strip()
             if re.search(r"删除|彻底清空|移至垃圾|移到回收站|\b(delete|trash|remove)\b", str(label), re.I):
                 return str(label)[:48]
         return ""

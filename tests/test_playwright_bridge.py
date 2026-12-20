@@ -153,4 +153,4 @@ class RoutingTests(unittest.TestCase):
         with patch("playwright_bridge.sync_playwright", None), patch("ui_automation.sys.platform", "win32"):
             self.assertFalse(executor.browser.capabilities()["driver"])
             self.assertEqual(executor.observe_controls(keyword="Test"), ("button", []))
-            executor.windows.observe.assert_called_once_with(web=True, keyword="Test", offset=0)
+            executor.windows.observe.assert_called_once_with(web=True, keyword="Test", offset=0, mon=None)

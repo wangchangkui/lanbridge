@@ -123,7 +123,7 @@ class AgentTaskTests(unittest.TestCase):
         self.assertEqual(task["state"], "completed")
         self.assertEqual(capture.call_count, 3)
         sizes = [Image.open(io.BytesIO(c.args[3])).size for c in self.model.call_args_list]
-        self.assertEqual(sizes, [(1920, 1088), (1280, 800), (1920, 1088), (1920, 1088)])
+        self.assertEqual(sizes, [(1920, 1080), (1280, 800), (1920, 1080), (1920, 1080)])
         self.assertIn("42.50", self.model.call_args.args[2])
         self.assertFalse(any("42.50" in e["action"] for e in task["steps_log"]))
         self.assertIn("已查回", task["steps_log"][1]["action"])
@@ -153,7 +153,7 @@ class AgentTaskTests(unittest.TestCase):
         self.assertEqual(capture.call_count, 2)
         self.remote.injector.inject_combo.assert_called_once_with(["tab"])
         sizes = [Image.open(io.BytesIO(c.args[3])).size for c in self.model.call_args_list]
-        self.assertEqual(sizes, [(1920, 1088), (960, 544), (960, 544)])
+        self.assertEqual(sizes, [(1920, 1080), (960, 540), (960, 540)])
 
     def test_limit_is_not_completion(self):
         with patch("ai_agent.AI_HARD_STEP_LIMIT", 3):
@@ -471,6 +471,63 @@ class AgentTaskTests(unittest.TestCase):
         self.assertIn("error", invalid)
         self.assertNotIn("points", invalid)
         json.dumps(task, allow_nan=False)
+
+    def test_unlabelled_coordinates_are_visually_checked_before_dispatch(self):
+        mon = dict(id=0, x=0, y=0, w=2560, h=1440)
+        image = Image.new("RGB", (2560, 1440))
+        self.uia.ControlFromPoint.return_value = None
+        self.remote.injector.physical_cursor.return_value = (545, 245)
+        with patch("ai_agent.list_host_monitors", return_value=[mon]), \
+                patch("ai_agent.capture_monitor_pil", return_value=image):
+            task = self.run_task([
+                dict(action="click", aim="列表顶部复选框", x=545, y=213),
+                dict(found=True, x=500, y=813),
+                dict(action="done"),
+            ])
+        self.assertEqual(task["state"], "completed")
+        self.assertEqual(len(task["model_log"]), 2)
+        self.assertEqual(task["model_log"][0]["points"][0]["pixel"], (1395, 306))
+        self.assertIn("按截图像素定位", task["steps_log"][0]["action"])
+        self.assertIn("实测 (545, 245)", task["steps_log"][1]["action"])
+        click = self.remote.injector.inject_mouse.call_args.args[1]
+        self.assertEqual((int(click["x"] * 2560), int(click["y"] * 1440)), (545, 245))
+
+    def test_unverified_target_and_changed_region_cannot_dispatch(self):
+        with patch("ai_agent.capture_monitor_pil", side_effect=[
+            Image.new("RGB", (100, 100)), Image.new("RGB", (100, 100)),
+            Image.new("RGB", (100, 100), "white"), Image.new("RGB", (100, 100)),
+        ]):
+            task = self.run_task([
+                dict(action="click", aim="标签", x=500, y=500), dict(found=False),
+                dict(action="click", aim="标签", x=500, y=500), dict(found=True, x=500, y=500),
+                dict(action="fail"),
+            ])
+        self.assertIn("未能确认", task["steps_log"][0]["action"])
+        self.assertIn("区域已变化", task["steps_log"][1]["action"])
+        self.remote.injector.inject_mouse.assert_not_called()
+        self.uia.ControlFromPoint.assert_not_called()
+
+    def test_physical_cursor_drift_blocks_button_down(self):
+        self.uia.ControlFromPoint.return_value = None
+        self.remote.injector.physical_cursor.return_value = (70, 80)
+        task = self.run_task([dict(action="click", x=500, y=500), dict(action="fail")])
+        self.assertIn("鼠标未到达", task["steps_log"][0]["action"])
+        self.remote.injector.inject_mouse.assert_called_once()
+        self.assertEqual(self.remote.injector.inject_mouse.call_args.args[1]["a"], "move")
+
+    def test_role_lookup_does_not_lose_unnamed_checkboxes(self):
+        self.run_task([dict(action="find_control", role="checkbox", keyword="全选"), dict(action="done")])
+        self.assertEqual(self.observe_desktop.call_args.kwargs["keyword"], "checkbox")
+
+    def test_profile_saves_coordinate_preference(self):
+        item = dict(self.config["profiles"][0], coord_mode="pixel")
+        self.manager.db.set_kv.side_effect = lambda key, value: self.config.update(json.loads(value))
+        self.manager.list_provider_models = Mock(return_value=[])
+        pub = self.manager.update_config({"profiles": [item]})
+        self.assertEqual(pub["profiles"][0]["coord_mode"], "pixel")
+        del item["coord_mode"]
+        self.manager.update_config({"profiles": [item]})
+        self.assertEqual(self.manager.get_active_profile()["coord_mode"], "pixel")
 
     def test_trace_incremental_fetch_and_task_reset(self):
         task = self.run_task([{"action": "wait"}] * 35 + [{"action": "done"}])

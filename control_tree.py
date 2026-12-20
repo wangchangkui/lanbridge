@@ -38,6 +38,8 @@ class ControlTree:
     def visible(self, keyword="", offset=0, limit=40):
         """Expose a compact, searchable page. Favour focused fields and page content."""
         query = norm(keyword)
+        query = {"复选框": "checkbox", "勾选框": "checkbox", "单选框": "radio",
+                 "按钮": "button", "输入框": "textbox"}.get(query, query)
         candidates = []
         for item, _ in self.items.values():
             fields = [norm(item.get(k)) for k in ("target", "role", "scope", "automation_id")]
@@ -45,6 +47,7 @@ class ControlTree:
                 continue
             score = (4 if query and query in fields else 0) + (3 if item.get("focused") else 0)
             score += 2 if item.get("role") in ("searchbox", "textbox", "combobox") else 0
+            score += 2 if item.get("role") == "checkbox" and not item.get("scope") else 0
             score += 1 if item.get("scope") else 0
             candidates.append((score, item))
         candidates.sort(key=lambda t: -t[0])

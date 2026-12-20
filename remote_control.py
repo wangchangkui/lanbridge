@@ -801,7 +801,8 @@ def monitor_point(mon: Dict[str, Any], nx: float, ny: float) -> Tuple[int, int]:
     """Map a point in the captured image to the same pixel for hit-testing and input."""
     def axis(origin, extent, fraction):
         size = max(1, int(extent))
-        return int(origin) + max(0, min(size - 1, int(fraction * size)))
+        # A normalized integer pixel can become 211.99999999999997 on the return trip.
+        return int(origin) + max(0, min(size - 1, int(fraction * size + 1e-9)))
 
     return axis(mon["x"], mon["w"], nx), axis(mon["y"], mon["h"], ny)
 
@@ -1438,6 +1439,18 @@ class HostInputInjector:
             return None
 
     # ---------------- Mouse ----------------
+
+    @staticmethod
+    def physical_cursor():
+        """Read back the physical cursor after aiming, without injecting another event."""
+        if sys.platform == "win32" and user32 is not None:
+            try:
+                point = wintypes.POINT()
+                if user32.GetPhysicalCursorPos(ctypes.byref(point)):
+                    return point.x, point.y
+            except (OSError, AttributeError):
+                pass
+        return None
 
     def inject_mouse(self, mon: Dict[str, Any], payload: Dict[str, Any]):
         action = str(payload.get("a") or "")

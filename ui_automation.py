@@ -122,7 +122,41 @@ class WindowsUIAutomationBackend:
         except Exception:
             return None
 
-    def observe(self, web=False, keyword="", offset=0):
+    def _role_controls(self, root, keyword):
+        """Ask the UIA provider directly when a large page buries the requested role."""
+        ids = {"checkbox": 50002, "复选框": 50002, "勾选框": 50002, "radio": 50013,
+               "button": 50000, "textbox": 50004, "link": 50005, "menuitem": 50011}
+        kind = ids.get(keyword.casefold())
+        if kind and sys.platform == "win32":
+            try:
+                from comtypes.automation import VARIANT
+                from uiautomation.uiautomation import _AutomationClient
+                client = _AutomationClient.instance().IUIAutomation
+                condition = client.CreateAndCondition(
+                    client.CreatePropertyCondition(30003, VARIANT(kind)),
+                    client.CreatePropertyCondition(30022, VARIANT(False)))
+                matches = root.Element.FindAll(4, condition)
+                count = min(250, matches.Length)
+            except Exception:
+                count = 0
+            if count:
+                for i in range(count):
+                    control = self._uia.Control.CreateControlFromElement(matches.GetElement(i))
+                    self._local.group = None
+                    parent = control
+                    for _ in range(4):
+                        parent = parent.GetParentControl()
+                        if not parent or parent.ControlTypeName == "DocumentControl":
+                            break
+                        if parent.ControlTypeName in ("DataItemControl", "ListItemControl", "GroupControl",
+                                                     "ToolBarControl", "TreeItemControl") and parent.Name:
+                            self._local.group = parent
+                            break
+                    yield control
+                return
+        yield from self._walk(root)
+
+    def observe(self, web=False, keyword="", offset=0, mon=None):
         tree = self._local.tree = ControlTree("w")
         self._local.web_root = None
         self._local.group = None
@@ -142,7 +176,7 @@ class WindowsUIAutomationBackend:
                  "TreeItemControl": "treeitem", "DataItemControl": "row", "SplitButtonControl": "button"}
         deadline = time.monotonic() + (0.85 if keyword or offset else 0.42)
         stop = getattr(self._local, "stop_event", None)
-        for control in islice(self._walk(root), 900):
+        for control in islice(self._role_controls(root, keyword), 900):
             if time.monotonic() >= deadline or (stop and stop.is_set()):
                 break
             role = roles.get(_safe_control_attr(control, "ControlTypeName"))
@@ -152,9 +186,18 @@ class WindowsUIAutomationBackend:
             locator = _text(_safe_control_attr(control, "AutomationId"))
             group = self._local.group
             scope = _text(_safe_control_attr(group, "Name")) if group is not None else ""
-            if not (name or locator or scope):
-                continue
             item = {"role": role}
+            rect = _safe_control_attr(control, "BoundingRectangle", None) if mon else None
+            if rect is not None:
+                try:
+                    x, y = rect.xcenter() - mon["x"], rect.ycenter() - mon["y"]
+                    if not (rect.width() > 0 and rect.height() > 0 and 0 <= x < mon["w"] and 0 <= y < mon["h"]):
+                        continue
+                    item["center_1000"] = [round(1000 * x / mon["w"]), round(1000 * y / mon["h"])]
+                except (TypeError, AttributeError, OSError):
+                    pass
+            if not (name or locator or scope or "center_1000" in item):
+                continue
             if name:
                 item["target"] = name[:72]
             if locator and len(locator) <= 60:
@@ -480,7 +523,7 @@ class HybridUIExecutor:
         self.windows = WindowsUIAutomationBackend()
         self.macos = MacAccessibilityBackend()
 
-    def observe_controls(self, *, allow_dom=True, keyword="", offset=0):
+    def observe_controls(self, *, allow_dom=True, keyword="", offset=0, mon=None):
         self.browser.active = False
         if allow_dom:
             page = self.browser.observe(keyword, offset)
@@ -488,7 +531,7 @@ class HybridUIExecutor:
                 return page
         try:
             if sys.platform == "win32":
-                return self.windows.observe(web=allow_dom, keyword=keyword, offset=offset)
+                return self.windows.observe(web=allow_dom, keyword=keyword, offset=offset, mon=mon)
             if sys.platform == "darwin":
                 focus, controls = self.macos.observe()
                 return focus, [item for item in controls if keyword.casefold() in

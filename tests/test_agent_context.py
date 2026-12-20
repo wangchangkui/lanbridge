@@ -12,8 +12,8 @@ class ScreenContextTests(unittest.TestCase):
         im = Image.new("RGB", (2560, 1440))
         for x, y in ((0, 0), (2500, 0), (0, 1380), (2500, 1380)):
             im.paste("white", (x, y, x + 60, y + 60))
-        for model, limit, expected in (("other", 3840, (2560, 1440)), ("qwen", 3840, (2560, 1450)),
-                                       ("qwen", 960, (960, 544))):
+        for model, limit, expected in (("other", 3840, (2560, 1440)), ("qwen", 3840, (2560, 1440)),
+                                       ("qwen", 960, (960, 540))):
             data, size = full_frame(im, {"model": model}, limit)
             self.assertEqual(size, expected)
             with Image.open(io.BytesIO(data)) as encoded:

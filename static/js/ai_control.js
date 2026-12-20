@@ -780,6 +780,7 @@
     field("操作意图", out.thought || out.notice || out.summary || entry.error || "模型未提供本步说明");
     field("计划", Array.isArray(out.plan) ? out.plan.join(" → ") : out.plan);
     field("预期结果", out.expected);
+    field("截图目标", out.aim);
     if (entry.control) {
       const c = entry.control;
       const checked = typeof c.checked === "boolean" ? (c.checked ? "已选中" : "未选中") : "";
@@ -788,7 +789,9 @@
     if (entry.points) {
       const units = {norm_1000: "0–1000", norm_1: "0–1", pixel: "截图像素"};
       const info = entry.points.map(p => p.percent.join("% × ") + "% → (" + p.pixel.join(", ") + ")");
-      field("坐标换算", "模型截图 " + entry.image.join("×") + " · " + (units[entry.coord_mode] || entry.coord_mode) +
+      const unit = units[entry.coord_mode] || entry.coord_mode;
+      field("模型最初落点", "截图 " + entry.image.join("×") + " · " + unit +
+        (out.coord_mode ? "（模型声明）" : "（默认单位）") +
         "\n桌面 " + entry.screen.join("×") + " · 预计像素\n" + info.join("\n"));
     }
     if (entry.error && out.action) field("定位提示", entry.error);

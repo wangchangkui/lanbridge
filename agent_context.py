@@ -29,10 +29,6 @@ def full_frame(image, profile, max_side):
     width, height = image.size
     scale = min(1.0, max_side / max(width, height))
     w, h = max(1, round(width * scale)), max(1, round(height * scale))
-    if "qwen" in str(profile.get("model") or "").casefold() and width * 9 == height * 16:
-        # Preserve the tested 960:544 input ratio at full resolution. Each
-        # dimension maps independently to the entire screen, without padding.
-        h = 2 * round((w * 544 / 960) / 2)
     frame = image if image.size == (w, h) else image.resize((w, h), Image.Resampling.LANCZOS)
     return _jpeg(frame), frame.size
 

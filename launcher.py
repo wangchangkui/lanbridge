@@ -2762,6 +2762,7 @@ class LanBridgeLauncherApp:
                     "protocol": "anthropic" if p.get("protocol") == "anthropic" else "openai_chat",
                     "base_url": str(p.get("base_url") or ""),
                     "model": str(p.get("model") or ""),
+                    "coord_mode": p.get("coord_mode", "auto"),
                     "has_key": bool(p.get("has_key")),
                     "api_key_masked": str(p.get("api_key_masked") or ""),
                     "dirty_key": "",
@@ -2838,6 +2839,7 @@ class LanBridgeLauncherApp:
         base_url_var = tk.StringVar(value="")
         api_key_var = tk.StringVar(value="")
         model_var = tk.StringVar(value="")
+        coord_var = tk.StringVar(value="auto")
         key_hint_var = tk.StringVar(value="（本地模型可留空）")
         status_var = tk.StringVar(value="")
 
@@ -2860,6 +2862,7 @@ class LanBridgeLauncherApp:
             cur["protocol"] = proto_var.get()
             cur["base_url"] = base_url_var.get().strip()
             cur["model"] = model_var.get().strip()
+            cur["coord_mode"] = coord_var.get()
             cur["name"] = _short_tab_title(cur)
             typed_k = api_key_var.get().strip()
             if typed_k:
@@ -3140,6 +3143,15 @@ class LanBridgeLauncherApp:
         )
         fetch_btn.pack(side="right")
 
+        coord_row = tk.Frame(card, bg="#FFFFFF")
+        coord_row.pack(fill="x", pady=(0, 10))
+        tk.Label(coord_row, text="截图坐标", font=(ui_font, fs(9), "bold"),
+                 bg="#FFFFFF", fg="#475569").pack(side="left", padx=(0, 8))
+        for value, label in (("auto", "自动"), ("norm_1000", "0–1000"), ("pixel", "像素"), ("norm_1", "0–1")):
+            tk.Radiobutton(coord_row, text=label, value=value, variable=coord_var,
+                           bg="#FFFFFF", activebackground="#FFFFFF", fg="#334155",
+                           font=(ui_font, fs(9))).pack(side="left", padx=(0, 6))
+
         # 5. Test Connection & Delete Profile Row
         act_row = tk.Frame(card, bg="#FFFFFF")
         act_row.pack(fill="x")
@@ -3297,6 +3309,7 @@ class LanBridgeLauncherApp:
                 return
             base_url_var.set(cur.get("base_url") or "")
             model_var.set(cur.get("model") or "")
+            coord_var.set(cur.get("coord_mode") or "auto")
             api_key_var.set(cur.get("dirty_key") or "")
             if cur.get("has_key") and not cur.get("dirty_key"):
                 key_hint_var.set(f"（已保存 {cur.get('api_key_masked')} · 留空保持不变）")
@@ -3335,6 +3348,7 @@ class LanBridgeLauncherApp:
                         "protocol": p["protocol"],
                         "base_url": p["base_url"],
                         "model": p["model"],
+                        "coord_mode": p.get("coord_mode", "auto"),
                         "api_key": p["dirty_key"] if p["dirty_key"] else (MASK_SENTINEL if p["has_key"] else ""),
                     }
                 )
