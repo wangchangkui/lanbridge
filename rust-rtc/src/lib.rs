@@ -203,6 +203,9 @@ struct AnswerPayload {
 
 #[cfg(windows)]
 fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle) {
+    // Keep network backpressure away from the DXGI capture and MFT thread. A
+    // small bounded queue intentionally drops the newest frame when the sender
+    // is congested instead of allowing latency to accumulate.
     let (sample_tx, mut sample_rx) = tokio::sync::mpsc::channel::<Sample>(4);
     let track_writer = Arc::clone(&ctx.video_track);
     rt_handle.spawn(async move {
@@ -221,7 +224,7 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
 
             let mut capturer: Option<DxgiNv12Capturer> = None;
             let mut encoder: Option<MfH264Encoder> = None;
-            let mut active_fps = 60u32;
+            let mut last_req_fps = 60u32;
             let mut nv12_buf = Vec::new();
             let mut last_mon_scan = Instant::now();
             let mut next_deadline = Instant::now();
@@ -255,7 +258,7 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
                 let size_changed = capturer
                     .as_ref()
                     .map_or(true, |c| c.out_w != out_w || c.out_h != out_h);
-                let fps_changed = active_fps != req_fps;
+                let fps_changed = last_req_fps != req_fps;
 
                 if mon_changed {
                     capturer = None;
@@ -265,11 +268,12 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
                         MfH264Encoder::new(out_w, out_h, req_fps, bitrate),
                     ) {
                         (Ok(cap), Ok(enc)) => {
-                            active_fps = enc.actual_fps;
+                            last_req_fps = req_fps;
                             capturer = Some(cap);
                             encoder = Some(enc);
                             ctx.force_idr.store(true, Ordering::Release);
-                            next_deadline = Instant::now();
+                            let now_init = Instant::now();
+                            next_deadline = now_init;
                         }
                         (cap_res, enc_res) => {
                             if let Err(e) = cap_res {
@@ -294,10 +298,11 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
                     }
                     match MfH264Encoder::new(out_w, out_h, req_fps, bitrate) {
                         Ok(enc) => {
-                            active_fps = enc.actual_fps;
+                            last_req_fps = req_fps;
                             encoder = Some(enc);
                             ctx.force_idr.store(true, Ordering::Release);
-                            next_deadline = Instant::now();
+                            let now_init = Instant::now();
+                            next_deadline = now_init;
                         }
                         Err(e) => {
                             eprintln!("[lanbridge-rtc] MfH264Encoder::new resize error: {e}");
@@ -308,7 +313,7 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
                     }
                 }
 
-                let eff_fps = encoder.as_ref().map(|e| e.actual_fps).unwrap_or(active_fps).max(15);
+                let eff_fps = encoder.as_ref().map(|e| e.actual_fps).unwrap_or(req_fps).max(15);
                 let frame_budget = Duration::from_nanos(1_000_000_000 / (eff_fps as u64));
 
                 let cap = capturer.as_mut().unwrap();
@@ -319,11 +324,19 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
                         let force_key = ctx.force_idr.swap(false, Ordering::AcqRel);
                         if let Ok(nal_packets) = enc.encode_nv12(&nv12_buf, force_key) {
                             for packet in nal_packets {
-                                let _ = sample_tx.try_send(Sample {
-                                    data: packet,
-                                    duration: frame_budget,
-                                    ..Default::default()
-                                });
+                                if sample_tx
+                                    .try_send(Sample {
+                                        data: packet,
+                                        duration: frame_budget,
+                                        ..Default::default()
+                                    })
+                                    .is_err()
+                                {
+                                    // A full queue means the network is behind.
+                                    // Drop this frame and keep the newest capture
+                                    // moving so input latency stays bounded.
+                                    break;
+                                }
                             }
                         }
                     }
@@ -348,7 +361,9 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
                     while Instant::now() < next_deadline {
                         std::hint::spin_loop();
                     }
-                } else if now - next_deadline > Duration::from_millis(50) {
+                } else if now >= next_deadline {
+                    // Do not run a burst of catch-up captures after a slow frame.
+                    // Resetting the deadline keeps cadence and latency stable.
                     next_deadline = now;
                 }
             }
@@ -358,6 +373,16 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
 
 #[cfg(not(windows))]
 fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle) {
+    // Keep VideoToolbox capture/encoding independent from network backpressure
+    // just like the Windows DXGI path.
+    let (sample_tx, mut sample_rx) = tokio::sync::mpsc::channel::<Sample>(4);
+    let track_writer = Arc::clone(&ctx.video_track);
+    rt_handle.spawn(async move {
+        while let Some(sample) = sample_rx.recv().await {
+            let _ = track_writer.write_sample(&sample).await;
+        }
+    });
+
     std::thread::Builder::new()
         .name("lanbridge-mac-vt-h264".into())
         .spawn(move || {
@@ -419,11 +444,11 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
                 let n = unsafe { (cb.h264_pop)(pkt_buf.as_mut_ptr(), pkt_buf.len() as i32, 35) };
                 if n > 0 && (n as usize) <= pkt_buf.len() {
                     let sample_bytes = bytes::Bytes::copy_from_slice(&pkt_buf[..n as usize]);
-                    let _ = rt_handle.block_on(ctx.video_track.write_sample(&Sample {
+                    let _ = sample_tx.try_send(Sample {
                         data: sample_bytes,
                         duration: frame_budget,
                         ..Default::default()
-                    }));
+                    });
                 } else if n < 0 {
                     stream_running = false;
                     std::thread::sleep(Duration::from_millis(100));
@@ -729,8 +754,8 @@ pub fn run_standalone_cli() -> Result<(), Box<dyn std::error::Error>> {
         let mut cap = DxgiNv12Capturer::new(mon, ow, oh).expect("DXGI init failed");
         let mut enc = MfH264Encoder::new(ow, oh, fps, br).expect("MF H264 init failed");
         println!(
-            "Negotiated encoder: {ow}x{oh} @ {} FPS (requested {fps} FPS, bitrate {br})",
-            enc.actual_fps
+            "Negotiated encoder: {ow}x{oh} @ {} FPS pacing (MFT VUI {} FPS, requested {fps} FPS, bitrate {br})",
+            enc.actual_fps, enc.mft_fps
         );
         let mut buf = Vec::new();
         for _ in 0..15 {
@@ -862,6 +887,8 @@ async fn run_webrtc_server(ctrl_port: u16, udp_port: u16) -> Result<(), Box<dyn 
             clock_rate: 90000,
             channels: 0,
             sdp_fmtp_line:
+                // Level 5.2 matches the high-resolution/high-refresh targets
+                // negotiated by QualityTier::target_params.
                 "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e034".to_owned(),
             rtcp_feedback: vec![],
         },

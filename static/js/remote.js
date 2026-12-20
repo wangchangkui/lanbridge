@@ -36,7 +36,10 @@
     quality: "hd",
     screenW: 1920,
     screenH: 1080,
-    clientDisplayHz: IS_APPLE_MOBILE ? 120 : 240,
+    // Start conservatively. The previous 240 default caused a 60Hz client to
+    // request a high-rate encoder before the refresh probe completed, followed
+    // by an avoidable encoder rebuild and visible hitch.
+    clientDisplayHz: IS_APPLE_MOBILE ? 120 : 60,
     clientHzProbed: false,
     targetFps: 60,
 
@@ -235,50 +238,72 @@
     return Math.max(30, Math.min(240, Number(rState.clientDisplayHz) || 60));
   }
 
-  function probeClientDisplayHz() {
+  let clientHzProbePromise = null;
+
+  function probeClientDisplayHz(opts) {
+    const upwardOnly = Boolean(opts && opts.upwardOnly);
     if (IS_APPLE_MOBILE || typeof window.requestAnimationFrame !== "function") {
       // iOS/iPadOS Safari throttles JS rAF to 60Hz even on 120Hz ProMotion screens while <video> decodes natively at 120Hz
       rState.clientDisplayHz = IS_APPLE_MOBILE ? 120 : 60;
       rState.clientHzProbed = true;
-      return;
+      return Promise.resolve(rState.clientDisplayHz);
     }
-    if (document.visibilityState === "hidden") return;
+    if (document.visibilityState === "hidden") {
+      return Promise.resolve(rState.clientDisplayHz);
+    }
+    if (clientHzProbePromise) {
+      return clientHzProbePromise;
+    }
 
-    const deltas = [];
-    let prev = 0;
-    const step = (ts) => {
-      if (document.visibilityState === "hidden") return;
-      if (prev > 0) {
-        const dt = ts - prev;
-        if (dt > 1.5 && dt < 50) {
-          deltas.push(dt);
+    clientHzProbePromise = new Promise((resolve) => {
+      const deltas = [];
+      let prev = 0;
+      const sampleTarget = upwardOnly ? 40 : 28;
+      const step = (ts) => {
+        if (document.visibilityState === "hidden") {
+          clientHzProbePromise = null;
+          resolve(rState.clientDisplayHz);
+          return;
         }
-      }
-      prev = ts;
-      if (deltas.length < 24) {
-        window.requestAnimationFrame(step);
-        return;
-      }
-      deltas.sort((a, b) => a - b);
-      const medianDt = deltas[Math.floor(deltas.length * 0.45)] || 16.67;
-      const rawHz = 1000.0 / medianDt;
-      const standardRates = [60, 75, 90, 100, 120, 144, 165, 180, 200, 240];
-      let snapped = Math.round(rawHz);
-      for (const sr of standardRates) {
-        if (Math.abs(rawHz - sr) <= sr * 0.06) {
-          snapped = sr;
-          break;
+        if (prev > 0) {
+          const dt = ts - prev;
+          if (dt >= 2.2 && dt < 45) {
+            deltas.push(dt);
+          }
         }
-      }
-      const nextHz = Math.max(60, Math.min(240, snapped));
-      const changed = nextHz !== rState.clientDisplayHz;
-      rState.clientDisplayHz = nextHz;
-      rState.clientHzProbed = true;
-      if (changed && rState.connected) {
-        sendWsJson({ t: "cfg", max_fps: getDesiredMaxFps() });
-      }
-    };
-    window.requestAnimationFrame(step);
+        prev = ts;
+        if (deltas.length < sampleTarget) {
+          window.requestAnimationFrame(step);
+          return;
+        }
+        deltas.sort((a, b) => a - b);
+        // Use the median interval. A low percentile can mistake a single fast
+        // callback for a 120/144/240Hz display and over-request host FPS.
+        const cleanDt = deltas[Math.floor(deltas.length * 0.5)] || 16.67;
+        const rawHz = 1000.0 / cleanDt;
+        const standardRates = [60, 75, 90, 100, 120, 144, 165, 180, 200, 240];
+        let snapped = Math.round(rawHz);
+        for (const sr of standardRates) {
+          if (Math.abs(rawHz - sr) <= sr * 0.065) {
+            snapped = sr;
+            break;
+          }
+        }
+        const nextHz = Math.max(60, Math.min(240, snapped));
+        if (!upwardOnly || !rState.clientHzProbed || nextHz > rState.clientDisplayHz) {
+          const changed = rState.clientHzProbed && nextHz !== rState.clientDisplayHz;
+          rState.clientDisplayHz = nextHz;
+          rState.clientHzProbed = true;
+          if (changed && rState.connected) {
+            sendWsJson({ t: "cfg", max_fps: getDesiredMaxFps() });
+          }
+        }
+        clientHzProbePromise = null;
+        resolve(rState.clientDisplayHz);
+      };
+      window.requestAnimationFrame(step);
+    });
+    return clientHzProbePromise;
   }
 
   function renderGateState(st) {
@@ -289,7 +314,9 @@
       ? st.monitors.reduce((acc, m) => Math.max(acc, Number(m.hz) || 60), 60)
       : Number(primaryMon.hz) || 60;
     const engineLabel = st.webrtc_available
-      ? `${maxHostHz}Hz 原生高刷 WebRTC 硬件直连就绪`
+      ? maxHostHz > 60
+        ? `${maxHostHz}Hz 原生高刷 WebRTC 硬件直连就绪`
+        : `${maxHostHz}FPS WebRTC 硬件直连就绪`
       : "低延迟画面直连";
     dom.remoteHostMeta.textContent = !st.enabled
       ? "宿主机已在桌面「偏好设置」中关闭网页远程控制"
@@ -611,14 +638,23 @@
 
     rState.framesInWindow = 0;
     rState.lastFpsTick = performance.now();
-    rState.lastTotalVideoFrames = 0;
-    let usingRvfc = false;
+    rState.lastTotalVideoFrames =
+      typeof vid.getVideoPlaybackQuality === "function"
+        ? (vid.getVideoPlaybackQuality() && vid.getVideoPlaybackQuality().totalVideoFrames) || 0
+        : 0;
+    let lastPresentedFrames = 0;
+    let latestPresentedFrames = 0;
 
     if (typeof vid.requestVideoFrameCallback === "function") {
-      usingRvfc = true;
-      const onFrame = () => {
+      const onFrame = (_now, meta) => {
         if (!rState.connected || rState.transport !== "webrtc") return;
         rState.framesInWindow += 1;
+        if (meta && typeof meta.presentedFrames === "number") {
+          if (lastPresentedFrames === 0) {
+            lastPresentedFrames = meta.presentedFrames;
+          }
+          latestPresentedFrames = meta.presentedFrames;
+        }
         if (vid.videoWidth > 0 && vid.videoHeight > 0 && rState.fps === 0) {
           updateTelemetryBadge();
         }
@@ -631,17 +667,24 @@
       if (!rState.connected || rState.transport !== "webrtc") return;
       const now = performance.now();
       const dt = Math.max(1, now - rState.lastFpsTick);
-      if (usingRvfc) {
-        rState.fps = Math.round((rState.framesInWindow * 1000) / dt);
-        rState.framesInWindow = 0;
-      } else if (typeof vid.getVideoPlaybackQuality === "function") {
+      let countedFrames = rState.framesInWindow;
+      rState.framesInWindow = 0;
+
+      if (latestPresentedFrames > lastPresentedFrames && lastPresentedFrames > 0) {
+        countedFrames = Math.max(countedFrames, latestPresentedFrames - lastPresentedFrames);
+      }
+      lastPresentedFrames = latestPresentedFrames;
+
+      if (typeof vid.getVideoPlaybackQuality === "function") {
         const q = vid.getVideoPlaybackQuality();
         const total = (q && q.totalVideoFrames) || 0;
-        if (rState.lastTotalVideoFrames > 0 && total >= rState.lastTotalVideoFrames) {
-          rState.fps = Math.round(((total - rState.lastTotalVideoFrames) * 1000) / dt);
+        if (total >= rState.lastTotalVideoFrames && rState.lastTotalVideoFrames > 0) {
+          countedFrames = Math.max(countedFrames, total - rState.lastTotalVideoFrames);
         }
         rState.lastTotalVideoFrames = total;
       }
+
+      rState.fps = Math.round((countedFrames * 1000) / dt);
       rState.lastFpsTick = now;
       updateTelemetryBadge();
     }, 1000);
@@ -719,6 +762,11 @@
           max_fps: getDesiredMaxFps(),
         });
         startPingLoop();
+        setTimeout(() => {
+          if (rState.connected && rState.pc === pc) {
+            probeClientDisplayHz({ upwardOnly: true });
+          }
+        }, 1200);
       };
       dcReliable.onclose = () => {
         if (rState.pc !== pc || fellBack) return;
@@ -796,6 +844,13 @@
           };
           pc.addEventListener("icegatheringstatechange", check);
         });
+      }
+
+      if (!rState.clientHzProbed) {
+        await Promise.race([
+          probeClientDisplayHz(),
+          new Promise((resolve) => setTimeout(resolve, 360)),
+        ]);
       }
 
       const localSdp = (pc.localDescription && pc.localDescription.sdp) || offer.sdp;

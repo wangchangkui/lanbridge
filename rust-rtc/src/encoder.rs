@@ -32,6 +32,7 @@ mod win_mf {
 
     pub struct MfH264Encoder {
         pub actual_fps: u32,
+        pub mft_fps: u32,
         mft: IMFTransform,
         codec_api: Option<ICodecAPI>,
         frame_index: u64,
@@ -97,17 +98,21 @@ mod win_mf {
                     let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &make_variant_u32(requested_fps * 2));
                 }
 
-                // Negotiate highest hardware-accepted frame rate up to requested_fps (H.264 Level 5.2 = 52)
-                let mut candidates: Vec<(u32, Option<u32>)> = Vec::new();
-                if requested_fps > 60 || width > 1920 || height > 1088 {
-                    candidates.push((requested_fps, Some(52)));
-                }
-                candidates.push((requested_fps, None));
-                for fb in [180u32, 144, 120, 90, 60] {
-                    if fb < requested_fps {
-                        candidates.push((fb, Some(52)));
-                        candidates.push((fb, None));
+                // Negotiate highest MFT metadata rate (H.264 Annex A caps 1080p VUI rate at 172 fps / 144 fps on MS MFT,
+                // while synchronous 1-in-1-out ProcessInput/ProcessOutput encodes up to 240+ FPS in real time).
+                let mut rate_steps: Vec<u32> = vec![requested_fps];
+                for fb in [180u32, 172, 165, 144, 120, 90, 60] {
+                    if fb < requested_fps && !rate_steps.contains(&fb) {
+                        rate_steps.push(fb);
                     }
+                }
+                let mut candidates: Vec<(u32, Option<u32>)> = Vec::new();
+                for rate in rate_steps {
+                    if rate > 60 || width > 1920 || height > 1088 {
+                        candidates.push((rate, Some(52)));
+                        candidates.push((rate, Some(51)));
+                    }
+                    candidates.push((rate, None));
                 }
 
                 let mut chosen_fps = 0u32;
@@ -117,6 +122,9 @@ mod win_mf {
                         .map_err(|e| format!("MFCreateMediaType out failed: {e}"))?;
                     out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok();
                     out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264).ok();
+                    // Keep the quality tier bitrate even when the MFT accepts a
+                    // lower fallback frame rate. Reducing bitrate again here
+                    // makes high-refresh fallback modes visibly blurrier.
                     out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps).ok();
                     out_type
                         .SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))
@@ -202,7 +210,11 @@ mod win_mf {
                 let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
                 Ok(Self {
+                    // The worker must pace capture and timestamps at the rate
+                    // the MFT actually accepted, otherwise input timestamps run
+                    // ahead of the encoder and produce jitter or queued frames.
                     actual_fps: chosen_fps,
+                    mft_fps: chosen_fps,
                     mft,
                     codec_api,
                     frame_index: 0,
