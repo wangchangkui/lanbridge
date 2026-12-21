@@ -25,7 +25,8 @@ from agent_context import MAX_IMAGE_SIDE, TaskMemory, detail_frame, full_frame, 
 from agent_skills import CLICK_ACTIONS, ClickHistory, TaskSkills, observation_prompt
 from click_grounding import ClickView, same_target
 from control_tree import comparable_controls
-from desktop_context import app_key, focus_window, foreground_matches, observe_desktop, read_desktop
+from desktop_context import app_key, focus_window, foreground_matches, observe_desktop, read_desktop, windows_admin
+from windows_apps import destination_visible, parse_launch, resolve_app
 from model_trace import model_entry
 
 from net_utils import get_lan_addresses
@@ -1207,7 +1208,9 @@ class ComputerUseAgentManager:
             "task_context": {"full_screen": True, "history_lookup": True, "max_image_side": MAX_IMAGE_SIDE},
             "playwright": pw,
             "browser_dom": {"configured": cdp_configured, "connected": cdp_connected},
-            "windows_uia": {"installed": windows_uia, "active": windows_active},
+            "windows_uia": {"installed": windows_uia, "active": windows_active,
+                            "admin": windows_admin(),
+                            "target_higher": bool(foreground and foreground.higher_integrity)},
             "macos_accessibility": {
                 "installed": mac_accessibility,
                 "permission": mac_permission,
@@ -1555,6 +1558,11 @@ class ComputerUseAgentManager:
         name = (app_name or "").strip()
         if not name:
             return False
+        if sys.platform == "win32":
+            entry = resolve_app(name)
+            if entry:
+                entry.launch()
+                return True
         try:
             if sys.platform == "darwin":
                 rc = subprocess.call(
@@ -1626,6 +1634,47 @@ class ComputerUseAgentManager:
         self._emit_state(state="thinking", confirm_question="", confirm_id="")
         self._append_step_log(step, "已确认操作")
         return True
+
+    def _prepare_windows_launch(self, request, entry, desktop, launched):
+        """Resolve an exact user request before the model can substitute a search result."""
+        name = request.app
+        target = desktop.front
+        if entry.matches(target) and not target.minimized and not target.hidden and foreground_matches(target):
+            return
+        existing = [w for w in desktop.background if entry.matches(w) and not w.hidden]
+        if len(existing) > 1:
+            raise RuntimeError(f"「{name}」有多个窗口，请先选择需要的窗口")
+        if self._stop_evt.is_set():
+            raise _TaskStopped()
+        if not foreground_matches(desktop.front):
+            raise RuntimeError("定位应用期间前台已变化，未操作其他窗口")
+        self._emit_state(state="acting", last_action="open_app", thought=f"正在定位「{name}」")
+        if existing:
+            if not focus_window(existing[0]):
+                raise RuntimeError(f"无法切换到已有的「{name}」窗口，请先切到该窗口")
+            msg = f"已切换到已有窗口「{name}」"
+        else:
+            if any(entry.matches(w) and w.hidden for w in desktop.background):
+                raise RuntimeError(f"「{name}」已在托盘，请从托盘恢复窗口")
+            entry.launch()
+            launched.update((app_key(name), app_key(entry.exe)))
+            source = "快捷方式" if entry.shortcut else "已注册应用"
+            msg = f"已通过{source}启动「{name}」，正在核实窗口"
+        self._append_step_log(1, msg)
+        # Startup may go through a splash screen or create a separate WebHelper.
+        deadline = time.monotonic() + 18
+        prior = None
+        while not self._stop_evt.wait(0.3):
+            now = read_desktop().front
+            if entry.matches(now) and not now.minimized and not now.hidden:
+                if prior == now.identity and foreground_matches(now):
+                    return
+                prior = now.identity
+            else:
+                prior = None
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"未核实「{name}」前台窗口，请检查托盘或电脑上的系统授权提示。未重复启动")
+        raise _TaskStopped()
 
     def _activate_app(self, desktop, parsed, launched):
         """An unsuccessful switch is never a launch."""
@@ -1700,6 +1749,10 @@ class ComputerUseAgentManager:
         keyword, offset = "", 0
         skill = TaskSkills(instruction)
         launched = set()
+        request = parse_launch(instruction) if sys.platform == "win32" else None
+        entry = resolve_app(request.app) if request else None
+        destination = request.destination if entry else ""
+        launch_retries = 0
         approved_draft = None
         clicks = ClickHistory()
         blocked = 0
@@ -1735,7 +1788,19 @@ class ComputerUseAgentManager:
                 desktop = observe_desktop(self.ui_executor, instruction, mon, local=is_local_vlm,
                                           keyword=keyword, offset=offset)
                 keyword, offset = "", 0
-                if step_idx == 1:
+                if entry and step_idx == 1:
+                    self._prepare_windows_launch(request, entry, desktop, launched)
+                    msg = f"已核实「{request.app}」窗口"
+                    if not destination:
+                        self._append_step_log(step_idx, msg, kind="completed")
+                        self._emit_state(state="completed", thought=msg, last_action="done", summary=msg)
+                        return
+                    msg += f" · 下一步启动「{destination}」"
+                    self._append_step_log(step_idx, msg, kind="observation")
+                    memory.record(msg)
+                    desktop = observe_desktop(self.ui_executor, instruction, mon, local=is_local_vlm)
+                    self._emit_state(state="thinking", thought=msg)
+                elif step_idx == 1:
                     target = skill.target(desktop)
                     if target and foreground_matches(desktop.front):
                         self._emit_state(state="acting", last_action="focus_window", thought="复用已有应用窗口")
@@ -1748,6 +1813,14 @@ class ComputerUseAgentManager:
                         if not self._sleep_interruptible(step_delay_s):
                             return
                         continue
+
+                if destination and destination_visible(destination, desktop.front, entry) and foreground_matches(desktop.front):
+                    msg = f"已核实「{destination}」独立窗口在前台"
+                    self._append_step_log(step_idx, msg, kind="completed")
+                    self._emit_state(state="completed", thought=msg, last_action="done", summary=msg)
+                    return
+                if destination and desktop.front and desktop.front.higher_integrity and entry.matches(desktop.front):
+                    raise RuntimeError(f"「{request.app}」权限更高，无法继续启动「{destination}」。请在电脑端 LanBridge 设置中点「以管理员身份重启」")
 
                 # Capture the entire selected display once. Retain native detail in
                 # this iteration only, including if the service needs a smaller JPEG.
@@ -1765,7 +1838,7 @@ class ComputerUseAgentManager:
                         not previous_desktop or not previous_desktop.front or
                         previous_desktop.front.identity != desktop.front.identity):
                     mode = "网页" if not desktop.native else "应用"
-                    if self.ui_executor.browser.active:
+                    if self.ui_executor.browser.active and not desktop.native:
                         mode = "Playwright"
                     elif desktop.controls and desktop.controls[0].get("ref", "").startswith("w"):
                         mode = "Windows UIA"
@@ -1782,6 +1855,10 @@ class ComputerUseAgentManager:
                 prev_ahash = cur_ahash
 
                 guidance = skill.prompt(desktop, os_name)
+                if destination:
+                    guidance += (f"\n「{request.app}」启动器已打开，目标是启动「{destination}」。"
+                                 "从启动器内的列表定位目标，禁止回到系统搜索、选择名称不符的条目或重复启动。"
+                                 "启动后等待独立窗口，只有启动器、下载或更新画面都不算完成。")
                 progress_line = (
                     f"当前执行第 {step_idx} 步。请持续观察并操作，直到目标真正完成，再输出 action='done'。"
                     if not configured_steps
@@ -1919,6 +1996,16 @@ class ComputerUseAgentManager:
 
                 # Terminal actions
                 if act in ("done", "finish", "finished"):
+                    if destination:
+                        launch_retries += 1
+                        if launch_retries >= 3:
+                            raise RuntimeError(f"未检测到「{destination}」独立窗口，无法确认启动成功")
+                        msg = f"尚未核实「{destination}」窗口，请核对启动进度，勿重复启动"
+                        self._append_step_log(step_idx, msg, kind="retry")
+                        memory.record(msg)
+                        if not self._sleep_interruptible(1.5):
+                            return
+                        continue
                     if skill.requires_send and skill.draft and not skill.sent:
                         if skill.completion_retries:
                             raise RuntimeError("只检测到已输入草稿，无法确认消息已发送")
@@ -1988,6 +2075,9 @@ class ComputerUseAgentManager:
                 else:
                     repeat_count = 0
 
+                if (desktop.front and desktop.front.higher_integrity
+                        and act in (*CLICK_ACTIONS, "move", "type", "scroll", "drag", "hotkey", "key", "keypress")):
+                    raise RuntimeError("前台应用权限高于 LanBridge，未发送输入。请在电脑端设置中点「以管理员身份重启」，确认 Windows 提示后重试")
                 injector = self.remote_mgr.injector
                 action_desc = act
                 aim_x: Optional[float] = None

@@ -1518,7 +1518,7 @@ class HostInputInjector:
         for idx, (mx, my, mdata, flags) in enumerate(events):
             arr[idx].type = INPUT_MOUSE
             arr[idx].u.mi = MOUSEINPUT(mx, my, mdata, flags, 0, 0)
-        user32.SendInput(len(events), ctypes.byref(arr), ctypes.sizeof(INPUT))
+        _send_windows_input(arr, len(events))
 
     def _mac_mouse(self, action: str, sx: int, sy: int, btn: str, payload: Dict[str, Any]):
         cg, CGPoint = self._mac_cg
@@ -1772,6 +1772,8 @@ class HostInputInjector:
                     time.sleep(0.04)
                     self.inject_hotkey("ctrl_v")
                     return
+            except PermissionError:
+                raise
             except Exception:
                 pass
 
@@ -1811,7 +1813,7 @@ class HostInputInjector:
                 )
                 out_idx += 1
         if out_idx > 0:
-            user32.SendInput(out_idx, ctypes.byref(arr), ctypes.sizeof(INPUT))
+            _send_windows_input(arr, out_idx)
 
     def inject_hotkey(self, hotkey_id: str):
         hid = (hotkey_id or "").lower()
@@ -1941,7 +1943,13 @@ class HostInputInjector:
             scan = int(user32.MapVirtualKeyW(vk, 0)) & 0xFF
             arr[idx].type = INPUT_KEYBOARD
             arr[idx].u.ki = KEYBDINPUT(vk, scan, flags, 0, 0)
-        user32.SendInput(len(seq), ctypes.byref(arr), ctypes.sizeof(INPUT))
+        _send_windows_input(arr, len(seq))
+
+
+def _send_windows_input(events, count):
+    sent = user32.SendInput(count, ctypes.byref(events), ctypes.sizeof(INPUT))
+    if sent != count:
+        raise PermissionError(f"Windows 仅接收了 {sent}/{count} 个输入事件，请检查窗口权限或系统提示")
 
 
 # =============================================================================

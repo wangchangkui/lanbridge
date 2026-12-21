@@ -81,6 +81,12 @@ def build_windows(version: str, release_dir: str, dist_dir: str):
     cmd.extend([
         "--hidden-import",
         "win32timezone",
+        "--hidden-import",
+        "win32com.shell.shell",
+        "--hidden-import",
+        "win32security",
+        "--hidden-import",
+        "win32event",
         *playwright_args(),
         "--hidden-import",
         "uiautomation",

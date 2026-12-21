@@ -11,6 +11,7 @@ from ai_agent import ComputerUseAgentManager, _build_default_config, _parse_agen
 from db import Database
 from desktop_context import Desktop, Window
 from ui_automation import UIActionResult
+from windows_apps import AppEntry
 
 
 class AgentTaskTests(unittest.TestCase):
@@ -31,6 +32,9 @@ class AgentTaskTests(unittest.TestCase):
         self.model = Mock()
         self.manager._call_vision_model = self.model
         self.manager._launch_host_app = Mock(return_value=True)
+        resolver = patch("ai_agent.resolve_app", return_value=None)
+        self.resolve_app = resolver.start()
+        self.addCleanup(resolver.stop)
         for name, value in (("observe_desktop", Desktop()), ("read_desktop", Desktop()),
                             ("foreground_matches", True), ("focus_window", True)):
             mock = patch("ai_agent." + name, return_value=value)
@@ -298,6 +302,50 @@ class AgentTaskTests(unittest.TestCase):
         self.assertIn("显示器", task["error"])
         self.model.assert_not_called()
         self.remote.injector.inject_mouse.assert_not_called()
+
+    def test_exact_shortcut_launch_waits_for_stable_host_instead_of_searching(self):
+        self.resolve_app.return_value = AppEntry("arcade", r"D:\Arcade\Arcade.exe", "Arcade.lnk")
+        other = Window(1, 2, "Mail.exe")
+        host = Window(4, 8, "browser.exe", product="Arcade WebHelper")
+        self.observe_desktop.return_value = Desktop(other)
+        self.read_desktop.side_effect = [Desktop(other), Desktop(host), Desktop(host)]
+        with patch("ai_agent.sys.platform", "win32"), patch.object(AppEntry, "launch") as launch, \
+                patch.object(self.manager._stop_evt, "wait", return_value=False):
+            task = self.run_task([], "打开桌面上的 Arcade")
+        self.assertEqual(task["state"], "completed", task.get("error"))
+        launch.assert_called_once_with()
+        self.assertEqual(self.read_desktop.call_count, 3)
+        self.model.assert_not_called()
+        self.remote.injector.inject_combo.assert_not_called()
+
+    def test_launch_requires_second_app_not_just_the_launcher(self):
+        self.resolve_app.return_value = AppEntry("arcade", r"D:\Arcade\Arcade.exe")
+        first = Desktop(Window(8, 9, "browser.exe", product="Arcade WebHelper"))
+        final = Desktop(Window(20, 30, "Target.exe"))
+        self.observe_desktop.side_effect = [first, first, final]
+        with patch("ai_agent.sys.platform", "win32"), patch.object(AppEntry, "launch") as launch:
+            task = self.run_task([{"action": "done", "summary": "已打开 Arcade"}], "打开 Arcade 启动 Target")
+        self.assertEqual(task["state"], "completed", task.get("error"))
+        self.assertIn("Target", task["summary"])
+        self.assertIn("retry", [r["kind"] for r in task["steps_log"]])
+        launch.assert_not_called()
+
+    def test_launch_cannot_claim_success_on_launcher_screen(self):
+        self.resolve_app.return_value = AppEntry("arcade", r"D:\Arcade\Arcade.exe")
+        self.observe_desktop.return_value = Desktop(Window(8, 9, "Arcade.exe"))
+        with patch("ai_agent.sys.platform", "win32"), patch.object(AppEntry, "launch") as launch:
+            task = self.run_task([{"action": "done"}] * 3, "使用 Arcade 启动 Target")
+        self.assertEqual(task["state"], "error")
+        self.assertIn("未检测到", task["error"])
+        launch.assert_not_called()
+
+    def test_higher_integrity_is_not_overridden_by_allow_all(self):
+        self.manager.set_permission("", True)
+        self.observe_desktop.return_value = Desktop(Window(8, 9, "Elevated.exe", higher_integrity=True))
+        task = self.run_task([{"action": "hotkey", "keys": ["enter"]}])
+        self.assertEqual(task["state"], "error")
+        self.assertIn("以管理员身份重启", task["error"])
+        self.remote.injector.inject_combo.assert_not_called()
 
     def test_arbitrary_running_app_is_restored_before_planning(self):
         editor = Window(20, 400, "QuartzPad.exe", minimized=True)

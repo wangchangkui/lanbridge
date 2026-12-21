@@ -133,6 +133,14 @@
         : pw.browser ? "Playwright 就绪" : "未检测到 Edge / Chrome / Chromium";
       const native = c.windows_uia?.active ? "Windows UIA" :
         c.macos_accessibility?.active ? "macOS 辅助功能" : "坐标回退";
+      const level = qs("aiWindowsPermission");
+      if (level) {
+        level.hidden = c.platform !== "win32";
+        level.textContent = c.windows_uia?.admin
+          ? "Windows · 管理员。退出电脑端后正常打开可恢复普通权限。"
+          : "Windows · 普通权限。控制管理员窗口时，请在电脑端设置中点「以管理员身份重启」。";
+        if (c.windows_uia?.target_higher) level.textContent += " 当前窗口权限更高。";
+      }
       dom.aiBackendStatus.textContent = [status, native].join(" · ");
       dom.aiBackendStatus.classList.toggle("is-ready", Boolean(pw.connected || c.windows_uia?.active || c.macos_accessibility?.active));
       if (dom.aiOpenBrowser) {
@@ -587,6 +595,7 @@
     dialog.dataset.confirmId = aiState.task?.confirm_id || "";
     renderPermission();
     dialog.showModal();
+    refreshAiCapabilities();
   }
 
   async function choosePermission(allowAll) {

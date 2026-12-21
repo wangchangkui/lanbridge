@@ -59,6 +59,7 @@ from app import (
     start_dual_werkzeug_servers,
 )
 from db import Database
+from desktop_context import windows_admin
 from net_utils import get_lan_addresses, get_tailscale_info, launch_tailscale_client
 from paths import get_app_dir, get_data_dir, get_default_save_dir, get_resource_dir, is_frozen
 from remote_control import (
@@ -96,6 +97,33 @@ def _get_pythonw_exe() -> str:
         if os.path.isfile(candidate):
             return candidate
     return exe
+
+
+def request_admin_restart(port):
+    """Local GUI only. ShellExecute returns after Windows grants or rejects consent."""
+    exe = _get_pythonw_exe()
+    args = [] if is_frozen() else [os.path.abspath(__file__)]
+    args.extend(["--port", str(int(port)), "--wait-for-instance", str(os.getpid())])
+    run = ctypes.windll.shell32.ShellExecuteW
+    run.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
+                    ctypes.c_wchar_p, ctypes.c_int]
+    run.restype = ctypes.c_void_p
+    result = run(None, "runas", exe, subprocess.list2cmdline(args), get_app_dir(), 1)
+    return bool(result and result > 32)
+
+
+def wait_for_instance(pid):
+    """Let the previous instance release the listener before single-instance detection."""
+    import win32api
+    import win32event
+    try:
+        previous = win32api.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    except Exception:
+        return  # Already exited or inaccessible. Normal instance check still applies.
+    try:
+        win32event.WaitForSingleObject(previous, 15000)
+    finally:
+        previous.Close()
 
 
 def get_autostart_command() -> str:
@@ -1351,6 +1379,20 @@ class LanBridgeLauncherApp:
             command=self.open_ai_config_dialog,
         )
         self.open_ai_cfg_btn.pack(side="right")
+
+        if self._is_win:
+            elevated = windows_admin()
+            row = tk.Frame(remote_card, bg="#FFFFFF", pady=6)
+            row.pack(fill="x")
+            tk.Label(row, text="Windows 权限", font=(ui_font, fs(9)), bg="#FFFFFF",
+                     fg="#64748B").pack(side="left", padx=(0, 8))
+            tk.Label(row, text="管理员" if elevated else "普通用户",
+                     font=(ui_font, fs(8), "bold"), bg="#FEF3C7" if elevated else "#F1F5F9",
+                     fg="#92400E" if elevated else "#334155", padx=6, pady=2).pack(side="left")
+            if not elevated:
+                FlatButton(row, text="以管理员身份重启", font=(ui_font, fs(9), "bold"),
+                           bg="#EFF6FF", fg="#2563EB", hover_bg="#DBEAFE", hover_fg="#1D4ED8",
+                           padx=10, pady=4, command=self.restart_as_admin).pack(side="right")
 
         if self._is_mac:
             tk.Frame(remote_card, height=1, bg="#F1F5F9").pack(fill="x", pady=(4, 0))
@@ -3621,6 +3663,27 @@ class LanBridgeLauncherApp:
             except Exception:
                 pass
 
+    def restart_as_admin(self):
+        if self._closing or self._svc_transitioning or windows_admin():
+            return
+        if self.ai_mgr and self.ai_mgr.get_status()["state"] in ("thinking", "acting", "aiming", "waiting_confirm"):
+            messagebox.showinfo("任务正在运行", "请先停止 AI 任务或等任务完成。", parent=self.root)
+            return
+        if not messagebox.askyesno(
+                "以管理员身份重启",
+                "远控会暂时断开。重启后，已授权的设备和 AI 能操作更多管理员窗口。\n"
+                "请只允许可信设备连接。退出后正常打开可恢复普通权限。\n\n是否继续？",
+                parent=self.root):
+            return
+        try:
+            if request_admin_restart(self.port):
+                self.quit_app()
+                return
+        except OSError as exc:
+            messagebox.showerror("启动失败", str(exc), parent=self.root)
+            return
+        messagebox.showinfo("未获得管理员权限", "当前服务保持运行。", parent=self.root)
+
     def quit_app(self):
         if self._closing:
             return
@@ -3701,6 +3764,7 @@ def main():
     parser.add_argument("--cli", action="store_true", help="以纯命令行/后台服务模式启动（不弹窗）")
     parser.add_argument("--port", type=int, default=None, help="监听端口（未指定时读取设置中的保存端口，默认 8787）")
     parser.add_argument("--self-test-updater", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--wait-for-instance", type=int, help=argparse.SUPPRESS)
     args, _ = parser.parse_known_args()
 
     if args.self_test_updater:
@@ -3765,6 +3829,8 @@ def main():
         except Exception:
             preferred_port = DEFAULT_PORT
 
+    if sys.platform == "win32" and args.wait_for_instance and windows_admin():
+        wait_for_instance(args.wait_for_instance)
     if not args.cli and try_wake_existing_instance(preferred_port):
         return
 

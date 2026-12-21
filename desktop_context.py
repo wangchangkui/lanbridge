@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import ctypes
 import re
 import shutil
 import subprocess
@@ -39,6 +40,18 @@ class Window:
     main: bool = False
     rect: Optional[tuple] = None
     product: str = ""
+    higher_integrity: bool = False
+
+    @property
+    def host_app(self):
+        # Embedded Chromium often has a generic executable and a product-specific
+        # FileDescription, e.g. "<application> WebHelper".
+        if self.key in ("browser", "webhelper", "cefhelper", "renderer", "helper"):
+            match = re.fullmatch(r"(.+?)\s+(?:web\s*helper|cef\s*helper|renderer|helper)(?:\s*\(.*\))?",
+                                 self.product, re.I)
+            if match:
+                return match.group(1)
+        return ""
 
     @property
     def key(self):
@@ -49,7 +62,7 @@ class Window:
         return self.handle, self.pid
 
     def mentioned(self, goal):
-        names = {self.key, self.app.casefold(), self.product.casefold()}
+        names = {self.key, self.app.casefold(), self.product.casefold(), self.host_app.casefold()}
         names.update(alias for alias, key in _ALIASES.items() if key == self.key)
         for name in names:
             if not name:
@@ -63,7 +76,7 @@ class Window:
         return False
 
     def matches(self, key):
-        return bool(key and key in (self.key, app_key(self.product)))
+        return bool(key and key in (self.key, app_key(self.product), app_key(self.host_app)))
 
     def on_monitor(self, mon):
         if not self.rect or self.minimized or self.hidden:
@@ -82,6 +95,8 @@ class Desktop:
 
     @property
     def native(self):
+        if self.front and self.front.host_app:
+            return True
         return bool(self.front and self.front.key and self.front.key not in (
             "chrome", "msedge", "chromium", "firefox", "brave", "opera", "vivaldi",
             "safari", "arc", "browser", "google chrome canary", "microsoft-edge", "google-chrome",
@@ -109,6 +124,8 @@ class Desktop:
                 "焦点": self.focus or "未知", "可定位控件": self.controls}
         if self.front and self.front.product:
             data["应用名称"] = self.front.product
+        if self.front and self.front.higher_integrity:
+            data["权限"] = "前台窗口权限高于 LanBridge，无法可靠发送键鼠输入"
         if self.front and not self.front.on_monitor(mon):
             data["提示"] = "前台窗口不在本次截图中，勿按该窗口注入坐标或文字"
         data["后台"] = [
@@ -139,8 +156,55 @@ def _product_name(path):
         return ""
 
 
-def _windows_desktop():
+def _integrity_level(process):
+    import win32con
+    import win32security
+
+    token = win32security.OpenProcessToken(process, win32con.TOKEN_QUERY)
+    try:
+        sid = win32security.GetTokenInformation(token, win32security.TokenIntegrityLevel)[0]
+        return sid.GetSubAuthority(sid.GetSubAuthorityCount() - 1)
+    finally:
+        token.Close()
+
+
+@lru_cache(maxsize=1)
+def windows_integrity():
+    if sys.platform == "win32":
+        import win32api
+        return _integrity_level(win32api.GetCurrentProcess())
+    return 0
+
+
+def windows_admin():
+    try:
+        return sys.platform == "win32" and windows_integrity() >= 0x3000
+    except Exception:
+        return False
+
+
+def _windows_process(pid):
+    """Query just the image name and token level. No process memory access."""
     import win32api
+
+    proc = win32api.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        size = ctypes.c_ulong(len(buf))
+        ok = ctypes.windll.kernel32.QueryFullProcessImageNameW(
+            ctypes.c_void_p(int(proc)), 0, buf, ctypes.byref(size))
+        path = buf.value if ok else ""
+        try:
+            higher = _integrity_level(proc) > windows_integrity()
+        except Exception:
+            # Token information may be unavailable even for a readable image.
+            higher = False
+        return os.path.basename(path), _product_name(path) if path else "", higher
+    finally:
+        proc.Close()
+
+
+def _windows_desktop():
     import win32con
     import win32gui as gui
     import win32process
@@ -154,6 +218,9 @@ def _windows_desktop():
             front = hwnd == foreground
             visible = bool(gui.IsWindowVisible(hwnd))
             title = gui.GetWindowText(hwnd).strip()
+            rect = gui.GetWindowRect(hwnd)
+            if not front and visible and not gui.IsIconic(hwnd) and (rect[2] <= rect[0] or rect[3] <= rect[1]):
+                return
             # Ignore shell helpers, untitled popups and arbitrary hidden windows.
             if not front and (not title or
                               gui.GetWindow(hwnd, win32con.GW_OWNER) or
@@ -162,19 +229,14 @@ def _windows_desktop():
             pid = win32process.GetWindowThreadProcessId(hwnd)[1]
             if pid not in processes:
                 try:
-                    proc = win32api.OpenProcess(0x410, False, pid)
-                    try:
-                        path = win32process.GetModuleFileNameEx(proc, 0)
-                        processes[pid] = os.path.basename(path), _product_name(path)
-                    finally:
-                        proc.Close()
+                    processes[pid] = _windows_process(pid)
                 except Exception:
-                    processes[pid] = "", ""
-            app, product = processes[pid]
+                    processes[pid] = "", "", False
+            app, product, higher = processes[pid]
             main = bool(title and (title.casefold() == product.casefold() or app_key(title) == app_key(app)))
             if not front and (not app or (not visible and not main)):
                 return
-            w = Window(hwnd, pid, app, bool(gui.IsIconic(hwnd)), not visible, main, gui.GetWindowRect(hwnd), product)
+            w = Window(hwnd, pid, app, bool(gui.IsIconic(hwnd)), not visible, main, rect, product, higher)
             if front:
                 result.front = w
             else:
