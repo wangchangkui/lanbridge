@@ -35,14 +35,20 @@ def _verdict(raw):
 
 def _units(coords, mode, size):
     scale = {"norm_1000": (1000, 1000), "norm_1": (1, 1), "pixel": size}.get(mode)
-    if not scale or any(type(v) not in (float, int) or not 0 <= v <= scale[i % 2]
-                        or (mode != "norm_1" and type(v) is not int) for i, v in enumerate(coords)):
+    # Vision models frequently serialize a measured pixel as 512.0. A numeric
+    # coordinate remains unambiguous after JSON parsing, so reject booleans and
+    # non-finite values while accepting both integer and decimal numbers.
+    if not scale or any(type(v) not in (float, int) or not math.isfinite(v)
+                        or not 0 <= v <= scale[i % 2] for i, v in enumerate(coords)):
         return None
     return tuple(v / scale[i % 2] for i, v in enumerate(coords))
 
 
 def _bounds(result, mode, size):
-    if not result or set(result) != {"found", "bbox_2d"} or result["found"] is not True:
+    if not result or result.get("found") is not True or "bbox_2d" not in result:
+        return None
+    # Do not let a read-only verifier smuggle an action back into the executor.
+    if any(key in result for key in ("action", "click", "type", "text", "keys", "command")):
         return None
     coords = result["bbox_2d"]
     if not isinstance(coords, list) or len(coords) != 4:
@@ -142,7 +148,8 @@ class ClickView:
             inside = left * cw <= ax < right * cw and (top - index) * ch <= ay < (bottom - index) * ch
             x = (left + right) / 2
             y = (top + bottom) / (2 * len(self.regions))
-        elif result and set(result) == {"found", "x", "y"} and result["found"] is True:
+        elif (result and result.get("found") is True and "x" in result and "y" in result
+              and not any(key in result for key in ("action", "click", "type", "text", "keys", "command"))):
             # Compatibility with providers that still return a centre without bounds.
             pair = _units((result["x"], result["y"]), mode, self.image_size)
             if not pair:

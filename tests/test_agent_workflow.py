@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 from PIL import Image, ImageDraw
 
-from agent_workflow import Workflow, control_for
+from agent_workflow import Workflow, control_for, nearby_control
 from ai_agent import _action_points
 from coordinate_calibration import CoordinateCalibration, measure, chart, MARKS, SIZE
 from desktop_context import Desktop, Window
@@ -64,6 +64,12 @@ class CalibrationTests(unittest.TestCase):
 
 
 class ProgressTests(unittest.TestCase):
+    def test_nearby_control_binds_unique_visible_target(self):
+        controls = [{"ref": "w1-1", "target": "启动", "role": "button", "center_1000": [500, 500]},
+                    {"ref": "w1-2", "target": "设置", "role": "button", "center_1000": [800, 500]}]
+        self.assertEqual(nearby_control({"action": "click", "aim": "启动按钮"}, controls, (.51, .49))["ref"], "w1-1")
+        self.assertIsNone(nearby_control({"action": "click", "aim": "未知"}, controls, (.5, .5)))
+
     def test_name_binding_requires_unique_live_non_disabled_control(self):
         c = dict(role="button", target="Open", ref="p8", scope="Invoice")
         data = dict(action="click", aim=" Open ", x=4, y=3)

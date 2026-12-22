@@ -115,6 +115,12 @@ class TargetingTests(unittest.TestCase):
         self.assertEqual(screen_box('{"found":true,"bbox_2d":[960,540,1600,900]}',"pixel",self.image.size),
                          (.375,.375,.625,.625))
 
+    def test_verifier_accepts_decimal_coordinates_and_safe_metadata(self):
+        view = ClickView.build(self.image, (.5, .5), None, "norm_1000")
+        result = view.resolve('{"found":true,"bbox_2d":[450.0,450.0,550.0,550.0],"confidence":0.91}')
+        self.assertIsNotNone(result)
+        self.assertIsNone(view.resolve('{"found":true,"bbox_2d":[450.0,450.0,550.0,550.0],"action":"click"}'))
+
     def test_wide_recovery_crop_and_screen_edge_target(self):
         view = ClickView.build(self.image, (.5, .5), None, "norm_1000", bounds=(.4, .46, .6, .54))
         self.assertEqual(view.size, (768, 256))

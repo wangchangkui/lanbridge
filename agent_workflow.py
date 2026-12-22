@@ -50,6 +50,42 @@ def control_for(proposal, controls):
     return matches[0], ""
 
 
+def nearby_control(proposal, controls, point):
+    """Bind a visual proposal to one accessible control when text and position agree.
+
+    This is intentionally stricter than fuzzy activation. It requires one unique
+    named control, the requested role when present, and a center close to the
+    model's current screenshot point. The coordinate is only used to disambiguate
+    a control and is never sent to the mouse injector.
+    """
+    if not point or point[0] is None or proposal.get("ref") or proposal.get("selector"):
+        return None
+    if proposal.get("action") not in (*CLICK_ACTIONS, "type"):
+        return None
+    wanted = norm(proposal.get("target") or proposal.get("name") or proposal.get("aim"))
+    role = norm(proposal.get("role"))
+    if not wanted:
+        return None
+    matches = []
+    for control in controls:
+        target = norm(control.get("target"))
+        if not target or not (wanted == target or wanted in target or target in wanted):
+            continue
+        if role and role != norm(control.get("role")) and {role, norm(control.get("role"))} != {"textbox", "searchbox"}:
+            continue
+        center = control.get("center_1000")
+        if not isinstance(center, (list, tuple)) or len(center) != 2:
+            continue
+        try:
+            distance = ((float(center[0]) / 1000 - point[0]) ** 2 +
+                        (float(center[1]) / 1000 - point[1]) ** 2) ** .5
+        except (TypeError, ValueError):
+            continue
+        if distance <= .14:
+            matches.append(control)
+    return matches[0] if len(matches) == 1 else None
+
+
 def _patch(image, point):
     if point is None:
         return None

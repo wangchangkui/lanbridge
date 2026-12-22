@@ -24,7 +24,7 @@ from PIL import Image
 from agent_context import (MAX_IMAGE_SIDE, FrameHistory, TaskMemory, detail_bounds, detail_frame,
                            full_frame, is_size_error, read_detail)
 from agent_skills import CLICK_ACTIONS, ClickHistory, TaskSkills, observation_prompt
-from agent_workflow import Workflow, control_for
+from agent_workflow import Workflow, control_for, nearby_control
 from agent_read_progress import ReadProgress
 from agent_stream import ModelOutputError, StreamTurn, _check_finish
 from agent_decision import high_risk, independent_decision, plan_queue
@@ -2702,6 +2702,21 @@ class ComputerUseAgentManager:
                     points = ((None, None), None) if uses_ref else _action_points(parsed, img_w, img_h, coord_mode)
                 except (TypeError, ValueError, OverflowError):
                     points = None
+                # A unique visible UIA control is a stronger grounding result than
+                # a second vision pass. Use the model point only to disambiguate
+                # nearby same-named controls, then execute through the control tree.
+                if (points is not None and not uses_ref and act in CLICK_ACTIONS
+                        and desktop.controls):
+                    candidate = nearby_control(original, desktop.controls, points[0])
+                    if candidate and candidate.get("ref"):
+                        parsed = dict(parsed)
+                        parsed["ref"] = candidate["ref"]
+                        for key in ("target", "role", "scope", "automation_id"):
+                            if candidate.get(key) and not parsed.get(key):
+                                parsed[key] = candidate[key]
+                        uses_ref = True
+                        semantic = True
+                        points = ((None, None), None)
                 self._record_model_output(step_idx, original, desktop, model_started, (img_w, img_h),
                                           mon, coord_mode, points, memory.private, planning=turn.describe())
 
