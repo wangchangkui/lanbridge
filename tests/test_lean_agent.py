@@ -8,7 +8,7 @@ from PIL import Image
 import lean_agent
 from ai_agent import ComputerUseAgentManager, _build_default_config
 from desktop_context import Desktop, Window
-from screen_marks import Mark, _segments_from_words, find_mark
+from screen_marks import Mark, _segments_from_words, detect_marks, find_mark
 from wechat_skill import parse_wechat_send
 
 
@@ -65,6 +65,15 @@ class SegmentTests(unittest.TestCase):
     def test_find_mark_prefers_exact(self):
         marks = [Mark(1, "张三丰", (0, 0, 1, 1)), Mark(2, "张三", (0, 0, 1, 1))]
         self.assertEqual(find_mark(marks, "张三").id, 2)
+
+    def test_detect_marks_prioritizes_foreground_bottom_over_background(self):
+        bg = [(f"背景{i}", (10, i * 2, 60, i * 2 + 12)) for i in range(180)]
+        fg = [("顶部标题", (500, 420, 580, 440)), ("底部按钮", (500, 880, 580, 900))]
+        with patch("screen_marks._ocr_windows", return_value=bg + fg), \
+             patch("screen_marks.sys.platform", "win32"):
+            marks = detect_marks(Image.new("RGB", (1000, 1000)), limit=40, front_box=(450, 400, 950, 950))
+        texts = [m.text for m in marks]
+        self.assertEqual(texts[:2], ["顶部标题", "底部按钮"])
 
 
 class LeanLoopTests(unittest.TestCase):
@@ -127,6 +136,34 @@ class LeanLoopTests(unittest.TestCase):
         self.run_task(['{"action":"scroll","direction":"down","amount":2}', '{"action":"done","summary":"ok"}'])
         wheel = [c.args[1] for c in self.remote.injector.inject_mouse.call_args_list if c.args[1]["a"] == "wheel"][0]
         self.assertEqual((wheel["x"], wheel["y"], wheel["dy"]), (0.5, 0.25, -240))
+
+    def test_consecutive_scrolls_keep_cross_screen_notes_without_false_ban(self):
+        status = self.run_task([
+            '{"action":"scroll","direction":"down","amount":4,"note":"首屏：项目介绍"}',
+            '{"action":"scroll","direction":"down","amount":4,"note":"次屏：安装步骤"}',
+            '{"action":"scroll","direction":"down","amount":4,"note":"末屏：常见问题"}',
+            '{"action":"done","summary":"共三部分"}',
+        ], instruction="总结整页")
+        self.assertEqual(status["state"], "completed")
+        last_prompt = self.model.call_args_list[3].args[2]
+        self.assertNotIn("禁止再做", last_prompt)
+        self.assertIn("首屏：项目介绍", last_prompt)
+        self.assertIn("次屏：安装步骤", last_prompt)
+        self.assertIn("末屏：常见问题", last_prompt)
+
+    def test_scroll_oscillation_locks_and_stops_runaway_ping_pong(self):
+        status = self.run_task([
+            '{"action":"scroll","direction":"down","amount":4}',
+            '{"action":"scroll","direction":"up","amount":4}',
+            '{"action":"scroll","direction":"down","amount":4}',
+            '{"action":"scroll","direction":"up","amount":4}',
+            '{"action":"scroll","direction":"down","amount":4}',
+            '{"action":"scroll","direction":"up","amount":4}',
+        ], instruction="来回滚测试")
+        self.assertEqual(status["state"], "stopped")
+        self.assertLessEqual(status["step"], 6)
+        wheels = [c for c in self.remote.injector.inject_mouse.call_args_list if c.args[1]["a"] == "wheel"]
+        self.assertEqual(len(wheels), 4)
 
     def test_bad_output_is_retried_then_recovers(self):
         status = self.run_task(["我觉得应该点击", '{"action":"done","summary":"完成"}'])

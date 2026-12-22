@@ -14,7 +14,7 @@ _FIELDS = (
     "action", "observation", "thought", "expected", "plan", "summary", "ref", "target", "name",
     "role", "scope", "automation_id", "checked", "aim", "coord_mode", "x", "y", "to_x", "to_y",
     "bbox_2d", "bbox", "box", "point", "coordinate", "button", "direction", "amount", "keys",
-    "key", "purpose", "clear_first", "press_enter", "enter", "mark", "to",
+    "key", "purpose", "clear_first", "press_enter", "enter", "mark", "to", "note",
     "window_id", "app", "offset", "seconds",
 )
 _SECRET = re.compile(

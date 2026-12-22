@@ -252,8 +252,9 @@ def _ocr_rapid(image: Image.Image):
     return segments
 
 
-def detect_marks(image: Image.Image, limit: int = 160, upscale: float = 1.5) -> List[Mark]:
-    """Return numbered text targets in screenshot pixel space. Never raises."""
+def detect_marks(image: Image.Image, limit: int = 180, upscale: float = 1.5, front_box=None) -> List[Mark]:
+    """Return numbered text targets in screenshot pixel space.
+    Prioritizes the foreground window (and samples evenly if overflowing) so bottom items are never cut off."""
     segments = None
     if sys.platform == "win32" and not _WIN.failed:
         try:
@@ -269,16 +270,27 @@ def detect_marks(image: Image.Image, limit: int = 160, upscale: float = 1.5) -> 
     if not segments:
         return []
     # Reading order: top-to-bottom bands, then left-to-right.
-    segments.sort(key=lambda s: (round(s[1][1] / 12), s[1][0]))
-    marks = []
+    valid = []
     for text, box in segments:
         l, t, r, b = box
         if r - l < 4 or b - t < 4 or not _MEANINGFUL.search(text):
             continue
-        marks.append(Mark(len(marks) + 1, text[:40], box))
-        if len(marks) >= limit:
-            break
-    return marks
+        valid.append((text[:40], box))
+    valid.sort(key=lambda s: (round(s[1][1] / 12), s[1][0]))
+
+    if front_box:
+        fl, ft, fr, fb = front_box
+        inside = [s for s in valid if fl <= (s[1][0] + s[1][2]) * 0.5 <= fr and ft <= (s[1][1] + s[1][3]) * 0.5 <= fb]
+        outside = [s for s in valid if s not in inside]
+        if len(inside) > limit:
+            selected = [inside[i * len(inside) // limit] for i in range(limit)]
+        else:
+            bg_quota = max(0, min(30, limit - len(inside)))
+            selected = inside + outside[:bg_quota]
+    else:
+        selected = [valid[i * len(valid) // limit] for i in range(limit)] if len(valid) > limit else valid
+
+    return [Mark(idx + 1, text, box) for idx, (text, box) in enumerate(selected)]
 
 
 def _font(size: int):
@@ -314,7 +326,7 @@ def annotate(model_image: Image.Image, marks: Sequence[Mark], scale: float) -> I
     return img
 
 
-def marks_prompt(marks: Sequence[Mark], to_unit, limit: int = 120, front_box=None) -> str:
+def marks_prompt(marks: Sequence[Mark], to_unit, limit: int = 160, front_box=None) -> str:
     """`to_unit(cx, cy)` converts a screenshot-pixel centre to the model's coordinate unit.
     Marks inside the foreground window are listed first; background text is clearly separated."""
     if not marks:
