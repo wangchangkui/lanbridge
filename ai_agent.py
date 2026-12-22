@@ -37,6 +37,7 @@ from coordinate_calibration import CoordinateCalibration, LABELS
 from desktop_context import app_key, focus_window, foreground_matches, observe_desktop, read_desktop, windows_admin
 from windows_apps import destination_visible, parse_launch, resolve_app
 from model_trace import model_entry
+from lean_agent import LeanAgent
 
 from net_utils import get_lan_addresses
 from remote_control import (
@@ -365,6 +366,9 @@ def _build_default_config() -> Dict[str, Any]:
             # default of 15 are migrated below.
             "max_steps": 0,
             "step_delay_ms": 650,
+            # "lean": one model call per step with OCR marks (default).
+            # "classic": the previous multi-model verified loop.
+            "engine": "lean",
         },
     }
 
@@ -1871,6 +1875,11 @@ class ComputerUseAgentManager:
             ],
         }
         # Keep vendor extensions off local and third-party compatible endpoints.
+        if (proto == "openai_chat" and prof.get("_no_think")
+                and _is_local_or_lan_url(base_url)):
+            # Local Qwen-style reasoning models spend 5-20 s per step "thinking" and can
+            # exhaust max_tokens before emitting the action. vLLM / llama.cpp / Strata honour this.
+            body["chat_template_kwargs"] = {"enable_thinking": False}
         if proto == "openai_chat" and urllib.parse.urlsplit(url).hostname == "api.deepseek.com":
             body["response_format"] = {"type": "json_object"}
             short = prof.get("_read_only") or prof.get("_retry_output")
@@ -2361,6 +2370,8 @@ class ComputerUseAgentManager:
             if self._quick:
                 with physical_desktop_coordinates():
                     self._instant_command(monitor_id)
+            elif str(agent_cfg.get("engine") or "lean").lower() != "classic":
+                LeanAgent(self).run(instruction, monitor_id, prof, agent_cfg)
             else:
                 self._run_agent_loop(instruction, monitor_id, prof, agent_cfg)
         except _TaskStopped:

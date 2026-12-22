@@ -22,6 +22,8 @@ class AgentTaskTests(unittest.TestCase):
         self.config = _build_default_config()
         # These scripted actions do not include independent read-only verdicts.
         self.config["decision_profile_id"] = "local"
+        # These fixtures exercise the classic verified loop; the lean loop has its own tests.
+        self.config["agent"]["engine"] = "classic"
         db = Mock()
         db.get_kv.side_effect = lambda *_: json.dumps(self.config)
         self.remote = Mock(active_count=0)

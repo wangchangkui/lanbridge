@@ -14,7 +14,8 @@ _FIELDS = (
     "action", "observation", "thought", "expected", "plan", "summary", "ref", "target", "name",
     "role", "scope", "automation_id", "checked", "aim", "coord_mode", "x", "y", "to_x", "to_y",
     "bbox_2d", "bbox", "box", "point", "coordinate", "button", "direction", "amount", "keys",
-    "key", "purpose", "clear_first", "press_enter", "window_id", "app", "offset", "seconds",
+    "key", "purpose", "clear_first", "press_enter", "enter", "mark", "to",
+    "window_id", "app", "offset", "seconds",
 )
 _SECRET = re.compile(
     r"密码|验证码|口令|密钥|密码框|password|passcode|secret|bearer\s|api[ _-]?key|access[ _-]?token|"
@@ -52,6 +53,8 @@ def _public_fields(parsed, private):
             output[key] = sanitized
     if "text" in parsed:
         output["text"] = f"已隐藏（{len(str(parsed['text']))} 字符）"
+    if "message" in parsed:
+        output["message"] = f"已隐藏（{len(str(parsed['message']))} 字符）"
     if "selector" in parsed:
         output["selector"] = "已提供 CSS 选择器"
     if "keyword" in parsed:

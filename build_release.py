@@ -87,6 +87,14 @@ def build_windows(version: str, release_dir: str, dist_dir: str):
         "win32security",
         "--hidden-import",
         "win32event",
+        "--hidden-import",
+        "win32api",
+        "--hidden-import",
+        "win32gui",
+        "--hidden-import",
+        "win32process",
+        "--hidden-import",
+        "win32con",
         *playwright_args(),
         "--collect-submodules",
         "lb_freefall",
@@ -496,7 +504,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Build standalone Windows / macOS (.dmg) / Linux release for LanBridge"
     )
-    parser.add_argument("--version", default="v1.10.0", help="Release version tag, e.g. v1.10.0")
+    parser.add_argument("--version", default="v1.11.0", help="Release version tag, e.g. v1.11.0")
     args = parser.parse_args()
     version = args.version.strip()
     _stamp_version_file(version)
