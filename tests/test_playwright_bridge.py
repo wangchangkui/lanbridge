@@ -1,5 +1,6 @@
 """Offline integration tests. No personal profiles, external sites or host input."""
 import socket
+from pathlib import Path
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -44,6 +45,154 @@ class BrowserTests(unittest.TestCase):
         self.snapshot = PageControls()
         self.addCleanup(self.snapshot.clear)
         self.stop = threading.Event()
+
+    def test_phone_chat_controls_preserve_viewport_and_never_stop_on_submit(self):
+        # Load the shipped drawer, but no network, physical input, or remote desktop.
+        root = Path(__file__).resolve().parents[1]
+        html = (root / "templates/index.html").read_text(encoding="utf-8")
+        page = self.page
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        page.set_default_timeout(4000)
+        page.set_viewport_size(dict(width=375, height=812))
+        page.set_content(html[html.index('<div id="remoteStageWrap"'):].split("<script")[0])
+        page.add_style_tag(path=str(root / "static/css/style.css"))
+        page.evaluate("""() => {
+            document.body.replaceChildren(document.getElementById('remoteStageWrap'));
+            document.body.className = "remote-connected";
+            remoteStageWrap.hidden = false;
+            window.LanBridgeRemote = {isConnected: () => true};
+            window.calls = [];
+            const task = {task_id:"", state:"idle", step:0, updated_at:1, messages:[], model_log:[], steps_log:[]};
+            window.fetch = async (url, opts) => {
+                const data = JSON.parse(opts.body || "{}");
+                if (opts.method === "POST") {
+                    calls.push([url, data, opts.headers["X-LanBridge-Conversation"]]);
+                    task.updated_at++;
+                    task.task_id = "one";
+                    task.state = data.action === "pause" ? "paused" : url.endsWith("/stop") ? "stopped" : "thinking";
+                    task.messages.push({role:"user",text:data.text || data.instruction || data.action});
+                    task.steps_log = Array.from({length:60}, (_,i) => ({step:i+1,action:"测试步骤"}));
+                }
+                return new Response(JSON.stringify({ok:true,task,capabilities:{}}));
+            };
+        }""")
+        page.add_script_tag(path=str(root / "static/js/ai_control.js"))
+        page.click("#ctrlModeAiBtn")
+        height = page.locator("#remoteViewport").evaluate("e => e.clientHeight")
+        page.fill("#aiPromptInput", "查日历")
+        page.click("#aiRunBtn")
+        page.click("#aiPauseBtn")
+        page.wait_for_function("aiPauseBtn.textContent === '继续'")
+        page.fill("#aiPromptInput", "只查周五")
+        page.press("#aiPromptInput", "Enter")
+        page.wait_for_function("aiMessages.innerText.includes('只查周五')")
+        page.click("#aiLogTab")
+        self.assertEqual(page.locator("#remoteViewport").evaluate("e => e.clientHeight"), height)
+        self.assertTrue(page.locator("#aiOperationLogList").evaluate("e => e.clientHeight < e.scrollHeight"))
+        page.set_viewport_size(dict(width=844, height=390))
+        desktop = page.locator("#remoteViewport").bounding_box()
+        drawer = page.locator("#remoteAiDrawer").bounding_box()
+        self.assertLessEqual(desktop["x"] + desktop["width"], drawer["x"] + 1)
+        page.click("#aiChatTab")
+        page.click("#aiStopBtn")
+        page.wait_for_function("aiStopBtn.hidden")
+        calls = page.evaluate("calls")
+        self.assertEqual([c[0] for c in calls], ["/api/ai/start", "/api/ai/control", "/api/ai/control", "/api/ai/stop"])
+        self.assertEqual(calls[2][1], dict(action="steer", task_id="one", text="只查周五"))
+        self.assertRegex(calls[0][2], "^[a-f0-9]{32}$")
+        self.assertEqual(len({c[2] for c in calls}), 1)
+        self.assertEqual(errors, [])
+
+    def test_phone_frame_viewer_is_lazy_step_specific_and_clears_on_disconnect(self):
+        root = Path(__file__).resolve().parents[1]
+        html = (root / "templates/index.html").read_text(encoding="utf-8")
+        page = self.page
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        page.set_default_timeout(4000)
+        page.set_viewport_size(dict(width=375, height=812))
+        page.set_content(html[html.index('<div id="remoteStageWrap"'):].split("<script")[0])
+        page.add_style_tag(path=str(root / "static/css/style.css"))
+        page.evaluate("""() => {
+            document.body.replaceChildren(document.getElementById('remoteStageWrap'));
+            document.body.className = "remote-connected";
+            remoteStageWrap.hidden = false;
+            window.LanBridgeRemote = {isConnected: () => true, getToken: () => "test"};
+            window.calls = [];
+            const entry = {step:3, monitor_id:1, image:[960,540], screen:[1920,1080],elapsed_ms:8300,
+                output:{action:"click",aim:"启动游戏"}, points:[{percent:[75,70],pixel:[1440,756]}],
+                calibration:"自动校准 · 0–1000", target_box:[67,65,16,10], progress:[1,3]};
+            window.task = {task_id:"test", state:"paused", step:3, updated_at:3, messages:[],
+                model_log:[entry], steps_log:[
+                    {step:1, kind:"observation", x:.52, y:.7, action:"局部复核通过"},
+                    {step:3, kind:"retry", action:"未能确认唯一完整目标，未点击"}],
+                frames:{1:{screen:1}, 3:{screen:2, review:3, monitor_id:1,
+                    areas:[[65,60,20,20],[10,20,20,20]]}}};
+            window.fetch = async (url, opts) => {
+                if (!url.includes("/frame/")) return new Response(JSON.stringify({ok:true, task, capabilities:{}}));
+                calls.push([url, opts.cache, opts.headers.Authorization, opts.headers['X-LanBridge-Conversation']]);
+                const crop = url.includes('/review/');
+                const canvas = document.createElement("canvas");
+                canvas.width = crop ? 384 : 960;
+                canvas.height = crop ? 432 : 540;
+                const ctx = canvas.getContext("2d");
+                ctx.fillStyle = "#b7c8db";
+                ctx.fillRect(0,0,960,540);
+                ctx.fillStyle = "#ffffff";
+                ctx.fillRect(50,40,860,460);
+                ctx.fillStyle = "#243954";
+                ctx.font = "32px sans-serif";
+                ctx.fillText("测试画面",100,100);
+                ctx.fillStyle = "#146465";
+                ctx.fillRect(640,350,160,56);
+                ctx.fillStyle = "white";
+                ctx.fillText("启动游戏",655,390);
+                return new Response(await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg")));
+            };
+        }""")
+        page.add_script_tag(path=str(root / "static/js/ai_control.js"))
+        page.click("#ctrlModeAiBtn")
+        page.click("#aiLogTab")
+        page.wait_for_selector("#aiFramesOpen")
+        self.assertEqual(page.evaluate("calls"), [])
+        page.click("#aiOperationLogList [data-step='3'] .ai-step-frame")
+        page.wait_for_selector("#aiFrameImage")
+        self.assertIn("未点击", page.inner_text("#aiFrameInfo"))
+        self.assertIn("显示器 2 · 960×540", page.inner_text("#aiFrameSize"))
+        self.assertEqual(page.locator("#aiFrameOverlay .frame-area").count(), 2)
+        self.assertEqual(page.eval_on_selector("#aiFrameOverlay .frame-bound", "e=>e.style.width"), "16%")
+        self.assertEqual(page.eval_on_selector("#aiFrameOverlay .frame-proposal", "e=>e.style.left"), "75%")
+        page.click("#aiFramePlus")
+        self.assertTrue(page.eval_on_selector("#aiFrameStage", "e=>e.scrollWidth>e.clientWidth"))
+        page.click("#aiFrameMarks")
+        self.assertFalse(page.is_visible("#aiFrameOverlay"))
+        self.assertEqual(len(page.evaluate("calls")), 1)
+        page.click("#aiFrameCrop")
+        page.wait_for_function("aiFrameSize.innerText.includes('384×432')")
+        self.assertEqual(page.evaluate("calls[1].slice(0,3)"), ["/api/ai/frame/test/3/review/3","no-store","Bearer test"])
+        self.assertRegex(page.evaluate("calls[1][3]"), "^[a-f0-9]{32}$")
+        page.click("#aiFramePrev")
+        page.wait_for_function("aiFrameStep.value === '1' && !aiFrameSheet.hidden")
+        self.assertTrue(page.is_hidden("#aiFrameCrop"))
+        self.assertEqual(page.locator("#aiFrameOverlay .frame-checked").count(), 1)
+        page.click("#aiFrameNext")
+        page.click("#aiFrameMarks")
+        for width, height in [(320, 640), (844, 390)]:
+            page.set_viewport_size(dict(width=width, height=height))
+            page.wait_for_selector("#aiFrameImage")
+            self.assertTrue(page.eval_on_selector("#aiFrameDialog",
+                "e=>e.scrollWidth<=e.clientWidth && e.scrollHeight<=e.clientHeight"))
+        page.click("#aiFrameClose")
+        page.click("#aiModelOpen")
+        self.assertIn("自动校准",page.inner_text("#aiModelBody"))
+        self.assertIn("已核实 1 / 3",page.inner_text("#aiModelBody"))
+        page.click("#aiModelFrame")
+        page.wait_for_selector("#aiFrameImage")
+        page.evaluate("LanBridgeAI.onRemoteDisconnected()")
+        self.assertFalse(page.is_visible("#aiFrameDialog"))
+        self.assertIsNone(page.get_attribute("#aiFrameImage", "src"))
+        self.assertEqual(errors, [])
 
     def test_identical_controls_by_row_and_desired_state(self):
         _, controls = self.snapshot.observe(self.page)

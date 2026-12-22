@@ -88,6 +88,8 @@ def build_windows(version: str, release_dir: str, dist_dir: str):
         "--hidden-import",
         "win32event",
         *playwright_args(),
+        "--collect-submodules",
+        "lb_freefall",
         "--hidden-import",
         "uiautomation",
         "--collect-binaries",
@@ -287,6 +289,8 @@ def build_macos(version: str, release_dir: str, dist_dir: str, build_dir: str):
         "--collect-data",
         "certifi",
         *playwright_args(),
+        "--collect-submodules",
+        "lb_freefall",
         "--hidden-import",
         "Quartz",
         os.path.join(ROOT_DIR, "launcher.py"),
@@ -396,6 +400,8 @@ def build_linux(version: str, release_dir: str, dist_dir: str):
         "--collect-data",
         "certifi",
         *playwright_args(),
+        "--collect-submodules",
+        "lb_freefall",
         os.path.join(ROOT_DIR, "launcher.py"),
     ]
     print(f"Running PyInstaller (Linux {arch}):", " ".join(cmd))

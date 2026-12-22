@@ -29,6 +29,31 @@ class AppTests(unittest.TestCase):
         self.assertFalse(destination_visible("Arcade", front, entry))
         self.assertTrue(destination_visible("目标", Window(3, 4, "Game.exe", product="目标行动"), entry))
 
+    def test_primary_helper_wins_over_tray_splash_and_disabled_windows(self):
+        app = AppEntry("example", "example.exe")
+        hidden = Window(11, 12, "example.exe", main=True, hidden=True)
+        splash = Window(13, 12, "example.exe")
+        disabled = Window(14, 12, "example.exe", main=True, activatable=False)
+        empty = Window(16, 12, "example.exe", main=True, rect=(0, 0, 0, 0))
+        helper = Window(17, 18, "browser.exe", product="Example WebHelper", main=True)
+        desktop = Desktop(splash, [hidden, disabled, empty, helper])
+        self.assertEqual(app.candidates(desktop), [helper])
+        self.assertFalse(app.candidates(Desktop(None, [hidden, disabled, empty])))
+
+    def test_uia_focus_validates_ownership_and_level(self):
+        from ui_automation import WindowsUIAutomationBackend
+        backend = WindowsUIAutomationBackend()
+        backend._uia = Mock()
+        control = backend._uia.ControlFromHandle.return_value
+        control.NativeWindowHandle, control.ProcessId = 22, 10
+        control.IsOffscreen, control.IsEnabled = False, True
+        self.assertFalse(backend.request_window_focus(Window(22, 10, "App", higher_integrity=True)))
+        self.assertFalse(backend.request_window_focus(Window(22, 99, "App")))
+        self.assertFalse(backend.request_window_focus(Window(21, 10, "App")))
+        control.SetFocus.assert_not_called()
+        self.assertTrue(backend.request_window_focus(Window(22, 10, "App")))
+        control.SetFocus.assert_called_once_with()
+
     def test_conflicting_targets_and_arguments_are_not_auto_launched(self):
         link = AppEntry("desk", r"D:\Desk.exe", "Desk.lnk")
         reg = AppEntry("desk", r"d:\DESK.exe")

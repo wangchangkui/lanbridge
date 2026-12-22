@@ -2,8 +2,18 @@
   "use strict";
 
   const CTRL_MODE_STORAGE_KEY = "lanbridge_remote_ctrl_mode_v1";
-  const DEFAULT_PROMPT_PLACEHOLDER = "输入或语音操控电脑...";
-  const ACTIVE_STATES = new Set(["transcribing", "thinking", "aiming", "acting", "waiting_confirm"]);
+  const DEFAULT_PROMPT_PLACEHOLDER = "输入指令或追问…";
+  const ACTIVE_STATES = new Set(["transcribing", "thinking", "aiming", "acting", "waiting_confirm", "paused"]);
+  const conversation = (() => {
+    const key = "lanbridge_conversation_v1";
+    try {
+      const saved = localStorage.getItem(key);
+      if (/^[0-9a-f]{32}$/.test(saved)) return saved;
+    } catch (_) {}
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, "0")).join("");
+    try { localStorage.setItem(key, id); } catch (_) {}
+    return id;
+  })();
   const NativeSpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition || null;
 
   const aiState = {
@@ -14,7 +24,11 @@
     followModel: true,
     topPillOverride: null,
     lastErrorToastKey: "",
-    lastSubmittedPrompt: "",
+    guide: null,
+    capabilities: {},
+    messageStamp: "",
+    voiceTarget: null,
+    voicePause: null,
     pollTimer: null,
     hudHideTimer: null,
     pillResetTimer: null,
@@ -48,6 +62,7 @@
 
   function getAuthHeaders(extra) {
     const headers = Object.assign({}, extra || {});
+    headers["X-LanBridge-Conversation"] = conversation;
     const tok =
       window.LanBridgeRemote && typeof window.LanBridgeRemote.getToken === "function"
         ? window.LanBridgeRemote.getToken()
@@ -128,6 +143,13 @@
     try {
       const data = await aiFetchJson("/api/ai/capabilities");
       const c = data.capabilities || {};
+      aiState.capabilities = c;
+      const linuxBlocked = c.linux_input && !(c.linux_input.xdotool && c.linux_input.display);
+      qs("aiQuickPanel").querySelector("p").textContent = linuxBlocked
+        ? "此电脑缺少 X11 图形会话或 xdotool，暂时无法使用本机快捷指令。"
+        : "点击后直接操作当前窗口，不调用模型。网页指令需要浏览器位于前台。";
+      for (const button of document.querySelectorAll("[data-quick]")) button.disabled = Boolean(linuxBlocked);
+      renderOptions();
       const pw = c.playwright || {};
       const status = !pw.driver ? "Playwright 驱动不可用" : pw.connected ? "Playwright 已连接"
         : pw.browser ? "Playwright 就绪" : "未检测到 Edge / Chrome / Chromium";
@@ -176,7 +198,9 @@
     const persist = !opts || opts.persist !== false;
     aiState.aiMode = isAi;
     if (!isAi && dom.aiPermissionDialog?.open) dom.aiPermissionDialog.close();
+    if (!isAi) frameViewer.close();
     if (!isAi && dom.aiModelDialog?.open) dom.aiModelDialog.close();
+    if (!isAi && qs("aiToolsDialog").open) qs("aiToolsDialog").close();
 
     if (persist) {
       try {
@@ -404,6 +428,9 @@
       return;
     }
 
+    aiState.voiceTarget = isTaskRunning() ? aiState.task.task_id : "";
+    aiState.voicePause = aiState.voiceTarget && aiState.task.state !== "paused"
+      ? control("pause") : Promise.resolve(true);
     // Layer 1: Zero-Config Browser/OS Native Streaming SpeechRecognition (iOS Siri / macOS / Chrome / Edge)
     if (NativeSpeechRecognition && !aiState.nativeFailedToFallback) {
       try {
@@ -461,6 +488,7 @@
         };
 
         rec.onend = () => {
+          if (aiState.speechRec !== rec) return;
           const wasActive = aiState.recording && aiState.voiceMode === "native";
           aiState.recording = false;
           aiState.speechRec = null;
@@ -472,7 +500,7 @@
             return;
           }
           if (dom.aiPromptInput) dom.aiPromptInput.value = spoken;
-          submitAiInstruction(spoken);
+          sendVoice(spoken, aiState.voiceTarget, aiState.voicePause);
         };
 
         rec.start();
@@ -515,6 +543,7 @@
       return;
     }
 
+    const {voiceTarget, voicePause} = aiState;
     aiState.recording = false;
     const chunks = aiState.pcmChunks.slice();
     const sr = aiState.inputSampleRate;
@@ -541,7 +570,7 @@
     try {
       const fd = new FormData();
       fd.append("file", wavBlob, "voice_cmd.wav");
-      fd.append("auto_execute", "1");
+      fd.append("auto_execute", "0");
       fd.append("monitor", String(monId));
 
       const res = await fetch("/api/ai/transcribe", {
@@ -554,13 +583,7 @@
         throw new Error(data.error || "语音转写失败");
       }
 
-      if (data.task) {
-        if (dom.aiPromptInput) dom.aiPromptInput.value = "";
-        onTaskEvent(data.task);
-        toast(`已识别：「${data.text}」`);
-      } else if (dom.aiPromptInput && data.text) {
-        dom.aiPromptInput.value = data.text;
-      }
+      if (data.text) await sendVoice(data.text, voiceTarget, voicePause);
     } catch (err) {
       toast(err.message || "语音识别未成功");
     } finally {
@@ -622,11 +645,19 @@
     }
   }
 
-  async function submitAiInstruction(customText) {
-    if (isTaskRunning()) {
-      await stopAiTask("已手动停止并接管");
+  async function sendVoice(text, target, paused) {
+    const ready = await paused;
+    if (!window.LanBridgeRemote?.isConnected() || !aiState.aiMode) return;
+    dom.aiPromptInput.value = text;
+    if (!ready || (isTaskRunning() ? aiState.task.task_id : "") !== target) {
+      toast("任务已变化，请检查语音内容后重新发送");
       return;
     }
+    await submitAiInstruction(text);
+  }
+
+  async function submitAiInstruction(customText) {
+    if (dom.aiRunBtn.disabled) return;
     const text = String(
       typeof customText === "string" ? customText : (dom.aiPromptInput && dom.aiPromptInput.value) || ""
     ).trim();
@@ -642,15 +673,17 @@
 
     if (dom.aiRunBtn) dom.aiRunBtn.disabled = true;
     try {
-      aiState.lastSubmittedPrompt = text;
+      if (isTaskRunning()) {
+        if (await control("steer", {text})) dom.aiPromptInput.value = "";
+        return;
+      }
       const data = await aiFetchJson("/api/ai/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ instruction: text, monitor: monId }),
+        body: JSON.stringify({ instruction: text, monitor: monId, guide_id: aiState.guide?.id || "" }),
       });
-      if (dom.aiPromptInput) {
-        dom.aiPromptInput.value = "";
-      }
+      if (dom.aiPromptInput.value.trim() === text) dom.aiPromptInput.value = "";
+      selectGuide(null);
       if (data.task) onTaskEvent(data.task);
     } catch (err) {
       toast(err.message || "启动 AI 操控失败");
@@ -749,12 +782,13 @@
 
   const stateLabels = {
     idle: "等待指令", transcribing: "识别语音", thinking: "观察画面", aiming: "定位控件",
-    acting: "执行中", waiting_confirm: "等待确认", completed: "已完成", stopped: "已停止", error: "执行失败",
+    acting: "执行中", waiting_confirm: "等待确认", paused: "已暂停", completed: "已完成", stopped: "已停止", error: "执行失败",
   };
 
   function logRow(entry) {
     const row = document.createElement("li");
     row.className = "ai-operation-log-entry";
+    row.dataset.step = String(entry.step);
     row.dataset.kind = entry.kind || "action";
     const step = document.createElement("span");
     step.className = "ai-operation-log-step";
@@ -798,6 +832,25 @@
         action: snap.confirm_question || snap.thought || stateLabels[state],
       }));
     }
+    // A frame can arrive after its first log entry, or age out before the text.
+    const steps = new Set(Object.keys(snap.frames || {}));
+    qs("aiFramesOpen").hidden = dom.aiOperationLog.hidden || !steps.size;
+    // Entries are chronological. Stop scanning once all retained steps are covered.
+    for (const old of list.querySelectorAll(".ai-step-frame")) {
+      if (!steps.has(old.closest("li").dataset.step)) old.remove();
+    }
+    for (const row of list.children) {
+      if (!steps.size) break;
+      const id = row.dataset.step;
+      if (steps.delete(id) && !row.querySelector(".ai-step-frame")) {
+        const open = modelText("button", "看图", "ai-step-frame");
+        open.type = "button";
+        open.setAttribute("aria-label", "查看第 " + id + " 步截图");
+        open.setAttribute("aria-haspopup", "dialog");
+        open.addEventListener("click", () => frameViewer.show(id));
+        row.querySelector(".ai-operation-log-detail").append(open);
+      }
+    }
     if (follow) list.scrollTop = list.scrollHeight;
   }
 
@@ -806,6 +859,233 @@
     if (className) node.className = className;
     node.textContent = text;
     return node;
+  }
+
+  let frameViewer;
+
+  function createFrameViewer() {
+    const el = {};
+    for (const name of ["Dialog", "Close", "Stop", "Step", "Prev", "Next", "Screen", "Crop", "Marks",
+      "Stage", "Sheet", "Image", "Overlay", "Size", "Status", "Minus", "Fit", "Plus", "Info", "Legend", "Notes"]) {
+      el[name] = qs("aiFrame" + name);
+    }
+    let step, kind, request, url, key, focus, noteStamp;
+    let zoom = 1;
+    let marks = true;
+
+    function release() {
+      request?.abort();
+      request = key = null;
+      el.Image.removeAttribute("src");
+      if (url) URL.revokeObjectURL(url);
+      url = null;
+      el.Sheet.hidden = true;
+      el.Size.textContent = "";
+      el.Status.textContent = "";
+    }
+
+    function close() {
+      if (el.Dialog.open) el.Dialog.close();
+      release();
+      el.Notes.replaceChildren();
+      noteStamp = "";
+      el.Overlay.replaceChildren();
+      el.Legend.replaceChildren();
+      el.Step.replaceChildren();
+      el.Step.removeAttribute("data-steps");
+    }
+
+    function resize(factor = zoom, center) {
+      if (el.Sheet.hidden || !el.Image.naturalWidth) return;
+      zoom = Math.min(12, Math.max(1, factor));
+      const w = el.Image.naturalWidth, h = el.Image.naturalHeight;
+      const width = el.Stage.clientWidth, height = el.Stage.clientHeight;
+      const scale = Math.min(width / w, height / h) * zoom;
+      el.Sheet.style.width = w * scale + "px";
+      el.Sheet.style.height = h * scale + "px";
+      if (center) {
+        el.Stage.scrollLeft = w * scale * center[0] / 100 - width / 2;
+        el.Stage.scrollTop = h * scale * center[1] / 100 - height / 2;
+      }
+      el.Minus.disabled = zoom === 1;
+      el.Plus.disabled = zoom >= 12;
+      el.Fit.textContent = zoom === 1 ? "适应" : zoom + "×";
+    }
+
+    async function loadFrame(path, monitor) {
+      release();
+      key = path;
+      const controller = request = new AbortController();
+      el.Status.textContent = "正在加载截图…";
+      el.Minus.disabled = el.Plus.disabled = true;
+      el.Fit.textContent = "适应";
+      zoom = 1;
+      try {
+        const response = await fetch(path, {
+          headers: getAuthHeaders(), cache: "no-store", signal: controller.signal,
+        });
+        if (!response.ok) throw new Error(response.status === 404 ? "截图已过期或被清除" : "无法读取截图");
+        const blob = await response.blob();
+        if (request !== controller) return;
+        el.Image.alt = "第 " + step + " 步 · " + (kind === "screen" ? "整屏" : el.Crop.textContent);
+        el.Image.src = url = URL.createObjectURL(blob);
+        await el.Image.decode();
+        if (request !== controller) return;
+        el.Status.textContent = "";
+        el.Size.textContent = "显示器 " + (monitor + 1) + " · " + el.Image.naturalWidth + "×" + el.Image.naturalHeight;
+        el.Sheet.hidden = false;
+        resize(1, [50, 50]);
+      } catch (err) {
+        if (request !== controller) return;
+        release();
+        el.Status.textContent = err.message || "截图加载失败，请重新打开";
+      }
+    }
+
+    function annotate(meta, entry, rows) {
+      el.Overlay.replaceChildren();
+      el.Legend.replaceChildren();
+      const areas = meta.areas || [];
+      const verified = rows.find(r => r.kind === "observation" && r.x != null && r.y != null);
+      const points = (entry?.points || []).map(p => p.percent);
+      const checked = verified && [verified.x * 100, verified.y * 100];
+      focus = [50, 50];
+      function legend(text, type) {
+        el.Legend.append(modelText("span", text, type));
+      }
+      function marker(text, type, x, y) {
+        const node = modelText("span", text, type);
+        node.style.left = x + "%";
+        node.style.top = y + "%";
+        el.Overlay.append(node);
+        return node;
+      }
+      if (kind === "screen") {
+        areas.forEach(([x, y, w, h], index) => {
+          const box = marker(areas.length > 1 ? index + 1 : "", "frame-area", x, y);
+          box.style.width = w + "%";
+          box.style.height = h + "%";
+        });
+        if (areas.length) legend(meta.detail ? "⛶ 阅读范围" : "⛶ 复核范围", "frame-area");
+        if (entry?.target_box) {
+          const [x, y, w, h] = entry.target_box;
+          const box = marker("", "frame-bound", x, y);
+          box.style.width = w + "%";
+          box.style.height = h + "%";
+          legend("□ 模型目标框", "frame-bound");
+        }
+      }
+      function point(pair, type, label) {
+        if (!pair) return;
+        let [x, y] = pair;
+        if (kind !== "screen") {
+          // ClickView may vertically stack two crops from different desktop regions.
+          const i = areas.findIndex(([l,t,w,h]) => x >= l && x <= l+w && y >= t && y <= t+h);
+          if (i < 0) return;
+          const [l,t,w,h] = areas[i];
+          x = (x-l) * 100 / w;
+          y = (i + (y-t) / h) * 100 / areas.length;
+        }
+        focus = [x, y];
+        marker("", type, x, y);
+        legend(label, type);
+      }
+      point(points[0], "frame-proposal", "◎ 模型建议点");
+      point(points[1], "frame-proposal", "◎ 拖动终点");
+      point(checked, "frame-checked", "● 复核通过位置");
+      el.Marks.hidden = !el.Overlay.childElementCount;
+      el.Marks.setAttribute("aria-pressed", String(marks));
+      el.Legend.hidden = el.Overlay.hidden = !marks;
+    }
+
+    function refresh() {
+      if (!el.Dialog.open) return;
+      const task = aiState.task;
+      const meta = task.frames?.[step];
+      if (!meta) {
+        close();
+        toast("该步截图已清除");
+        return;
+      }
+      const steps = Object.keys(task.frames);
+      const logs = task.steps_log || [];
+      const stepStamp = steps.join() + "/" + logs.length;
+      if (el.Step.dataset.steps !== stepStamp) {
+        const labels = {retry:"重试", error:"失败", stopped:"停止", completed:"完成"};
+        const lastKind = new Map(logs.map(r => [String(r.step), r.kind]));
+        el.Step.replaceChildren(...steps.map(s => {
+          const label = labels[lastKind.get(s)];
+          return new Option("第 " + s + " 步" + (label ? " · " + label : ""), s);
+        }));
+        el.Step.dataset.steps = stepStamp;
+      }
+      el.Step.value = step;
+      el.Prev.disabled = step === steps[0];
+      el.Next.disabled = step === steps[steps.length-1];
+      el.Stop.hidden = !ACTIVE_STATES.has(task.state);
+      el.Crop.hidden = !(meta.review || meta.detail);
+      el.Crop.textContent = meta.review ? "局部复核" : "放大阅读";
+      if (!meta[kind]) kind = "screen";
+      el.Screen.setAttribute("aria-pressed", String(kind === "screen"));
+      el.Crop.setAttribute("aria-pressed", String(kind !== "screen"));
+      const entry = task.model_log?.find(r => String(r.step) === step);
+      const rows = logs.filter(r => String(r.step) === step);
+      annotate(meta, entry, rows);
+      const path = "/api/ai/frame/" + encodeURIComponent(task.task_id) + "/" + step + "/" + kind + "/" + meta[kind];
+      if (path !== key) {
+        el.Info.scrollTop = 0;
+        loadFrame(path, Number(meta.monitor_id || 0));
+      }
+      const notes = [];
+      if (kind === "review" && meta.areas?.length > 1) notes.push(["上下两块依次对应整屏标记 1、2", "hint"]);
+      const target = entry?.output?.aim || entry?.output?.target;
+      if (target) notes.push(["目标 · " + target, "target"]);
+      if (entry?.error) notes.push([entry.error, "error"]);
+      for (const r of rows) notes.push([r.action, r.kind]);
+      if (String(task.step) === step) {
+        const reason = task.error || (task.state === "paused" && task.thought);
+        if (reason && !rows.some(r => r.action === reason)) notes.push([reason, task.error ? "error" : "retry"]);
+      }
+      if (!notes.length) notes.push([stateLabels[task.state] || "等待本步结果", "hint"]);
+      const stamp = JSON.stringify(notes);
+      if (noteStamp !== stamp) {
+        el.Notes.replaceChildren(...notes.map(([text, type]) => modelText("p", text, type)));
+        noteStamp = stamp;
+      }
+    }
+
+    function show(id) {
+      step = String(id);
+      kind = "screen";
+      if (!el.Dialog.open) {
+        el.Dialog.showModal();
+        marks = true;
+      }
+      refresh();
+    }
+
+    el.Close.onclick = close;
+    el.Dialog.addEventListener("close", () => { if (!el.Dialog.open) close(); });
+    el.Stop.onclick = () => {
+      close();
+      if (dom.aiModelDialog.open) dom.aiModelDialog.close();
+      stopAiTask("已从截图面板停止任务");
+    };
+    el.Step.onchange = () => show(el.Step.value);
+    el.Prev.onclick = () => show(el.Step.options[el.Step.selectedIndex - 1].value);
+    el.Next.onclick = () => show(el.Step.options[el.Step.selectedIndex + 1].value);
+    el.Screen.onclick = () => show(step);
+    el.Crop.onclick = () => { kind = aiState.task.frames[step].review ? "review" : "detail"; refresh(); };
+    el.Marks.onclick = () => { marks = !marks; refresh(); };
+    el.Plus.onclick = () => resize(zoom * 2, focus);
+    el.Minus.onclick = () => resize(zoom === 12 ? 8 : zoom / 2, focus);
+    el.Fit.onclick = () => resize(1, focus);
+    el.Sheet.ondblclick = e => {
+      const r = el.Sheet.getBoundingClientRect();
+      resize(zoom === 1 ? 4 : 1, [100 * (e.clientX-r.left)/r.width, 100 * (e.clientY-r.top)/r.height]);
+    };
+    if (window.ResizeObserver) new ResizeObserver(() => resize()).observe(el.Stage);
+    return {show, refresh, close};
   }
 
   function modelTiming(entry) {
@@ -829,6 +1109,7 @@
     dom.aiModelNext.disabled = index === log.length - 1;
     dom.aiModelLatest.setAttribute("aria-pressed", String(aiState.followModel));
     dom.aiModelStop.hidden = !ACTIVE_STATES.has(task.state);
+    qs("aiModelFrame").hidden = !task.frames?.[entry.step];
     const result = (task.steps_log || []).filter(row => row.step === entry.step);
     const current = entry.step === task.step && ACTIVE_STATES.has(task.state);
     const feedback = result.map(row => row.action);
@@ -846,7 +1127,16 @@
     }
     body.append(modelText("p", [task.model, modelTiming(entry), entry.source,
       entry.control_count + " 个控件"].filter(Boolean).join(" · "), "ai-model-meta"));
+    if (entry.image && entry.screen) {
+      field("本步分析范围", "显示器 " + (Number(entry.monitor_id || 0) + 1) + " · 整屏 " +
+        entry.screen.join("×") + " · 发送给主模型 " + entry.image.join("×"));
+    }
     field("模型观察", out.observation);
+    field("截图定位", entry.calibration);
+    field("规划方式", entry.planning);
+    if (entry.progress?.[1]) field("本步开始时", "已核实 " + entry.progress.join(" / ") + " 个检查点");
+    field("电脑复查", entry.feedback);
+    field("恢复策略", entry.recovery);
     field("操作意图", out.thought || out.notice || out.summary || entry.error || "模型未提供本步说明");
     field("计划", Array.isArray(out.plan) ? out.plan.join(" → ") : out.plan);
     field("预期结果", out.expected);
@@ -918,6 +1208,196 @@
     renderModelDetail();
   }
 
+  async function control(action, fields = {}) {
+    const error = qs("aiToolsError");
+    error.textContent = "";
+    try {
+      const data = await aiFetchJson("/api/ai/control", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({action, task_id: aiState.task?.task_id || "", ...fields}),
+      });
+      if (!window.LanBridgeRemote?.isConnected()) return false;
+      onTaskEvent(data.task);
+      return true;
+    } catch (err) {
+      if (qs("aiToolsDialog").open) error.textContent = err.message;
+      else toast(err.message);
+      refreshTask();
+      return false;
+    }
+  }
+
+  function chatPanel(log) {
+    qs("aiChatTab").setAttribute("aria-pressed", String(!log));
+    qs("aiLogTab").setAttribute("aria-pressed", String(log));
+    dom.aiOperationLog.hidden = !log;
+    qs("aiFramesOpen").hidden = !log || !Object.keys(aiState.task?.frames || {}).length;
+    qs("aiChat").hidden = log;
+    window.LanBridgeRemote?.fitLayout?.();
+  }
+
+  function selectGuide(guide) {
+    aiState.guide = guide;
+    qs("aiGuideBtn").textContent = guide ? "取消经验" : "经验";
+    if (guide) {
+      chatPanel(false);
+      dom.aiPromptInput.value = guide.goal;
+      dom.aiPromptInput.focus();
+      toast("已选用「" + guide.name + "」，可修改目标后发送");
+    }
+  }
+
+  function renderChat(task, reset) {
+    const chat = qs("aiChat");
+    const active = isTaskRunning();
+    const own = task.own_task !== false;
+    const follow = reset || chat.scrollHeight - chat.scrollTop - chat.clientHeight < 16;
+    const rows = task.messages || [];
+    const stamp = JSON.stringify(rows);
+    if (stamp !== aiState.messageStamp) {
+      qs("aiMessages").replaceChildren(...rows.map(row =>
+        modelText("div", row.text, row.role === "user" ? "ai-sent" : "ai-reply")));
+      aiState.messageStamp = stamp;
+    }
+    qs("aiWelcome").hidden = Boolean(rows.length || active);
+    qs("aiLiveReply").hidden = !active;
+    const live = own ? (task.confirm_question || task.thought || stateLabels[task.state]) : "其他设备正在操作电脑";
+    if (qs("aiLiveReply").textContent !== live) qs("aiLiveReply").textContent = live;
+    if (follow) chat.scrollTop = chat.scrollHeight;
+    qs("aiChatState").textContent = active ? stateLabels[task.state]
+      : task.local_command ? "本机 · " + stateLabels[task.state] : stateLabels[task.state] || "就绪";
+    qs("aiChatState").dataset.state = task.state;
+    qs("aiQuickBtn").hidden = qs("aiGuideBtn").hidden = active;
+    qs("aiStopBtn").hidden = !active;
+    qs("aiPauseBtn").hidden = !active || !own;
+    qs("aiPauseBtn").textContent = task.state === "paused" ? "继续" : "暂停";
+    if (active && qs("aiToolsDialog").open &&
+        (qs("aiOptionsPanel").hidden || task.state === "waiting_confirm")) qs("aiToolsDialog").close();
+    renderOptions();
+  }
+
+  function renderOptions() {
+    const task = aiState.task || {};
+    const c = aiState.capabilities;
+    const busy = isTaskRunning();
+    qs("aiModelNames").textContent = "主模型 · " + (c.primary_model || task.model || "请在电脑端配置")
+      + "　独立决策 · " + (c.decision_model ? c.decision_model + "（按需另发整屏和目标）" : "仅本地规则");
+    qs("aiWatchNote").textContent = "操作后在本机检测变化，画面稳定后继续。" +
+      (task.watch_frames ? "本次采样 " + task.watch_frames + " 帧，检测到 " + task.watch_changes + " 次变化。" : "");
+    qs("aiReviewNote").textContent = c.review_model
+      ? c.review_model + " · 需要核对位置或细节时发送局部截图。"
+      : "在电脑端 AI 模型设置中添加第二个视觉模型，选为辅助模型并保存。";
+    function toggle(id, checked, available) {
+      const button = qs(id);
+      button.disabled = busy || !available;
+      button.setAttribute("aria-checked", String(checked));
+      button.textContent = !available ? "未配置" : checked ? "已开启" : "已关闭";
+    }
+    toggle("aiWatchBtn", task.watch_enabled !== false, true);
+    toggle("aiReviewBtn", Boolean(c.review_model && task.review_enabled !== false), !!c.review_model);
+    toggle("aiFullTextBtn", task.full_text === true, typeof task.full_text === "boolean");
+    qs("aiClearBtn").disabled = busy;
+  }
+
+  function renderGuides() {
+    const task = aiState.task || {};
+    const list = qs("aiGuides");
+    list.replaceChildren();
+    qs("aiGuideForm").hidden = !task.savable;
+    qs("aiGuideForm").dataset.task = task.task_id || "";
+    qs("aiSaveHint").hidden = Boolean(task.savable);
+    qs("aiGuideName").value = "";
+    qs("aiGuideGoal").value = (task.guide_goal || task.instruction || "").slice(0, 500);
+    qs("aiGuidePreview").textContent = (task.guide_steps || []).join(" → ") || "只保存目标";
+    for (const g of task.guides || []) {
+      const row = document.createElement("div");
+      row.className = "ai-pref";
+      const use = modelText("button", g.name, "ai-use-guide");
+      use.type = "button";
+      use.append(modelText("small", g.goal), modelText("small", g.steps.join(" → ")));
+      use.addEventListener("click", () => { qs("aiToolsDialog").close(); selectGuide(g); });
+      const del = modelText("button", "删除");
+      del.type = "button";
+      del.addEventListener("click", async () => {
+        if (confirm("确定删除经验「" + g.name + "」？") && await control("delete", {guide_id: g.id})) {
+          renderGuides();
+        }
+      });
+      row.append(use, del);
+      list.append(row);
+    }
+  }
+
+  function openTools(panel, title) {
+    for (const name of ["Quick", "Guide", "Options"]) qs("ai" + name + "Panel").hidden = panel !== name;
+    qs("aiToolsTitle").textContent = title;
+    qs("aiToolsError").textContent = "";
+    if (panel === "Guide") renderGuides();
+    if (panel === "Options") { renderOptions(); refreshAiCapabilities(); }
+    qs("aiToolsDialog").showModal();
+  }
+
+  function bindChat() {
+    const dialog = qs("aiToolsDialog");
+    qs("aiChatTab").onclick = () => chatPanel(false);
+    qs("aiLogTab").onclick = () => chatPanel(true);
+    qs("aiPauseBtn").onclick = () => control(aiState.task?.state === "paused" ? "resume" : "pause");
+    qs("aiStopBtn").onclick = () => stopAiTask();
+    qs("aiOptionsBtn").onclick = () => openTools("Options", "对话设置");
+    qs("aiToolsClose").onclick = () => dialog.close();
+    qs("aiQuickBtn").onclick = () => openTools("Quick", "本机快捷指令");
+    qs("aiGuideBtn").onclick = () => aiState.guide ? selectGuide(null) : openTools("Guide", "任务经验");
+    qs("aiWatchBtn").onclick = () => control(aiState.task?.watch_enabled === false ? "watch_on" : "watch_off");
+    qs("aiReviewBtn").onclick = () => control(aiState.task?.review_enabled === false ? "review_on" : "review_off");
+    qs("aiFullTextBtn").onclick = async () => {
+      const disable = aiState.task?.full_text;
+      if (disable && !confirm("关闭后将清空当前对话和操作记录。已保存的经验仍保留在电脑上。")) return;
+      qs("aiFullTextBtn").disabled = true;
+      if (await control(disable ? "full_text_off" : "full_text_on")) {
+        if (disable) {
+          selectGuide(null);
+          dom.aiPromptInput.value = "";
+          renderGuides();
+        }
+      }
+      renderOptions();
+    };
+    qs("aiClearBtn").onclick = async () => {
+      if (!confirm("清空当前对话和任务记录？已保存的经验将保留。")) return;
+      if (await control("clear")) {
+        dialog.close();
+        chatPanel(false);
+        selectGuide(null);
+        dom.aiPromptInput.value = "";
+      }
+    };
+    qs("aiGuideForm").onsubmit = async e => {
+      e.preventDefault();
+      qs("aiSaveBtn").disabled = true;
+      const saved = await control("save", {
+        task_id: e.target.dataset.task, name: qs("aiGuideName").value, text: qs("aiGuideGoal").value,
+      });
+      qs("aiSaveBtn").disabled = false;
+      if (saved) { dialog.close(); toast("经验已保存，点「经验」可再次使用"); }
+    };
+    for (const text of ["往上滚", "往下滚", "再来一点", "回到顶部", "滚到底部", "刷新网页",
+      "上一个标签页", "下一个标签页", "新建标签页", "放大网页", "缩小网页", "返回上一页"]) {
+      const btn = modelText("button", text);
+      btn.type = "button";
+      btn.dataset.quick = text;
+      qs("aiQuickList").append(btn);
+    }
+    for (const btn of document.querySelectorAll("[data-quick]")) {
+      btn.onclick = () => {
+        if (isTaskRunning()) return;
+        dialog.close();
+        selectGuide(null);
+        chatPanel(false);
+        submitAiInstruction(btn.dataset.quick);
+      };
+    }
+  }
+
   function onTaskEvent(snap) {
     if (!snap || (aiState.task?.updated_at && snap.updated_at <= aiState.task.updated_at)) return;
     const prior = aiState.task;
@@ -934,6 +1414,9 @@
     renderPermission();
     ensureTaskPoll(running);
     renderOperationLog(snap);
+    renderChat(snap, reset);
+    if (reset || (st === "waiting_confirm" && prior?.state !== st)) frameViewer.close();
+    else frameViewer.refresh();
     if (st === "waiting_confirm" && prior?.state !== st && dom.aiModelDialog?.open) dom.aiModelDialog.close();
     renderModelLog(snap, reset);
 
@@ -955,7 +1438,7 @@
         text: `${stepLabel} · ${detail}`,
       };
       if (dom.aiPromptInput) {
-        dom.aiPromptInput.placeholder = `${stepLabel} · ${detail}`;
+        dom.aiPromptInput.placeholder = st === "paused" ? "补充指令后继续…" : "补充或纠正…";
       }
     } else if (st === "completed") {
       const doneText = String(snap.summary || snap.thought || "已完成指令").trim();
@@ -989,9 +1472,6 @@
       }
       if (dom.aiPromptInput) {
         dom.aiPromptInput.placeholder = DEFAULT_PROMPT_PLACEHOLDER;
-        if (st === "error" && !dom.aiPromptInput.value && aiState.lastSubmittedPrompt) {
-          dom.aiPromptInput.value = aiState.lastSubmittedPrompt;
-        }
       }
       aiState.pillResetTimer = setTimeout(() => {
         if (!isTaskRunning()) {
@@ -1055,15 +1535,18 @@
     }
 
     if (dom.aiRunBtn) {
-      dom.aiRunBtn.textContent = running ? "停止" : "执行";
-      dom.aiRunBtn.setAttribute("aria-label", running ? "停止 AI 任务" : "执行 AI 指令");
-      dom.aiRunBtn.classList.toggle("is-stop", running);
+      dom.aiRunBtn.textContent = running ? "补充" : "发送";
+      dom.aiRunBtn.setAttribute("aria-label", running ? "补充指令并继续" : "发送指令");
     }
   }
 
   // ==================== Event Wiring ====================
 
   function bindEvents() {
+    bindChat();
+    frameViewer = createFrameViewer();
+    qs("aiFramesOpen").addEventListener("click", () => frameViewer.show(Object.keys(aiState.task.frames).pop()));
+    qs("aiModelFrame").addEventListener("click", () => frameViewer.show(aiState.task.model_log[aiState.modelIndex].step));
     dom.aiPermissionBtn.addEventListener("click", openPermission);
     dom.aiConfirmAllBtn.addEventListener("click", openPermission);
     dom.aiPermissionClose.addEventListener("click", () => dom.aiPermissionDialog.close());
@@ -1130,7 +1613,7 @@
     }
     if (dom.aiPromptInput) {
       dom.aiPromptInput.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") {
+        if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
           e.preventDefault();
           submitAiInstruction();
         }
@@ -1158,7 +1641,7 @@
     }
 
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && isTaskRunning()) {
+      if (e.key === "Escape" && isTaskRunning() && !document.querySelector("dialog[open]")) {
         e.preventDefault();
         stopAiTask("已按 Esc 急停并接管");
       }
@@ -1171,7 +1654,7 @@
     bindEvents();
     renderPermission();
     renderOperationLog({state: "idle", task_id: ""});
-    for (const list of [dom.aiOperationLogList, dom.aiModelLogList]) {
+    for (const list of [dom.aiOperationLogList, dom.aiModelLogList, qs("aiChat")]) {
       if (!window.ResizeObserver || !list) continue;
       let oldHeight = 0;
       new ResizeObserver(() => {
@@ -1200,11 +1683,15 @@
     refreshTask,
     onRemoteConnected,
     onRemoteDisconnected: () => {
-      aiState.lastSubmittedPrompt = "";
+      aiState.voiceTarget = null;
+      if (aiState.recording) finishVoiceRecording(true);
+      selectGuide(null);
+      dom.aiPromptInput.value = "";
+      if (qs("aiToolsDialog").open) qs("aiToolsDialog").close();
       if (dom.aiPermissionDialog.open) dom.aiPermissionDialog.close();
       onTaskEvent({ state: "idle", task_id: "" });
     },
-    onConfigEvent: () => {},
+    onConfigEvent: () => { if (window.LanBridgeRemote?.isConnected()) onRemoteConnected(); },
     onAppReady: () => {},
   };
 

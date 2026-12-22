@@ -10,6 +10,7 @@ from remote_control import monitor_point
 
 # Never forward provider messages, prompts, hidden reasoning or arbitrary fields.
 _FIELDS = (
+    "verified_through", "replan",
     "action", "observation", "thought", "expected", "plan", "summary", "ref", "target", "name",
     "role", "scope", "automation_id", "checked", "aim", "coord_mode", "x", "y", "to_x", "to_y",
     "bbox_2d", "bbox", "box", "point", "coordinate", "button", "direction", "amount", "keys",

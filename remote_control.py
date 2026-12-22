@@ -10,6 +10,7 @@ import io
 import json
 import os
 import plistlib
+import re
 import secrets
 import shutil
 import socket
@@ -1615,10 +1616,12 @@ class HostInputInjector:
             elif action == "up":
                 subprocess.Popen(["xdotool", "mousemove", str(sx), str(sy), "mouseup", btn_code])
             elif action == "wheel":
-                dy = int(payload.get("dy", 0))
-                if dy != 0:
-                    wheel_btn = "4" if dy > 0 else "5"
-                    subprocess.Popen(["xdotool", "mousemove", str(sx), str(sy), "click", wheel_btn])
+                for axis, positive, negative in (("dy", "4", "5"), ("dx", "7", "6")):
+                    delta = int(payload.get(axis, 0))
+                    if delta:
+                        ticks = str(min(12, max(1, round(abs(delta) / 120))))
+                        subprocess.Popen(["xdotool", "mousemove", str(sx), str(sy), "click", "--repeat",
+                                          ticks, "--delay", "15", positive if delta > 0 else negative])
         except Exception:
             pass
 
@@ -1930,6 +1933,17 @@ class HostInputInjector:
         if not non_mods:
             return
         main_key = " " if non_mods[-1] == "space" else non_mods[-1]
+        if sys.platform.startswith("linux"):
+            # Pass only recognized key names to the existing X11 input backend.
+            names = {"tab": "Tab", "left": "Left", "right": "Right", "home": "Home", "end": "End",
+                     "up": "Up", "down": "Down", "=": "equal", "-": "minus", " ": "space",
+                     "escape": "Escape", "enter": "Return", "backspace": "BackSpace"}
+            key = names.get(main_key, main_key if re.fullmatch("[a-z0-9]", main_key) else "")
+            if not key:
+                raise ValueError("Linux 不支持该快捷键")
+            chord = "+".join(["super" if m == "meta" else m for m in mods] + [key])
+            subprocess.run(["xdotool", "key", chord], check=True, timeout=2)
+            return
         self.inject_key({"a": "tap", "k": main_key, "mods": mods})
 
     def _send_win_vk_sequence(self, seq: List[Tuple[int, bool]]):

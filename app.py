@@ -28,6 +28,7 @@ from PIL import Image
 from werkzeug.serving import WSGIRequestHandler, make_server
 
 from ai_agent import ComputerUseAgentManager
+from agent_dialog import control_word
 from clipboard_watcher import create_clipboard_watcher
 from db import Database
 from net_utils import get_lan_addresses, get_tailscale_info
@@ -354,15 +355,34 @@ def create_app(port: int = 8787, start_watcher: bool = True):
         except Exception as exc:
             return jsonify({"ok": False, "error": str(exc)}), 502
 
+    def _ai_session():
+        # Per-browser grouping only. Authorization still requires the existing remote token.
+        value = request.headers.get("X-LanBridge-Conversation", "")
+        return value if re.fullmatch("[a-f0-9]{32}", value) else ""
+
     @app.route("/api/ai/status", methods=["GET"])
     def api_ai_status():
         if not _verify_ai_access():
             return jsonify({"ok": False, "error": "未授权"}), 403
-        snapshot = ai_mgr.get_status(model_task=request.args.get("model_task", ""),
+        snapshot = ai_mgr.get_status(session=_ai_session(), model_task=request.args.get("model_task", ""),
                                      model_after=request.args.get("model_after", 0, type=int))
         response = jsonify({"ok": True, "task": snapshot})
         response.headers["Cache-Control"] = "no-store"
         return response
+
+    @app.get("/api/ai/frame/<task_id>/<int:step>/<kind>/<int:revision>")
+    def api_ai_frame(task_id, step, kind, revision):
+        session = _ai_session()
+        if not session or not _verify_ai_access() or not db.get_settings().get("remote_control_enabled", True):
+            return jsonify({"ok": False, "error": "未授权"}), 403
+        jpeg = ai_mgr.get_frame(session, task_id, step, kind, revision)
+        if jpeg is None:
+            return jsonify({"ok": False, "error": "本步截图已失效"}), 404
+        return Response(jpeg, mimetype="image/jpeg", headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Cross-Origin-Resource-Policy": "same-origin",
+        })
 
     @app.route("/api/ai/capabilities", methods=["GET"])
     def api_ai_capabilities():
@@ -392,12 +412,33 @@ def create_app(port: int = 8787, start_watcher: bool = True):
         if not isinstance(data, dict) or "allow_all" in data:
             return jsonify({"ok": False, "error": "任务或权限参数无效"}), 400
         instruction = str(data.get("instruction") or "").strip()
-        monitor_id = int(data.get("monitor", 0))
         try:
-            snap = ai_mgr.start_task(instruction=instruction, monitor_id=monitor_id)
+            snap = ai_mgr.start_task(instruction, int(data.get("monitor", 0)), session=_ai_session(),
+                                     guide_id=str(data.get("guide_id") or ""))
             return jsonify({"ok": True, "task": snap})
         except Exception as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
+
+    @app.route("/api/ai/control", methods=["POST"])
+    def api_ai_control():
+        if not _verify_ai_access() or not db.get_settings().get("remote_control_enabled", True):
+            return jsonify({"ok": False, "error": "未授权或远程控制已关闭"}), 403
+        data = request.get_json(silent=True)
+        keys = ("action", "task_id", "text", "name", "guide_id")
+        if (not isinstance(data, dict) or set(data).difference(keys)
+                or any(not isinstance(data.get(k, ""), str) for k in keys)
+                or len(data.get("text", "")) > 6000):
+            return jsonify({"ok": False, "error": "操作参数无效"}), 400
+        text = data.get("text", "").strip()
+        action = data.get("action")
+        if action == "steer":
+            action = control_word(text) or action
+        try:
+            snap = ai_mgr.control(action, _ai_session(), data.get("task_id"), text=text,
+                                  name=data.get("name", ""), guide_id=data.get("guide_id", ""))
+            return jsonify({"ok": True, "task": snap})
+        except (RuntimeError, ValueError) as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 409 if isinstance(exc, RuntimeError) else 400
 
     @app.route("/api/ai/stop", methods=["POST"])
     def api_ai_stop():
@@ -405,7 +446,8 @@ def create_app(port: int = 8787, start_watcher: bool = True):
             return jsonify({"ok": False, "error": "未授权"}), 403
         data = request.get_json(silent=True) or {}
         reason = str(data.get("reason") or "已手动停止并接管控制权").strip()
-        snap = ai_mgr.stop_task(reason=reason)
+        ai_mgr.stop_task(reason=reason)
+        snap = ai_mgr.get_status(session=_ai_session())
         return jsonify({"ok": True, "task": snap})
 
     @app.route("/api/ai/permission", methods=["POST"])
@@ -417,7 +459,8 @@ def create_app(port: int = 8787, start_watcher: bool = True):
                 or not isinstance(data.get("task_id"), str)):
             return jsonify({"ok": False, "error": "需要指定任务和操作权限"}), 400
         try:
-            snap = ai_mgr.set_permission(data["task_id"], data["allow_all"], data.get("confirm_id", ""))
+            ai_mgr.set_permission(data["task_id"], data["allow_all"], data.get("confirm_id", ""))
+            snap = ai_mgr.get_status(session=_ai_session())
         except RuntimeError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 409
         return jsonify({"ok": True, "task": snap})
@@ -430,8 +473,9 @@ def create_app(port: int = 8787, start_watcher: bool = True):
         if not isinstance(data, dict) or type(data.get("approved")) is not bool:
             return jsonify({"ok": False, "error": "确认参数无效"}), 400
         try:
-            snap = ai_mgr.resolve_confirmation(data["approved"], task_id=data.get("task_id"),
-                                               confirm_id=data.get("confirm_id"))
+            ai_mgr.resolve_confirmation(data["approved"], task_id=data.get("task_id"),
+                                        confirm_id=data.get("confirm_id"))
+            snap = ai_mgr.get_status(session=_ai_session())
         except RuntimeError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 409
         return jsonify({"ok": True, "task": snap})
@@ -458,7 +502,7 @@ def create_app(port: int = 8787, start_watcher: bool = True):
             if auto_exec:
                 if not db.get_settings().get("remote_control_enabled", True):
                     return jsonify({"ok": False, "error": "宿主机已在设置中关闭远程控制", "text": transcript}), 403
-                task_snap = ai_mgr.start_task(instruction=transcript, monitor_id=monitor_id)
+                task_snap = ai_mgr.start_task(instruction=transcript, monitor_id=monitor_id, session=_ai_session())
             return jsonify({"ok": True, "text": transcript, "task": task_snap})
         except Exception as exc:
             return jsonify({"ok": False, "error": str(exc)}), 502

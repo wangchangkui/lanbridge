@@ -27,6 +27,14 @@ class AppEntry:
         return bool(window and
                     (window.matches(app_key(self.name)) or window.matches(app_key(self.exe))))
 
+    def candidates(self, desktop):
+        """Select a unique primary window, never a hidden launcher or a disabled splash."""
+        windows = [w for w in [desktop.front, *desktop.background] if self.matches(w)]
+        visible = [w for w in windows if not w.hidden and w.activatable and
+                   (w.minimized or not w.rect or (w.rect[2] > w.rect[0] and w.rect[3] > w.rect[1]))]
+        primary = [w for w in visible if w.main]
+        return primary or visible
+
     def launch(self):
         # Preserve working directory, packaged shortcut flags and arguments.
         os.startfile(self.shortcut or self.exe)

@@ -41,6 +41,7 @@ class Window:
     rect: Optional[tuple] = None
     product: str = ""
     higher_integrity: bool = False
+    activatable: bool = True
 
     @property
     def host_app(self):
@@ -221,10 +222,10 @@ def _windows_desktop():
             rect = gui.GetWindowRect(hwnd)
             if not front and visible and not gui.IsIconic(hwnd) and (rect[2] <= rect[0] or rect[3] <= rect[1]):
                 return
-            # Ignore shell helpers, untitled popups and arbitrary hidden windows.
-            if not front and (not title or
-                              gui.GetWindow(hwnd, win32con.GW_OWNER) or
-                              gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE) & win32con.WS_EX_TOOLWINDOW):
+            # Some embedded app windows get their title only after the first render.
+            style = gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+            if not front and ((not visible and not title) or gui.GetWindow(hwnd, win32con.GW_OWNER)
+                              or style & win32con.WS_EX_TOOLWINDOW):
                 return
             pid = win32process.GetWindowThreadProcessId(hwnd)[1]
             if pid not in processes:
@@ -233,10 +234,18 @@ def _windows_desktop():
                 except Exception:
                     processes[pid] = "", "", False
             app, product, higher = processes[pid]
-            main = bool(title and (title.casefold() == product.casefold() or app_key(title) == app_key(app)))
+            # A Chromium shell can have a hidden launcher and a separate, visible WebHelper.
+            # Compare the title locally. Do not retain it in the desktop snapshot.
+            host = Window(hwnd, pid, app, product=product).host_app
+            if not front and not title and not host:
+                return
+            main = bool(title and (title.casefold() == product.casefold() or
+                                   app_key(title) in (app_key(app), app_key(host))))
             if not front and (not app or (not visible and not main)):
                 return
-            w = Window(hwnd, pid, app, bool(gui.IsIconic(hwnd)), not visible, main, rect, product, higher)
+            activatable = bool(gui.IsWindowEnabled(hwnd)) and not (style & 0x08000000)  # WS_EX_NOACTIVATE
+            w = Window(hwnd, pid, app, bool(gui.IsIconic(hwnd)), not visible, main, rect, product, higher,
+                       activatable)
             if front:
                 result.front = w
             else:
@@ -343,7 +352,7 @@ def foreground_matches(window):
 
 def focus_window(window):
     """Restore only an enumerated, still-owned window. Never launch a process."""
-    if window.hidden:
+    if window.hidden or not window.activatable:
         return False
     try:
         if sys.platform == "win32":
@@ -351,12 +360,17 @@ def focus_window(window):
             import win32gui
             import win32process
             h = window.handle
-            if not win32gui.IsWindowVisible(h) or win32process.GetWindowThreadProcessId(h)[1] != window.pid:
+            if (not win32gui.IsWindowVisible(h) or not win32gui.IsWindowEnabled(h)
+                    or win32process.GetWindowThreadProcessId(h)[1] != window.pid):
                 return False
             if win32gui.IsIconic(h):
-                win32gui.ShowWindow(h, win32con.SW_RESTORE)
+                ctypes.windll.user32.ShowWindowAsync(ctypes.c_void_p(h), win32con.SW_RESTORE)
             if not foreground_matches(window):
-                win32gui.SetForegroundWindow(h)
+                try:
+                    win32gui.SetForegroundWindow(h)
+                except win32gui.error:
+                    # A queued restore can complete after a rejected activation request.
+                    pass
         elif sys.platform == "darwin":
             from AppKit import NSRunningApplication, NSApplicationActivateIgnoringOtherApps
             app = NSRunningApplication.runningApplicationWithProcessIdentifier_(window.pid)

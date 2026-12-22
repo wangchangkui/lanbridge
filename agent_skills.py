@@ -65,8 +65,6 @@ class TaskSkills:
             r"草稿|起草|拟|不要发|别发|先不发|只写|仅写|不发送|如何|怎么|draft|do not send", instruction, re.I)
         self.search = bool(re.search(r"搜索|查找|找到|搜一下|查询|检索|\b(search|find)\b", instruction, re.I))
         self.edit = bool(re.search(r"编辑|输入|保存|文档|粘贴|填写|修改|写入|\b(edit|save|type)\b", instruction, re.I))
-        self.plan = []
-        self.expected = ""
         self.draft = ""
         self.recipient = ""
         self.draft_window = None
@@ -81,12 +79,6 @@ class TaskSkills:
             return None
         return desktop.single_target(self.instruction)
 
-    def update_plan(self, payload):
-        plan = payload.get("plan")
-        if isinstance(plan, list):
-            self.plan = [x.strip()[:48] for x in plan[:5] if isinstance(x, str) and x.strip()]
-        self.expected = str(payload.get("expected") or "")[:100]
-
     def prompt(self, desktop, os_name):
         mod = "Cmd" if os_name == "macOS" else "Ctrl"
         parts = ["【桌面操作】先核对应用、窗口、当前内容和焦点，跳过已完成环节。"
@@ -94,10 +86,6 @@ class TaskSkills:
         if desktop.controls:
             parts.append("先按行名、角色和状态找到准确控件，优先用当前 ref。列表多选应逐项核实或用列表自身的全选框，"
                          "不要假定 Ctrl+A 选中列表。删除前核对选择范围，目标不明就停止。")
-        if self.plan:
-            parts.append("任务检查点：" + json.dumps(self.plan, ensure_ascii=False))
-        if self.expected:
-            parts.append("上一步预期（尚待核实）：" + self.expected + "。请核实结果，未达到则换方法。")
         if desktop.front and not desktop.native:
             parts.append("【网页】核对当前标签及页面。已有目标页时直接使用，优先 DOM 控件。不要把地址栏当成站内搜索。")
         if self.search or self.messaging:

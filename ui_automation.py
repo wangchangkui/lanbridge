@@ -101,6 +101,21 @@ class WindowsUIAutomationBackend:
         except Exception:
             return False
 
+    def request_window_focus(self, window) -> bool:
+        """Ask UIA for keyboard focus. The caller verifies actual foreground ownership separately."""
+        stop = getattr(self._local, "stop_event", None)
+        if (not self.available or getattr(self._local, "disabled", False) or window.higher_integrity
+                or window.hidden or window.minimized or not window.activatable or (stop and stop.is_set())):
+            return False
+        try:
+            control = self._uia.ControlFromHandle(window.handle)
+            if (not control or control.ProcessId != window.pid or control.NativeWindowHandle != window.handle
+                    or control.IsOffscreen or not control.IsEnabled or (stop and stop.is_set())):
+                return False
+            return bool(control.SetFocus())
+        except Exception:
+            return False
+
     def _document(self, root):
         """Jump past browser chrome using UIA's provider-side document search."""
         try:

@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 from ai_agent import _action_points, _infer_coord_mode
-from click_grounding import ClickView, same_target
+from click_grounding import ClickView, same_target, screen_box
 from remote_control import monitor_point
 from ui_automation import WindowsUIAutomationBackend
 
@@ -59,6 +59,31 @@ class TargetingTests(unittest.TestCase):
         self.assertFalse(same_target(self.image, fresh, (.5, .5)))
         self.assertFalse(same_target(self.image, fresh.resize((960, 540)), (.5, .5)))
 
+    def test_wide_button_contains_proposal_beyond_old_distance_limit(self):
+        view = ClickView.build(self.image, (1766/2560, 1058/1440), None, "norm_1000")
+        raw = '{"found":true,"bbox_2d":[449,307,980,632]}'
+        point, unit = view.resolve(raw)
+        self.assertEqual(unit, "norm_1000")
+        self.assertEqual(monitor_point(self.mon, *point), (1876, 1050))
+        # A distant centre without the enclosing rectangle is still rejected.
+        self.assertIsNone(view.resolve('{"found":true,"x":715,"y":470}'))
+
+    def test_box_must_be_whole_unique_and_in_one_crop(self):
+        view = ClickView.build(self.image, (.25, .3), (.75, .5), "norm_1000")
+        for raw in ('{"found":true,"bbox_2d":[450,450,680,630]}',
+                    '{"found":true,"bbox_2d":[0,120,1000,300]}',
+                    '{"found":true,"bbox_2d":[810,320,920,350]}',
+                    '{"found":true,"bbox_2d":[1,310,500,420],"action":"click"}',
+                    '{"found":true,"bbox_2d":[true,120,490,260]}',
+                    '{"found":true,"bbox_2d":[400,200,350,390]}'):
+            self.assertIsNone(view.resolve(raw))
+        self.assertIsNone(screen_box('{"found":true,"bbox_2d":[0,0,1000,1000]}'))
+        self.assertIsNone(screen_box('{"found":false}'))
+        self.assertIsNone(screen_box('{"found":true,"x":500,"y":500}'))
+        self.assertIsNone(screen_box('{"found":true,"bbox_2d":[400,430,610,520],"action":"click"}'))
+        good = '{"found":true,"bbox_2d":[440,690,560,810]}'
+        self.assertEqual(view.resolve(good)[1], "pixel")
+
     def test_monitor_relative_uia_centres_include_unnamed_checkbox(self):
         win = WindowsUIAutomationBackend()
         win._uia = Mock()
@@ -78,3 +103,22 @@ class TargetingTests(unittest.TestCase):
     def test_explicit_setting_overrides_auto_detection(self):
         self.assertEqual(_infer_coord_mode(dict(model="qwen", coord_mode="pixel")), "pixel")
         self.assertEqual(_infer_coord_mode(dict(model="qwen", coord_mode="auto")), "norm_1000")
+
+    def test_primary_and_zoomed_review_use_their_own_coordinate_spaces(self):
+        view = ClickView.build(self.image, (.5,.5), None, "pixel")
+        self.assertEqual(view.image_size, (1024,512))
+        self.assertIn("1024×512",view.prompt("pixel"))
+        result,_ = view.assess('{"found":true,"bbox_2d":[384,192,640,320]}',"pixel")
+        fraction,_ = view.assess('{"found":true,"bbox_2d":[0.375,0.375,0.625,0.625]}',"norm_1")
+        self.assertEqual(result, fraction)
+        self.assertEqual(monitor_point(self.mon, *result[0]), (1280,720))
+        self.assertEqual(screen_box('{"found":true,"bbox_2d":[960,540,1600,900]}',"pixel",self.image.size),
+                         (.375,.375,.625,.625))
+
+    def test_wide_recovery_crop_and_screen_edge_target(self):
+        view = ClickView.build(self.image, (.5, .5), None, "norm_1000", bounds=(.4, .46, .6, .54))
+        self.assertEqual(view.size, (768, 256))
+        edge = '{"found":true,"bbox_2d":[920,0,1000,115]}'
+        self.assertIsNone(view.resolve(edge))
+        view = ClickView.build(self.image, (.995, .01), None, "norm_1000")
+        self.assertIsNotNone(view.resolve(edge))

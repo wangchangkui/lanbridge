@@ -3187,12 +3187,28 @@ class LanBridgeLauncherApp:
 
         coord_row = tk.Frame(card, bg="#FFFFFF")
         coord_row.pack(fill="x", pady=(0, 10))
-        tk.Label(coord_row, text="截图坐标", font=(ui_font, fs(9), "bold"),
-                 bg="#FFFFFF", fg="#475569").pack(side="left", padx=(0, 8))
-        for value, label in (("auto", "自动"), ("norm_1000", "0–1000"), ("pixel", "像素"), ("norm_1", "0–1")):
-            tk.Radiobutton(coord_row, text=label, value=value, variable=coord_var,
-                           bg="#FFFFFF", activebackground="#FFFFFF", fg="#334155",
-                           font=(ui_font, fs(9))).pack(side="left", padx=(0, 6))
+        coord_hint = tk.StringVar()
+        coord_labels = {"auto": "自动校准", "norm_1000": "手动 · 0–1000",
+                        "pixel": "手动 · 截图像素", "norm_1": "手动 · 0–1"}
+
+        def _show_coord_hint(*_):
+            coord_hint.set("截图定位  ·  " + coord_labels.get(coord_var.get(), "自动校准"))
+
+        coord_var.trace_add("write", _show_coord_hint)
+        _show_coord_hint()
+        tk.Label(coord_row, textvariable=coord_hint, font=(ui_font, fs(9)),
+                 bg="#FFFFFF", fg="#475569").pack(side="left")
+        advanced = tk.Menubutton(coord_row, text="高级设置 ▾", font=(ui_font, fs(9), "bold"),
+                                 bg="#F1F5F9", fg="#1D4ED8", activebackground="#DBEAFE",
+                                 padx=9, pady=4, cursor="hand2", relief="flat")
+        advanced.pack(side="right")
+        coord_menu = tk.Menu(advanced, tearoff=False, font=(ui_font, fs(9)))
+        advanced.configure(menu=coord_menu)
+        coord_menu.add_command(label="截图坐标单位", state="disabled")
+        for value, label in coord_labels.items():
+            coord_menu.add_radiobutton(label=label, value=value, variable=coord_var)
+        coord_menu.add_separator()
+        coord_menu.add_command(label="自动校准会向主模型发送一张测试图", state="disabled")
 
         # 5. Test Connection & Delete Profile Row
         act_row = tk.Frame(card, bg="#FFFFFF")
@@ -3345,6 +3361,50 @@ class LanBridgeLauncherApp:
         )
         add_tab_btn.pack(side="right")
 
+        from tkinter import ttk
+        review_box = tk.Frame(wrap, bg="#F4F6F9")
+        review_box.pack(fill="x", pady=(0, 8))
+        tk.Label(review_box, text="辅助模型", font=(ui_font, fs(9)), bg="#F4F6F9", fg="#334155").pack(side="left")
+        review_select = ttk.Combobox(review_box, state="readonly", width=19)
+        review_select.pack(side="left", padx=8)
+        tk.Label(review_box, text="启用后向其发送局部截图", bg="#F4F6F9",
+                 fg="#475569", font=(ui_font, fs(8))).pack(side="left")
+        state["review_id"] = pub_cfg.get("review_profile_id", "")
+        decision_box = tk.Frame(wrap, bg="#F4F6F9")
+        decision_box.pack(fill="x", pady=(0, 8))
+        tk.Label(decision_box, text="独立决策", font=(ui_font, fs(9)), bg="#F4F6F9", fg="#334155").pack(side="left")
+        decision_select = ttk.Combobox(decision_box, state="readonly", width=19)
+        decision_select.pack(side="left", padx=8)
+        tk.Label(decision_box, text="模型复核会另发整屏和目标", bg="#F4F6F9",
+                 fg="#475569", font=(ui_font, fs(8))).pack(side="left")
+        state["decision_id"] = pub_cfg.get("decision_profile_id", "auto")
+
+        def _refresh_review_choices():
+            choices = {"": "仅使用主模型"}
+            for i, p in enumerate(editing_profiles, 1):
+                if p["id"] != state["selected_id"] and p["model"] and p["base_url"]:
+                    choices[p["id"]] = f'{i}. {p["model"]}'
+            state["review_ids"] = list(choices)
+            review_select.configure(values=list(choices.values()))
+            review_select.current(state["review_ids"].index(state["review_id"]) if state["review_id"] in choices else 0)
+            judges = {"auto": "跟随主模型", "local": "仅本地规则"}
+            judges.update({p["id"]: f'{i}. {p["model"]}' for i, p in enumerate(editing_profiles, 1)
+                           if p["model"] and p["base_url"] and p["protocol"] != "ui_tars"})
+            state["decision_ids"] = list(judges)
+            decision_select.configure(values=list(judges.values()))
+            choice = state["decision_id"]
+            decision_select.current(state["decision_ids"].index(choice) if choice in judges else 1)
+
+        def _select_review(_event):
+            state["review_id"] = state["review_ids"][review_select.current()]
+
+        review_select.bind("<<ComboboxSelected>>", _select_review)
+
+        def _select_decision(_event):
+            state["decision_id"] = state["decision_ids"][decision_select.current()]
+
+        decision_select.bind("<<ComboboxSelected>>", _select_decision)
+
         def _bind_selected_to_form():
             cur = _cur_prof()
             if not cur:
@@ -3366,6 +3426,7 @@ class LanBridgeLauncherApp:
                 if not del_btn.winfo_ismapped():
                     del_btn.pack(side="right")
             _render_tabs()
+            _refresh_review_choices()
 
         # Footer Save / Cancel Buttons
         footer = tk.Frame(wrap, bg="#F4F6F9")
@@ -3395,6 +3456,8 @@ class LanBridgeLauncherApp:
                     }
                 )
 
+            review_id = state["review_ids"][review_select.current()]
+            decision_id = state["decision_ids"][decision_select.current()]
             state["busy"] = True
             save_btn.set_enabled(False, "保存中...")
 
@@ -3403,6 +3466,8 @@ class LanBridgeLauncherApp:
                     self.ai_mgr.update_config(
                         {
                             "active_profile_id": state["selected_id"],
+                            "review_profile_id": review_id,
+                            "decision_profile_id": decision_id,
                             "profiles": out_profiles,
                         }
                     )
@@ -3666,7 +3731,7 @@ class LanBridgeLauncherApp:
     def restart_as_admin(self):
         if self._closing or self._svc_transitioning or windows_admin():
             return
-        if self.ai_mgr and self.ai_mgr.get_status()["state"] in ("thinking", "acting", "aiming", "waiting_confirm"):
+        if self.ai_mgr and self.ai_mgr.get_status()["state"] in ("thinking", "acting", "aiming", "waiting_confirm", "paused"):
             messagebox.showinfo("任务正在运行", "请先停止 AI 任务或等任务完成。", parent=self.root)
             return
         if not messagebox.askyesno(
