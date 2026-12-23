@@ -1,4 +1,5 @@
 """One guarded streaming planning turn. No user input can be dispatched here."""
+import http.client
 import json
 import threading
 import time
@@ -13,6 +14,10 @@ class ModelOutputError(ValueError):
     def __init__(self, message, *, retryable=True):
         super().__init__(message)
         self.retryable = retryable
+
+
+class ModelStreamInterrupted(ModelOutputError):
+    """Transport ended before the provider finished this turn."""
 
 
 def _check_finish(reason):
@@ -134,7 +139,7 @@ class StreamTurn:
         self.streaming = True
         try:
             return self._read(response, protocol)
-        except ModelOutputError:
+        except (ModelOutputError, OSError, http.client.HTTPException):
             raise
         except Exception as exc:
             raise ModelOutputError("模型流中断或格式异常，已丢弃本次输出") from exc
@@ -142,8 +147,10 @@ class StreamTurn:
     def _read(self, response, protocol):
         lines, size, finished = [], 0, False
         while True:
-            if self.cancel.is_set() or self.superseded.is_set() or time.monotonic() - self.started > 120:
-                raise ModelOutputError("流式规划已取消或超时")
+            if self.cancel.is_set() or self.superseded.is_set():
+                raise ModelOutputError("流式规划已取消")
+            if time.monotonic() - self.started > 120:
+                raise TimeoutError("流式规划超时")
             line = response.readline(512 * 1024)
             size += len(line)
             if size > 8 * 1024 * 1024 or len(line) >= 512 * 1024:
@@ -184,6 +191,8 @@ class StreamTurn:
                     if self.guard.diverged or len(self.guard.text) > 128 * 1024:
                         raise ValueError()
             finished |= bool(reason)
-        if not finished or lines or self.guard.missing or self.guard.diverged or not self.guard.text.strip():
+        if not finished:
+            raise ModelStreamInterrupted("模型流提前断开，已丢弃本次输出")
+        if lines or self.guard.missing or self.guard.diverged or not self.guard.text.strip():
             raise ModelOutputError("模型流缺少完整回复或结束标记，已丢弃本次输出")
         return self.guard.text.strip()

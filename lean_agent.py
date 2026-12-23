@@ -4,7 +4,7 @@ Design goals (see ai_control_diagnosis.md):
 * exactly one model request per step (no reviewer / decider round trips);
 * compact prompt a 3B-active local model can follow;
 * click targets chosen by mark number instead of estimated coordinates;
-* few hard stops: user stop, too many ineffective steps in a row, step limit;
+* few hard stops: user stop, too many ineffective steps in a row, optional step limit;
   every other problem is written back into the history so the model can recover;
 * deterministic skills (WeChat send) are used whenever the request matches.
 """
@@ -28,7 +28,6 @@ from wechat_skill import WeChatSender, parse_wechat_send
 
 LOCAL_IMAGE_SIDE = 1280
 CLOUD_IMAGE_SIDE = 1600
-DEFAULT_STEP_LIMIT = 40
 MAX_NO_EFFECT = 6
 MAX_BAD_OUTPUT = 3
 CLICKS = ("click", "left_click", "double_click", "right_click")
@@ -176,8 +175,7 @@ class LeanAgent:
 
         m = self.m
         os_name = "macOS" if sys.platform == "darwin" else ("Windows" if sys.platform == "win32" else "Linux")
-        configured = core._configured_step_limit(agent_cfg)
-        step_limit = configured or DEFAULT_STEP_LIMIT
+        step_limit = core._configured_step_limit(agent_cfg)
         delay = max(0.3, min(3.0, int(agent_cfg.get("step_delay_ms", 650)) / 1000.0))
         local = core._is_local_or_lan_url(str(prof.get("base_url") or ""))
         max_side = LOCAL_IMAGE_SIDE if local else CLOUD_IMAGE_SIDE
@@ -215,18 +213,15 @@ class LeanAgent:
                 history.append(f"0. 尝试 wechat_send 给「{req.to}」→ {detail}")
 
             coord_mode = None
-            for step in range(1, step_limit + 1):
-                if m._stop_evt.is_set():
-                    return
-                m._next_step = step + 1
+            for step in m._task_steps(step_limit):
                 mon = current_monitor()
                 m._emit_state(step=step, state="thinking", thought="正在观察屏幕", target_x=None, target_y=None)
 
                 if coord_mode is None:
                     def probe(prompt, chart):
                         m._emit_state(state="thinking", thought="正在校准模型坐标（仅首次）")
-                        return m._interruptible_model(dict(prof, _read_only=True, _read_timeout=25.0),
-                                                      "只测量图形位置，禁止执行操作。", prompt, chart)
+                        return m._model_once(dict(prof, _read_only=True, _read_timeout=25.0),
+                                             "只测量图形位置，禁止执行操作。", prompt, chart)
                     try:
                         coord_mode = m._calibration.resolve(prof, probe).mode
                     except core._TaskStopped:
@@ -337,6 +332,8 @@ class LeanAgent:
                                                 ensure_ascii=False) + "\n")
                     act = extract_json(raw)
                     bad_output = 0
+                except core._RetryPlan:
+                    continue
                 except core._TaskStopped:
                     raise
                 except (ValueError, core.ModelOutputError) as exc:

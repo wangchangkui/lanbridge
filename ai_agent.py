@@ -1,4 +1,5 @@
 import base64
+import http.client
 import io
 import ipaddress
 import json
@@ -17,7 +18,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from PIL import Image
 
@@ -26,7 +27,7 @@ from agent_context import (MAX_IMAGE_SIDE, FrameHistory, TaskMemory, detail_boun
 from agent_skills import CLICK_ACTIONS, ClickHistory, TaskSkills, observation_prompt
 from agent_workflow import Workflow, control_for, nearby_control
 from agent_read_progress import ReadProgress
-from agent_stream import ModelOutputError, StreamTurn, _check_finish
+from agent_stream import ModelOutputError, ModelStreamInterrupted, StreamTurn, _check_finish
 from agent_decision import high_risk, independent_decision, plan_queue
 from freefall_gate import thumbnail, diff_score
 from agent_dialog import (ACTIVE, FULL_TEXT_KEY, PRIVATE, ROUTINES_KEY, Conversation, control_word,
@@ -55,9 +56,20 @@ from ui_automation import HybridUIExecutor
 AI_CONFIG_DB_KEY = "ai_harness_config_v1"
 AI_PERMISSION_DB_KEY = "ai_operation_permission_v1"
 MASK_SENTINEL = "__KEEP_EXISTING_KEY__"
-# Tasks normally run until the model returns `done`. This ceiling only protects
-# against a model that never emits a terminal action.
-AI_HARD_STEP_LIMIT = 200
+MODEL_RETRY_DELAY = 30
+MODEL_RETRIES = 5
+
+
+class _RetryPlan(Exception):
+    """Rebuild the observation and stream for the same step after an outage."""
+
+
+def _model_offline(exc):
+    # _open_http_request wraps urllib errors with a user-facing RuntimeError.
+    cause = exc.__cause__ if isinstance(exc, RuntimeError) and exc.__cause__ else exc
+    if isinstance(cause, urllib.error.HTTPError):
+        return cause.code in (408, 425, 429) or 500 <= cause.code < 600
+    return isinstance(cause, (ModelStreamInterrupted, OSError, http.client.HTTPException))
 
 
 class _StalePlan(Exception):
@@ -74,7 +86,7 @@ def _configured_step_limit(agent: Dict[str, Any]) -> int:
     except (ValueError, TypeError, OverflowError):
         return 0
     # 15 was the implicit default in legacy profiles.
-    return 0 if value <= 0 or value == 15 else min(value, AI_HARD_STEP_LIMIT)
+    return 0 if value <= 0 or value == 15 else value
 
 
 VISION_PRESETS: List[Dict[str, Any]] = [
@@ -710,6 +722,8 @@ def _coerce_xy_pair(val: Any) -> Optional[Tuple[float, float]]:
 
 
 def _vision_response(raw):
+    if not raw.strip():
+        raise ConnectionError("模型接口未返回响应")
     try:
         data = json.loads(raw.decode("utf-8-sig"))
         if isinstance(data, dict):
@@ -850,6 +864,7 @@ class ComputerUseAgentManager:
         self._lock = threading.RLock()
         self._worker: Optional[threading.Thread] = None
         self._stop_evt = threading.Event()
+        self._plan_retries = 0
         self._confirm_evt = threading.Event()
         self._confirm_approved = False
         self._revoke_serial = 0
@@ -1901,6 +1916,37 @@ class ComputerUseAgentManager:
         return raw if isinstance(raw, str) else _chat_text(raw)
 
     def _interruptible_model(self, prof, system, prompt, jpeg, *, progress=None):
+        """Retry required model calls. Optional probes use _model_once and their own fallback."""
+        planning = not prof.get("_read_only")
+        retries = self._plan_retries if planning else 0
+        while True:
+            try:
+                return self._model_once(prof, system, prompt, jpeg, progress=progress)
+            except (RuntimeError, OSError, http.client.HTTPException, ModelStreamInterrupted) as exc:
+                if self._stop_evt.is_set():
+                    raise _TaskStopped() from exc
+                if not _model_offline(exc):
+                    raise
+                if prof.get("_turn"):
+                    prof["_turn"].superseded.set()
+                if retries >= MODEL_RETRIES:
+                    raise RuntimeError(f"AI 模型仍不可用，已重试 {MODEL_RETRIES} 次，任务结束") from exc
+
+            retries += 1
+            step = self._task_state["step"]
+            msg = f"AI 模型连接中断，{MODEL_RETRY_DELAY} 秒后重试（{retries}/{MODEL_RETRIES}）"
+            self._append_step_log(step, msg, kind="retry")
+            self._emit_state(state="thinking", thought=msg, target_x=None, target_y=None)
+            if not self._sleep_interruptible(MODEL_RETRY_DELAY):
+                raise _TaskStopped()
+            if planning:
+                # A desktop or OCR target can change during the wait. Never reuse
+                # a partial stream, prior screenshot, or previously issued input.
+                self._plan_retries = retries
+                raise _RetryPlan()
+            self._emit_state(state="thinking", thought=f"正在重试 AI 模型（{retries}/{MODEL_RETRIES}）")
+
+    def _model_once(self, prof, system, prompt, jpeg, *, progress=None):
         """Only HTTP work runs off-thread. Superseded replies cannot reach the executor."""
         cancel = self._stop_evt
         decision = prof.get("_decision")
@@ -1979,7 +2025,7 @@ class ComputerUseAgentManager:
         profile = dict(self._decider, _read_only=True, _read_timeout=12.0, _decision=True)
 
         def request(system, prompt, image):
-            return self._interruptible_model(profile, system, prompt, image)
+            return self._model_once(profile, system, prompt, image)
 
         try:
             result = independent_decision(request, kind, context, jpeg, size)
@@ -1998,8 +2044,8 @@ class ComputerUseAgentManager:
             name = self._reviewer["model"]
             self._append_step_log(step, f"辅助模型 · {name} 正在核对局部画面", kind="observation")
             try:
-                raw = self._interruptible_model(dict(self._reviewer, _read_only=True, _read_timeout=12.0),
-                                                system, prompt, jpeg)
+                raw = self._model_once(dict(self._reviewer, _read_only=True, _read_timeout=12.0),
+                                       system, prompt, jpeg)
                 parsed = parse(raw)
                 if parsed:
                     return parsed
@@ -2406,6 +2452,21 @@ class ComputerUseAgentManager:
             self._interrupt_locked(True, message)
         self._notify_task()
 
+    def _task_steps(self, limit: int) -> Iterator[int]:
+        """Continue numbering across revisions. Zero means no step limit."""
+        while not limit or self._next_step <= limit:
+            step = self._next_step
+            self._next_step += 1
+            self._plan_retries = 0
+            while True:
+                if self._stop_evt.is_set():
+                    raise _TaskStopped()
+                # Only a connection retry requests another observation of this step.
+                retries = self._plan_retries
+                yield step
+                if self._plan_retries == retries:
+                    break
+
     def _run_agent_loop(
         self,
         instruction: str,
@@ -2414,8 +2475,7 @@ class ComputerUseAgentManager:
         agent_cfg: Dict[str, Any],
     ):
         os_name = "macOS" if sys.platform == "darwin" else ("Windows" if sys.platform == "win32" else "Linux")
-        configured_steps = _configured_step_limit(agent_cfg)
-        step_limit = configured_steps or AI_HARD_STEP_LIMIT
+        step_limit = _configured_step_limit(agent_cfg)
         auto_requests = 0
         step_delay_s = max(0.2, min(3.0, int(agent_cfg.get("step_delay_ms", 650)) / 1000.0))
         coord_mode = None
@@ -2461,11 +2521,7 @@ class ComputerUseAgentManager:
 
         with (physical_desktop_coordinates(), self.ui_executor.windows.worker_session(self._stop_evt),
               plan_queue(workflow) as queue):
-            for step_idx in range(self._next_step, step_limit + 1):
-                self._next_step = step_idx + 1
-                if self._stop_evt.is_set():
-                    return
-
+            for step_idx in self._task_steps(step_limit):
                 mons = list_host_monitors()
                 if not mons:
                     raise RuntimeError("未检测到可用显示器")
@@ -2508,7 +2564,7 @@ class ComputerUseAgentManager:
                     self._append_step_log(step_idx, msg, kind="observation")
                     memory.record(msg)
                     self._emit_state(state="thinking", thought=msg)
-                elif step_idx == 1:
+                elif step_idx == 1 and not self._plan_retries:
                     target = skill.target(desktop)
                     if target and foreground_matches(desktop.front):
                         self._emit_state(state="acting", last_action="focus_window", thought="复用已有应用窗口")
@@ -2538,8 +2594,8 @@ class ComputerUseAgentManager:
                         nonlocal probed
                         probed = True
                         self._emit_state(state="thinking", thought="正在用三色测试图校准模型坐标")
-                        return self._interruptible_model(dict(prof, _read_only=True, _read_timeout=18.0),
-                                                         "只测量图形位置，禁止执行操作。", prompt, chart)
+                        return self._model_once(dict(prof, _read_only=True, _read_timeout=18.0),
+                                                "只测量图形位置，禁止执行操作。", prompt, chart)
 
                     result = self._calibration.resolve(prof, probe)
                     coord_mode = result.mode
@@ -2617,7 +2673,7 @@ class ComputerUseAgentManager:
                                  "启动后等待独立窗口，只有启动器、下载或更新画面都不算完成。")
                 progress_line = (
                     f"当前执行第 {step_idx} 步。请持续观察并操作，直到目标真正完成，再输出 action='done'。"
-                    if not configured_steps
+                    if not step_limit
                     else f"当前进度：第 {step_idx} / {step_limit} 步。"
                 )
                 while True:
@@ -2651,6 +2707,11 @@ class ComputerUseAgentManager:
                                                self._private_turn, mon, desktop.front, shot_im)
                         parsed = _parse_agent_response(raw_reply, ui_tars=prof.get("protocol") == "ui_tars")
                         output_retries = 0
+                        break
+                    except _RetryPlan:
+                        queue.discard()
+                        approved_draft = None
+                        parsed = None
                         break
                     except _StalePlan:
                         stale_turns += 1

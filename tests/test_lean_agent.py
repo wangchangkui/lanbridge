@@ -1,4 +1,5 @@
 import json
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -78,11 +79,11 @@ class SegmentTests(unittest.TestCase):
 
 class LeanLoopTests(unittest.TestCase):
     def setUp(self):
-        config = _build_default_config()
-        config["agent"]["engine"] = "lean"
+        self.config = _build_default_config()
+        self.config["agent"]["engine"] = "lean"
         db = Mock()
         db.get_kv.side_effect = lambda key, default="": (
-            "all" if key == "ai_operation_permission_v1" else json.dumps(config)
+            "all" if key == "ai_operation_permission_v1" else json.dumps(self.config)
         )
         self.remote = Mock(active_count=0)
         self.manager = ComputerUseAgentManager(db, self.remote, Mock())
@@ -119,6 +120,50 @@ class LeanLoopTests(unittest.TestCase):
         self.manager._worker.join(5)
         self.assertFalse(self.manager._worker.is_alive())
         return self.manager.get_status()
+
+    def test_unlimited_task_can_finish_past_40_and_200_steps(self):
+        with patch("ai_agent.capture_monitor_pil", return_value=Image.new("RGB", (100, 100))):
+            status = self.run_task(['{"action":"wait"}'] * 200 + ['{"action":"done"}'])
+        self.assertEqual((status["state"], status["max_steps"], status["step"]), ("completed", 0, 201))
+
+    def test_explicit_step_limit_still_stops_task(self):
+        self.config["agent"]["max_steps"] = 2
+        status = self.run_task(['{"action":"wait"}'] * 2 + ['{"action":"done"}'])
+        self.assertEqual((status["state"], status["step"]), ("stopped", 2))
+        self.assertEqual(self.model.call_count, 2)
+
+    def test_reconnect_refreshes_screen_and_resets_budget_without_replaying_click(self):
+        self.config["agent"]["max_steps"] = 2
+        replies = [ConnectionRefusedError()] * 5 + ['{"action":"click","mark":1}']
+        replies += [TimeoutError()] * 5 + ['{"action":"done"}']
+        status = self.run_task(replies)
+        self.assertEqual((status["state"], status["step"]), ("completed", 2))
+        self.assertEqual(self.model.call_count, 12)
+        self.assertNotEqual(self.model.call_args_list[0].args[3], self.model.call_args_list[1].args[3])
+        delays = [c.args[0] for c in self.manager._sleep_interruptible.call_args_list]
+        self.assertEqual(delays.count(30), 10)
+        clicks = [c for c in self.remote.injector.inject_mouse.call_args_list if c.args[1]["a"] == "click"]
+        self.assertEqual(len(clicks), 1)
+
+    def test_stop_interrupts_reconnect_wait(self):
+        waiting = threading.Event()
+
+        def wait(seconds):
+            waiting.set()
+            return ComputerUseAgentManager._sleep_interruptible(self.manager, seconds)
+
+        self.manager._sleep_interruptible.side_effect = wait
+        self.model.side_effect = ConnectionResetError()
+        self.manager.start_task("查看屏幕")
+        try:
+            self.assertTrue(waiting.wait(2))
+            self.assertIn("1/5", self.manager.get_status()["thought"])
+        finally:
+            self.manager.stop_task()
+            self.manager._worker.join(2)
+        self.assertFalse(self.manager._worker.is_alive())
+        self.assertEqual(self.manager.get_status()["state"], "stopped")
+        self.assertEqual(self.model.call_count, 1)
 
     def test_mark_click_then_done_uses_one_call_per_step(self):
         status = self.run_task(['{"action":"click","mark":1,"thought":"点发送"}',

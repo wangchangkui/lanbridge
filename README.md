@@ -14,7 +14,7 @@
 
 只在被连接的电脑上安装 LanBridge。**传文件、同步剪贴板和手动远控都不需要配置 AI。**
 
-> **[v1.11.2](https://github.com/wangchangkui/lanbridge/releases/tag/v1.11.2) 大幅升级超大文件直写高速上传与手机 AI 操控体验**：重构几十 GB 超大文件接收引擎（单文件偏移直写、零合并、自适应 `4–32 MB` 原始流分片，消除低配主机卡顿）；同时集成精简 AI 执行回路、本地 OCR 编号标注定位（Set-of-Mark）、跨屏阅读记忆、微信发消息固定流程与手机端执行引擎状态条。升级后请刷新手机网页并重新连接。
+> **[v1.11.3](https://github.com/wangchangkui/lanbridge/releases/tag/v1.11.3) AI 长任务与断线恢复**。两种模式默认都不限制总步数。模型临时掉线后，每隔 30 秒自动重试一次，最多重试 5 次。升级后重启电脑端 LanBridge 即可生效。
 
 [安装与连接](#安装与连接) · [手机 AI 操控](#手机-ai-操控) · [常用功能](#常用功能) · [数据与权限](#数据与权限) · [常见问题](#常见问题) · [开发与部署](#开发与部署)
 
@@ -83,7 +83,8 @@ Mac 用户可在苹果菜单的「关于本机」中查看芯片类型。如需�
 - **Freefall 流式规划和独立决策**　主模型支持 OpenAI 兼容接口、Anthropic 和 Gemini 的 SSE 流。流式片段由固定版本的 Freefall StreamGuard 去重和检查顺序，完整 JSON 通过校验后才会进入执行器。规划中的检查点只在内存任务队列中预览，取消、截断、画面切换或重复片段都会丢弃旧动作。独立决策器在连续查不到新资料时选择换方法，并在实际操作后的 done 前单独核实结果。设置中可选择跟随主模型，或只使用本地规则。决策器只读整屏，不拥有输入通道。画面变化检测使用 [Freefall ChangeGate](https://github.com/walidboulanouar/freefall/blob/67d375713405aab12cea4bc5eadab121d822af71/src/freefall/capture/gate.py)，流式校验和决策协议来源固定在同一提交的 [StreamGuard](https://github.com/walidboulanouar/freefall/blob/67d375713405aab12cea4bc5eadab121d822af71/src/freefall/brain/stream_guard.py) 与 [StructuredDecider](https://github.com/walidboulanouar/freefall/blob/67d375713405aab12cea4bc5eadab121d822af71/src/freefall/decide/structured.py)，见 [MIT 许可](./lb_freefall/LICENSE)。任务规划和输入执行由 LanBridge 负责。
 - **截图定位**　主模型每轮规划都会看到所选显示器的完整画面，最长边上限为 3840 像素。优先使用当前页面或系统的可定位控件，同名时需核实所属行或控件编号。视觉定位会由程序计算目标框中心，放大检查边界和落点。复核失败后，优先重新查找控件，必要时从整屏重新定位，再用局部图核对。连续三次复核不通过，任务会暂停，这三次都不会点击。可以补充目标位置或调整画面后点「继续」。
 - **回看截图**　在「记录」点「截图」打开最近一步，或点步骤旁的「看图」。画面来自该步发给模型的图片。橙圈是模型建议点，青色虚线框是放大范围，绿点表示复核通过，实际操作结果看图下的记录。点「标记」可隐藏标记，点「＋」后可滑动检查细节。有局部图时可以切换「局部复核」或「放大阅读」。两块局部图从上到下对应整屏框 1、2。只执行本机快捷操作的步骤没有模型截图。
-- **任务进度**　模型可通过 `find_control` 查找控件，`inspect` 查看局部，`recall` 回看同一任务中的步骤。当前版本取消了旧版默认 15 步限制，仍保留 200 步保护上限、重复操作检测和 120 秒确认超时。可以随时停止。
+- **任务进度**　精简模式和经典模式默认都不限制总步数（`agent.max_steps` 为 `0`）。长任务可以持续执行，保留重复操作检测和 120 秒确认超时，你也可以随时手动停止。经典模式下，模型可通过 `find_control` 查找控件，`inspect` 查看局部，`recall` 回看同一任务中的步骤。
+- **断线恢复**　主模型临时掉线后，每次等待 30 秒再重试，最多重试 5 次。重新规划时会刷新截图，重试不占用任务步数。手机端会显示重试进度，等待期间也可以停止任务。
 
 详见 [任务执行](./ai_agent.py)、[计划与复查](./agent_workflow.py)、[网页控制](./playwright_bridge.py)、[桌面控件](./ui_automation.py)、[自动校准](./coordinate_calibration.py)、[坐标复核](./click_grounding.py) 和 [任务上下文](./agent_context.py)。控件编号与网页文档优先的设计参考了 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP)。
 
@@ -180,7 +181,7 @@ python launcher.py
 
 - 无界面启动使用 `python launcher.py --cli --port 8787`。
 - 运行测试使用 `python -m unittest discover -s tests -v`。网页集成测试使用独立的本地浏览器实例。
-- 构建当前平台安装包，先运行 `python -m pip install -r requirements-build.txt`，再执行 `python build_release.py --version v1.10.0`。Windows 和 macOS 原生远控组件还需要对应平台的构建工具链。
+- 构建当前平台安装包，先运行 `python -m pip install -r requirements-build.txt`，再执行 `python build_release.py --version v1.11.3`。Windows 和 macOS 原生远控组件还需要对应平台的构建工具链。
 - 推送 `v*` 标签会触发 [GitHub Actions](./.github/workflows/release.yml) 的多平台构建、测试和发布流程。产物包括五个安装包和 `SHA256SUMS.txt`。
 
 </details>

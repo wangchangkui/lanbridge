@@ -4,7 +4,8 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+import urllib.error
+from unittest.mock import Mock, call, patch
 
 from PIL import Image
 
@@ -546,11 +547,52 @@ class AgentTaskTests(unittest.TestCase):
         sizes = [Image.open(io.BytesIO(c.args[3])).size for c in self.model.call_args_list]
         self.assertEqual(sizes, [(1920, 1080), (960, 540), (960, 540)])
 
+    def test_unlimited_task_can_finish_past_200_steps(self):
+        task = self.run_task([{"action": "wait"}] * 200 + [{"action": "done"}])
+        self.assertEqual((task["state"], task["max_steps"], task["step"]), ("completed", 0, 201))
+
     def test_limit_is_not_completion(self):
-        with patch("ai_agent.AI_HARD_STEP_LIMIT", 3):
-            task = self.run_task([{"action": "wait"}] * 3)
+        self.config["agent"]["max_steps"] = 3
+        task = self.run_task([{"action": "wait"}] * 3)
         self.assertEqual(task["state"], "stopped")
         self.assertEqual(task["steps_log"][-1]["kind"], "stopped")
+
+    def test_model_outage_stops_only_after_five_retries(self):
+        task = self.run_task([urllib.error.URLError("offline")] * 6)
+        self.assertEqual((task["state"], task["step"]), ("error", 1))
+        self.assertIn("已重试 5 次", task["error"])
+        self.assertEqual(self.manager._sleep_interruptible.call_args_list, [call(30)] * 5)
+        self.assertEqual(self.model.call_count, 6)
+        self.assertFalse(self.remote.injector.mock_calls)
+
+    def test_http_outage_then_broken_stream_discards_partial_action(self):
+        self.manager._call_vision_model = ComputerUseAgentManager._call_vision_model.__get__(self.manager)
+        partial = b'data: {"choices":[{"delta":{"content":"{\\"action\\":\\"click\\"}"}}]}\n\n'
+        done = json.dumps({"choices": [{"message": {"content": '{"action":"done"}'}}]}).encode()
+
+        def response(body, mime):
+            resp = io.BytesIO(body)
+            resp.headers = Mock()
+            resp.headers.get_content_type.return_value = mime
+            return resp
+
+        opener = Mock()
+        opener.open.side_effect = [
+            urllib.error.HTTPError("url", 503, "busy", {}, io.BytesIO()),
+            urllib.error.URLError("offline"),
+            response(partial, "text/event-stream"),
+            response(done, "application/json"),
+        ]
+        with patch("ai_agent.urllib.request.build_opener", return_value=opener):
+            task = self.run_task([])
+        self.assertEqual((task["state"], task["step"]), ("completed", 1))
+        self.assertEqual(self.manager._sleep_interruptible.call_args_list, [call(30)] * 3)
+        self.assertFalse(self.remote.injector.mock_calls)
+
+    def test_bad_api_credentials_are_not_retried(self):
+        task = self.run_task([urllib.error.HTTPError("url", 401, "unauthorized", {}, io.BytesIO())])
+        self.assertEqual(task["state"], "error")
+        self.manager._sleep_interruptible.assert_not_called()
 
     def test_no_implicit_success_for_prose_or_unknown_actions(self):
         task = self.run_task(["继续尝试", {"action": "bad"}, {"action": "bad"}])

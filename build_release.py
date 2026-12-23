@@ -504,7 +504,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Build standalone Windows / macOS (.dmg) / Linux release for LanBridge"
     )
-    parser.add_argument("--version", default="v1.11.2", help="Release version tag, e.g. v1.11.2")
+    parser.add_argument("--version", default="v1.11.3", help="Release version tag, e.g. v1.11.3")
     args = parser.parse_args()
     version = args.version.strip()
     _stamp_version_file(version)
