@@ -26,6 +26,72 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+if "--self-test-updater" in sys.argv:
+    try:
+        from updater import _get_ssl_context, _make_opener, check_for_updates
+
+        ctx = _get_ssl_context()
+        ca_stats = ctx.cert_store_stats()
+        opener = _make_opener(use_system_proxy=True)
+        req = urllib.request.Request(
+            "https://data.jsdelivr.com/v1/package/gh/wangchangkui/lanbridge",
+            headers={"User-Agent": "LanBridge-SelfTest"},
+        )
+        with opener.open(req, timeout=8.0) as resp:
+            urllib_ok = resp.status == 200 and len(resp.read(512)) > 10
+        res = check_for_updates("v1.0.0")
+        res["ssl_ca_stats"] = ca_stats
+        res["urllib_native_tls_ok"] = urllib_ok
+        mac_sck_ok = True
+        mac_rtc_ok = True
+        if sys.platform == "darwin":
+            from remote_control import RustRtcSidecar, load_macos_sck_dylib
+
+            sck_lib = load_macos_sck_dylib()
+            mac_sck_ok = bool(
+                sck_lib is not None
+                and int(sck_lib.lb_sck_available()) == 1
+                and hasattr(sck_lib, "lb_h264_start")
+            )
+            rtc_dylib_path = RustRtcSidecar.find_macos_rtc_dylib()
+            if rtc_dylib_path:
+                try:
+                    rtc_cdll = ctypes.CDLL(rtc_dylib_path)
+                    mac_rtc_ok = hasattr(rtc_cdll, "lb_rtc_start_macos_inproc")
+                except Exception as exc:
+                    mac_rtc_ok = False
+                    res["macos_rtc_dylib_err"] = str(exc)
+            else:
+                mac_rtc_ok = False
+            res["macos_sck_dylib_ok"] = mac_sck_ok
+            res["macos_rtc_dylib_ok"] = mac_rtc_ok
+        payload = "UPDATER_SELF_TEST: " + json.dumps(res, ensure_ascii=False)
+        if sys.stdout is not None:
+            print(payload, flush=True)
+        for stream in (sys.stdout, sys.stderr):
+            if stream is not None:
+                try:
+                    stream.flush()
+                except Exception:
+                    pass
+        ok_all = bool(
+            urllib_ok
+            and mac_sck_ok
+            and mac_rtc_ok
+            and ca_stats.get("x509_ca", 0) >= 10
+            and res.get("ok")
+            and res.get("has_update")
+        )
+        os._exit(0 if ok_all else 1)
+    except BaseException:
+        if sys.stderr is not None:
+            traceback.print_exc(file=sys.stderr)
+            try:
+                sys.stderr.flush()
+            except Exception:
+                pass
+        os._exit(1)
+
 if sys.platform == "win32":
     import winreg
 
@@ -3963,7 +4029,8 @@ if __name__ == "__main__":
                 f.write(err_text)
         except Exception:
             pass
-        if tk is not None and messagebox is not None and _has_gui_display():
+        is_headless = ("--cli" in sys.argv) or ("--self-test-updater" in sys.argv)
+        if not is_headless and tk is not None and messagebox is not None and _has_gui_display():
             try:
                 root = tk.Tk()
                 root.withdraw()
@@ -3972,5 +4039,7 @@ if __name__ == "__main__":
             except Exception:
                 pass
         else:
-            sys.stderr.write(err_text)
-            sys.exit(1)
+            if sys.stderr is not None:
+                sys.stderr.write(err_text)
+                sys.stderr.flush()
+            os._exit(1)

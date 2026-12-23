@@ -84,20 +84,37 @@ jobs:
           import urllib.request
 
           t0 = time.perf_counter()
-          r = subprocess.run(
-              [os.path.abspath(r"dist\LanBridge.exe"), "--self-test-updater"],
-              stdin=subprocess.DEVNULL,
-              capture_output=True,
-              text=True,
-              encoding="utf-8",
-              errors="replace",
-              timeout=60,
-          )
-          print(r.stdout.strip(), flush=True)
-          if r.returncode != 0:
-              print(f"Windows packaged updater SSL self-test failed (exit {r.returncode}):", flush=True)
-              if r.stderr.strip():
-                  print(r.stderr.strip(), flush=True)
+          upd_log = os.path.join(os.environ["LANBRIDGE_DATA_DIR"], "upd.log")
+          upd_err = os.path.join(os.environ["LANBRIDGE_DATA_DIR"], "upd_err.log")
+          with open(upd_log, "wb") as fout, open(upd_err, "wb") as ferr:
+              upd_proc = subprocess.Popen(
+                  [os.path.abspath(r"dist\LanBridge.exe"), "--self-test-updater"],
+                  stdin=subprocess.DEVNULL,
+                  stdout=fout,
+                  stderr=ferr,
+              )
+          try:
+              rc = upd_proc.wait(timeout=60)
+          except subprocess.TimeoutExpired:
+              print("Windows packaged updater SSL self-test timed out after 60s!", flush=True)
+              subprocess.run(
+                  ["taskkill", "/F", "/T", "/PID", str(upd_proc.pid)],
+                  stdin=subprocess.DEVNULL,
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              )
+              for p in (upd_log, upd_err):
+                  if os.path.isfile(p):
+                      print(open(p, encoding="utf-8", errors="replace").read(), flush=True)
+              sys.exit(1)
+          upd_stdout = open(upd_log, encoding="utf-8", errors="replace").read().strip() if os.path.isfile(upd_log) else ""
+          upd_stderr = open(upd_err, encoding="utf-8", errors="replace").read().strip() if os.path.isfile(upd_err) else ""
+          if upd_stdout:
+              print(upd_stdout, flush=True)
+          if rc != 0:
+              print(f"Windows packaged updater SSL self-test failed (exit {rc}):", flush=True)
+              if upd_stderr:
+                  print(upd_stderr, flush=True)
               sys.exit(1)
           print(f"Updater self-test passed in {time.perf_counter() - t0:.2f}s", flush=True)
 
