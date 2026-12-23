@@ -26,6 +26,15 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+# Reconfigure stdout/stderr to UTF-8 with replacement so frozen Windows builds
+# never crash with cp1252 UnicodeEncodeError when printing Chinese status lines.
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 if "--self-test-updater" in sys.argv:
     try:
         from updater import _get_ssl_context, _make_opener, check_for_updates
