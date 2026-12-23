@@ -2,10 +2,19 @@
   "use strict";
 
   const IS_MOBILE = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || "");
-  // 512 KB chunks on mobile avoid iOS Safari / TUN proxy large-body response hangs; 1 MB on desktop
-  const CHUNK_SIZE = IS_MOBILE ? 512 * 1024 : 1024 * 1024;
+  // Base chunk: 512 KB on mobile avoids iOS Safari / TUN proxy large-body hangs; 4 MB on desktop.
+  // Big files scale up so a 33 GB upload is ~2,000 requests instead of ~34,000.
+  const CHUNK_SIZE = IS_MOBILE ? 512 * 1024 : 4 * 1024 * 1024;
   const MAX_CONCURRENCY = IS_MOBILE ? 2 : 3;
-  const CHUNK_TIMEOUT_MS = 10000;
+  // Abort a chunk only when no upload progress happens for this long (not a fixed total time).
+  const CHUNK_IDLE_TIMEOUT_MS = 15000;
+
+  function pickChunkSize(size) {
+    const MB = 1024 * 1024;
+    if (IS_MOBILE) return size > 2048 * MB ? 2 * MB : CHUNK_SIZE;
+    const target = Math.ceil(size / 2000 / MB) * MB; // ~2,000 chunks
+    return Math.max(CHUNK_SIZE, Math.min(32 * MB, target));
+  }
 
   const state = {
     info: null,
@@ -510,8 +519,8 @@
       this.sourceInput = sourceInput;
       this.uploadId = null;
       this.fingerprint = "";
-      this.chunkSize = CHUNK_SIZE;
-      this.totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+      this.chunkSize = pickChunkSize(file.size);
+      this.totalChunks = Math.max(1, Math.ceil(file.size / this.chunkSize));
       this.uploadedSet = new Set();
       this.inFlightBytes = new Map(); // chunkIdx -> loaded bytes
       this.status = "preparing"; // preparing | uploading | paused | merging | done | error | cancelled
@@ -680,7 +689,7 @@
           this.inFlightBytes.delete(chunkIdx);
           this.stageText = "";
           this.recordSample();
-          renderActiveUploads();
+          throttledRenderUploads();
           return;
         } catch (err) {
           this.inFlightBytes.delete(chunkIdx);
@@ -713,35 +722,59 @@
         throw new Error("已暂停");
       }
 
-      // Send as standard multipart/form-data (FormData) — natively streamed by iOS Safari & proxies without heap copies
-      const fd = new FormData();
-      fd.append("chunk", sliceBlob, `chunk_${chunkIdx}.bin`);
+      // Raw Blob body: the browser streams the slice from disk (no FormData encoding),
+      // and the host writes it straight into the destination file.
+      await new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        let idleTimer = null;
+        let timedOut = false;
+        const armIdle = () => {
+          clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => {
+            timedOut = true;
+            xhr.abort();
+          }, CHUNK_IDLE_TIMEOUT_MS);
+        };
+        const abortHandle = () => xhr.abort();
+        const cleanup = () => {
+          clearTimeout(idleTimer);
+          this.controllers.delete(abortHandle);
+        };
+        this.controllers.add(abortHandle);
 
-      const ac = new AbortController();
-      const abortHandle = () => ac.abort();
-      this.controllers.add(abortHandle);
-      const timer = setTimeout(() => ac.abort(), CHUNK_TIMEOUT_MS);
-
-      try {
-        const res = await fetch(`/api/uploads/${this.uploadId}/chunk/${chunkIdx}`, {
-          method: "POST",
-          body: fd,
-          signal: ac.signal,
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          throw new Error(data.error || `分片 #${chunkIdx + 1} 上传失败 (${res.status})`);
-        }
-      } catch (err) {
-        if (ac.signal.aborted) {
-          if (this.status !== "uploading") throw new Error("已暂停");
-          throw new Error(`分片 #${chunkIdx + 1} 响应超时`);
-        }
-        throw err;
-      } finally {
-        clearTimeout(timer);
-        this.controllers.delete(abortHandle);
-      }
+        xhr.open("PUT", `/api/uploads/${this.uploadId}/chunk/${chunkIdx}`);
+        xhr.setRequestHeader("Content-Type", "application/octet-stream");
+        xhr.upload.onprogress = (ev) => {
+          armIdle();
+          if (ev.lengthComputable) {
+            this.inFlightBytes.set(chunkIdx, Math.min(expectedBytes, ev.loaded));
+            throttledRenderUploads();
+          }
+        };
+        xhr.onload = () => {
+          cleanup();
+          let data = {};
+          try {
+            data = JSON.parse(xhr.responseText || "{}");
+          } catch (_) {}
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve();
+          } else {
+            reject(new Error(data.error || `分片 #${chunkIdx + 1} 上传失败 (${xhr.status})`));
+          }
+        };
+        xhr.onerror = () => {
+          cleanup();
+          reject(new Error(`分片 #${chunkIdx + 1} 网络中断`));
+        };
+        xhr.onabort = () => {
+          cleanup();
+          if (this.status !== "uploading") reject(new Error("已暂停"));
+          else reject(new Error(timedOut ? `分片 #${chunkIdx + 1} 响应超时` : "已取消"));
+        };
+        armIdle();
+        xhr.send(sliceBlob);
+      });
     }
 
     pause() {

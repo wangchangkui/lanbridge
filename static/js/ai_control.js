@@ -98,6 +98,7 @@
     dom.aiPromptInput = qs("aiPromptInput");
     dom.aiRunBtn = qs("aiRunBtn");
     dom.aiBackendStatus = qs("aiBackendStatus");
+    dom.aiEngineSummary = qs("aiEngineSummary");
     dom.aiOpenBrowser = qs("aiOpenBrowser");
     dom.aiOperationLog = qs("aiOperationLog");
     dom.aiOperationLogList = qs("aiOperationLogList");
@@ -144,6 +145,7 @@
       const data = await aiFetchJson("/api/ai/capabilities");
       const c = data.capabilities || {};
       aiState.capabilities = c;
+      renderEngineSummary(c);
       const linuxBlocked = c.linux_input && !(c.linux_input.xdotool && c.linux_input.display);
       qs("aiQuickPanel").querySelector("p").textContent = linuxBlocked
         ? "此电脑缺少 X11 图形会话或 xdotool，暂时无法使用本机快捷指令。"
@@ -173,7 +175,28 @@
       if (dom.aiOpenBrowser) dom.aiOpenBrowser.hidden = true;
       dom.aiBackendStatus.textContent = "后端检测失败 · 仍可使用截图坐标回退";
       dom.aiBackendStatus.classList.remove("is-ready");
+      renderEngineSummary({});
     }
+  }
+
+  function renderEngineSummary(capabilities) {
+    if (!dom.aiEngineSummary) return;
+    const c = capabilities || {};
+    const names = {browser_dom: "网页 DOM", windows_uia: "Windows UIA",
+      macos_accessibility: "macOS Accessibility", coordinate_fallback: "截图坐标回退"};
+    const active = new Set(c.semantic_backends || []);
+    const chips = [];
+    for (const key of (c.execution_order || ["browser_dom", "windows_uia", "macos_accessibility", "coordinate_fallback"])) {
+      if (key === "coordinate_fallback" || active.has(key)) chips.push([names[key] || key, key === "coordinate_fallback" ? "fallback" : "ready"]);
+    }
+    if (c.freefall?.streaming) chips.push(["Freefall 流式规划", "ready"]);
+    if (c.freefall?.independent_decider) chips.push([c.freefall.decision_backend === "model" ? "独立模型复核" : "本地独立决策", "ready"]);
+    if (c.task_context?.full_screen) chips.push(["全屏上下文", "ready"]);
+    dom.aiEngineSummary.replaceChildren(...chips.map(([label, state]) => {
+      const chip = modelText("span", "", "ai-engine-chip " + state);
+      chip.append(modelText("i", "", "ai-engine-dot"), modelText("span", label));
+      return chip;
+    }));
   }
 
   async function openAiBrowser() {
@@ -1196,7 +1219,8 @@
       button.type = "button";
       button.setAttribute("aria-haspopup", "dialog");
       const summary = out.thought || out.observation || out.summary || entry.error || out.notice || "未提供操作意图";
-      const tag = [out.action, out.ref, modelTiming(entry)].filter(Boolean).join(" · ");
+      const streamTag = entry.planning && entry.planning.startsWith("Freefall") ? "流式" : "完整回复";
+      const tag = [out.action, out.ref, streamTag, modelTiming(entry)].filter(Boolean).join(" · ");
       button.append(modelText("span", String(entry.step), "ai-operation-log-step"),
         modelText("span", summary, "ai-model-preview"), modelText("span", tag, "ai-model-tag"));
       button.addEventListener("click", () => showModel(i));
@@ -1279,6 +1303,7 @@
   function renderOptions() {
     const task = aiState.task || {};
     const c = aiState.capabilities;
+    renderEngineSummary(c);
     const busy = isTaskRunning();
     qs("aiModelNames").textContent = "主模型 · " + (c.primary_model || task.model || "请在电脑端配置")
       + "　独立决策 · " + (c.decision_model ? c.decision_model + "（按需另发整屏和目标）" : "仅本地规则");

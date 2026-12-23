@@ -679,14 +679,17 @@ def create_app(port: int = 8787, start_watcher: bool = True):
             return jsonify({"error": "缺少文件标识或文件名"}), 400
 
         source_label = detect_client_label(request.headers.get("User-Agent", ""))
-        result = uploader.init_upload(
-            fingerprint=fingerprint,
-            filename=filename,
-            total_size=total_size,
-            chunk_size=chunk_size,
-            mime_type=mime_type,
-            source=source_label,
-        )
+        try:
+            result = uploader.init_upload(
+                fingerprint=fingerprint,
+                filename=filename,
+                total_size=total_size,
+                chunk_size=chunk_size,
+                mime_type=mime_type,
+                source=source_label,
+            )
+        except OSError as exc:
+            return jsonify({"error": str(exc)}), 507
         return jsonify(result)
 
     @app.route("/api/uploads/<upload_id>/status", methods=["GET"])
@@ -698,11 +701,15 @@ def create_app(port: int = 8787, start_watcher: bool = True):
 
     @app.route("/api/uploads/<upload_id>/chunk/<int:index>", methods=["PUT", "POST"])
     def api_upload_chunk(upload_id: str, index: int):
-        if "chunk" in request.files:
-            data = request.files["chunk"].read()
+        if (request.mimetype or "").startswith("multipart/"):
+            # Legacy clients: multipart/form-data (parsed by Werkzeug into a spooled temp file).
+            part = request.files.get("chunk")
+            if part is None:
+                return jsonify({"error": "缺少分片数据"}), 400
+            ok, info = uploader.save_chunk(upload_id, index, part.stream)
         else:
-            data = request.get_data(cache=False)
-        ok, info = uploader.save_chunk_bytes(upload_id, index, data)
+            # Raw application/octet-stream body: streamed straight to disk, no parsing or buffering.
+            ok, info = uploader.save_chunk(upload_id, index, request.stream, request.content_length)
         if not ok:
             return jsonify({"error": info}), 400
         return jsonify({"ok": True, "index": index, "bytes": int(info)})

@@ -2686,6 +2686,41 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
   color: #86EFAC;
 }
 
+.ai-engine-summary {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  width: min(860px, 100%);
+  min-height: 22px;
+  margin: 1px auto 0;
+  padding-inline: 8px;
+  color: #94A3B8;
+  font-size: 10.5px;
+  line-height: 18px;
+}
+
+.ai-engine-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border: 1px solid #334155;
+  border-radius: 999px;
+  background: #0F172A99;
+  white-space: nowrap;
+}
+
+.ai-engine-chip.ready { color: #A7F3D0; border-color: #10B98155; }
+.ai-engine-chip.fallback { color: #FDE68A; border-color: #F59E0B55; }
+.ai-engine-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+
+@media (max-width: 440px) {
+  .ai-engine-summary { justify-content: flex-start; overflow-x: auto; flex-wrap: nowrap; scrollbar-width: none; }
+  .ai-engine-summary::-webkit-scrollbar { display: none; }
+}
+
 /* Live AI operation history stays at the bottom of the mobile command bar. */
 .ai-operation-log {
   display: grid;

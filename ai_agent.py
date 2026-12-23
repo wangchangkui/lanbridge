@@ -1429,6 +1429,14 @@ class ComputerUseAgentManager:
             },
             "semantic_backends": semantic_backends,
             "coordinate_fallback": True,
+            "execution_order": ["browser_dom", "windows_uia", "macos_accessibility", "coordinate_fallback"],
+            "freefall": {
+                "streaming": True,
+                "stream_guard": True,
+                "task_queue": True,
+                "independent_decider": True,
+                "decision_backend": "model" if self._decision_profile(cfg) else "local",
+            },
             "dynamic_download_required": False,
         }
 
