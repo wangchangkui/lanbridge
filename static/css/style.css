@@ -2510,10 +2510,18 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
 .ai-command-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   width: 100%;
   max-width: 860px;
   margin: 0 auto;
+  padding: 4px;
+  background: var(--stage-bg);
+  border: 1px solid var(--stage-border);
+  border-radius: 13px;
+}
+
+.ai-command-row:focus-within {
+  border-color: #3B82F6;
 }
 
 .ai-mic-btn {
@@ -2521,8 +2529,8 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
   min-height: 42px;
   padding: 0 12px;
   border-radius: 9px;
-  background: #17253B;
-  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: transparent;
+  border: 1px solid transparent;
   color: #E0F2FE;
   font-size: 13px;
   font-weight: 700;
@@ -2575,6 +2583,9 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
 
 .ai-prompt-input {
   height: 42px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
 }
 
 .ai-run-btn {
@@ -2589,37 +2600,23 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
   color: #FFFFFF !important;
 }
 
-.ai-backend-row {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  width: 100%;
-  max-width: 860px;
-  margin: 3px auto 0;
-  min-height: 32px;
-}
-
-.ai-browser-btn {
-  flex: none;
-  min-height: 32px;
-  padding: 0 10px;
-  border: 1px solid #38BDF855;
-  border-radius: 9px;
-  background: #0EA5E91A;
-  color: #BAE6FD;
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.ai-browser-btn:disabled { opacity: .55; }
-
 .ai-permission-btn {
+  flex: none;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
+  min-height: 42px;
+  padding: 0 10px;
+  border: 1px solid #38BDF855;
+  border-radius: 8px;
+  background: #0EA5E91A;
+  color: #BAE6FD;
+  font-size: 13px;
   white-space: nowrap;
 }
+
+.ai-permission-btn:disabled { opacity: .55; }
 
 .ai-permission-btn[data-allowed="true"] {
   background: #F59E0B1C;
@@ -2666,61 +2663,6 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
   font-size: 18px;
   color: #7DD3FC;
 }
-@media (max-width: 440px) {
-  .ai-backend-row { gap: 4px; justify-content: space-between; }
-  .ai-browser-btn { padding-inline: 6px; }
-  .ai-backend-status { font-size: 10.5px; }
-}
-
-.ai-backend-status {
-  min-width: 0;
-  color: #94A3B8;
-  font-size: 11px;
-  text-align: center;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.ai-backend-status.is-ready {
-  color: #86EFAC;
-}
-
-.ai-engine-summary {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-wrap: wrap;
-  gap: 4px 6px;
-  width: min(860px, 100%);
-  min-height: 22px;
-  margin: 1px auto 0;
-  padding-inline: 8px;
-  color: #94A3B8;
-  font-size: 10.5px;
-  line-height: 18px;
-}
-
-.ai-engine-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 1px 7px;
-  border: 1px solid #334155;
-  border-radius: 999px;
-  background: #0F172A99;
-  white-space: nowrap;
-}
-
-.ai-engine-chip.ready { color: #A7F3D0; border-color: #10B98155; }
-.ai-engine-chip.fallback { color: #FDE68A; border-color: #F59E0B55; }
-.ai-engine-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
-
-@media (max-width: 440px) {
-  .ai-engine-summary { justify-content: flex-start; overflow-x: auto; flex-wrap: nowrap; scrollbar-width: none; }
-  .ai-engine-summary::-webkit-scrollbar { display: none; }
-}
-
 /* Live AI operation history stays at the bottom of the mobile command bar. */
 .ai-operation-log {
   display: grid;
@@ -3053,8 +2995,6 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
 @media (max-height: 500px) {
   .ai-operation-log-list { height: 54px; height: clamp(40px, 14dvh, 64px); }
   .ai-operation-log-head { min-height: 34px; }
-  .ai-backend-row { min-height: 26px; margin-top: 0; }
-  .ai-browser-btn { min-height: 26px; }
   .ai-confirm-card {
     bottom: 4px;
     max-height: calc(100% - 8px);
@@ -3197,10 +3137,14 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
 #aiSaveBtn { margin-block: 10px; }
 @media (max-width: 440px) {
   .ai-chat-tools button { padding-inline: 7px; }
-  .ai-command-row { gap: 6px; }
-  .ai-mic-btn { padding-inline: 9px; }
+}
+@media (max-width: 440px), (min-width: 650px) and (max-height: 540px) {
+  .ai-command-row { gap: 4px; }
+  .ai-mic-btn { padding-inline: 8px; }
   #aiMicBtnLabel { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  #aiPromptInput { min-width: 0; font-size: 16px; }
+  .ai-permission-btn { padding-inline: 7px; font-size: 12px; }
+  .ai-permission-btn svg { display: none; }
+  .ai-run-btn { padding-inline: 10px; }
 }
 @media (max-height: 500px) {
   .remote-ai-drawer { --chat-height: clamp(68px, 21dvh, 98px); --chat-head: 29px; padding-block: 1px max(2px, env(safe-area-inset-bottom)); }
@@ -3210,7 +3154,7 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
   #aiChat, #aiOperationLog { margin-bottom: 3px; }
   #aiChat { padding: 5px 7px; }
   #aiWelcome button { padding-inline: 6px; margin: 0; }
-  .ai-command-row :is(.ai-mic-btn, .ai-prompt-input, .ai-run-btn) { height: 36px; min-height: 36px; }
+  .ai-command-row :is(.ai-mic-btn, .ai-prompt-input, .ai-permission-btn, .ai-run-btn) { height: 36px; min-height: 36px; }
 }
 @media (max-width: 500px) and (max-height: 500px) {
   #aiWelcome strong { display: none; }
@@ -3233,8 +3177,6 @@ body.remote-immersive #remoteStageWrap.is-ai-mode .remote-ai-drawer {
   #aiOperationLog, #aiChat { flex: 1; min-height: 0; }
   #aiWelcome { display: grid; justify-content: start; }
   .ai-chat-tools button { padding-inline: 7px; }
-  #aiMicBtnLabel { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  #aiPromptInput { min-width: 0; font-size: 16px; }
   .ai-operation-log-toggle, .ai-operation-log-entry time { display: none; }
   .ai-operation-log-count { overflow: hidden; text-overflow: ellipsis; }
   .ai-operation-log-head { padding-inline: 6px; font-size: 12px; }

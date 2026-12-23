@@ -55,17 +55,24 @@ class BrowserTests(unittest.TestCase):
         page.on("pageerror", lambda err: errors.append(str(err)))
         page.set_default_timeout(4000)
         page.set_viewport_size(dict(width=375, height=812))
-        page.set_content(html[html.index('<div id="remoteStageWrap"'):].split("<script")[0])
+        page.set_content(html[html.index('<section id="remoteSection"'):].split("<script")[0])
         page.add_style_tag(path=str(root / "static/css/style.css"))
         page.evaluate("""() => {
-            document.body.replaceChildren(document.getElementById('remoteStageWrap'));
+            document.body.replaceChildren(document.getElementById('remoteSection'));
+            remoteSection.hidden = false;
+            remoteGate.hidden = true;
             document.body.className = "remote-connected";
             remoteStageWrap.hidden = false;
             window.LanBridgeRemote = {isConnected: () => true};
             window.calls = [];
-            const task = {task_id:"", state:"idle", step:0, updated_at:1, messages:[], model_log:[], steps_log:[]};
+            const task = {task_id:"", state:"idle", step:0, updated_at:1, allow_all:false, messages:[], model_log:[], steps_log:[]};
             window.fetch = async (url, opts) => {
                 const data = JSON.parse(opts.body || "{}");
+                if (url === "/api/ai/permission" && opts.method === "POST") {
+                    task.allow_all = data.allow_all;
+                    task.updated_at++;
+                    return new Response(JSON.stringify({ok:true, task}));
+                }
                 if (opts.method === "POST") {
                     calls.push([url, data, opts.headers["X-LanBridge-Conversation"]]);
                     task.updated_at++;
@@ -80,7 +87,20 @@ class BrowserTests(unittest.TestCase):
         page.add_script_tag(path=str(root / "static/js/ai_control.js"))
         page.click("#ctrlModeAiBtn")
         height = page.locator("#remoteViewport").evaluate("e => e.clientHeight")
+        self.assertEqual(page.locator("#aiEngineSummary, #aiOpenBrowser, #aiBackendStatus").count(), 0)
         page.fill("#aiPromptInput", "查日历")
+        for mode, label in [("all", "全部允许"), ("ask", "逐次确认")]:
+            page.click("#aiPermissionBtn")
+            page.click(f'#aiPermissionDialog [data-permission="{mode}"]')
+            page.wait_for_function("label => !aiPermissionDialog.open && aiPermissionLabel.textContent === label", arg=label)
+            self.assertEqual(page.input_value("#aiPromptInput"), "查日历")
+        for width, viewport_height in [(320, 640), (844, 390), (1280, 800), (375, 812)]:
+            page.set_viewport_size(dict(width=width, height=viewport_height))
+            row = page.locator(".ai-command-row")
+            self.assertTrue(row.evaluate("e => e.scrollWidth <= e.clientWidth"))
+            self.assertEqual(row.locator("input, button").evaluate_all("els => els.map(e => e.id)"),
+                             ["aiHoldTalkBtn", "aiPromptInput", "aiPermissionBtn", "aiRunBtn"])
+            self.assertGreaterEqual(page.locator("#aiPromptInput").bounding_box()["width"], 110)
         page.click("#aiRunBtn")
         page.click("#aiPauseBtn")
         page.wait_for_function("aiPauseBtn.textContent === '继续'")

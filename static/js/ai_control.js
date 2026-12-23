@@ -97,9 +97,6 @@
     dom.aiVoiceMeter = qs("aiVoiceMeter");
     dom.aiPromptInput = qs("aiPromptInput");
     dom.aiRunBtn = qs("aiRunBtn");
-    dom.aiBackendStatus = qs("aiBackendStatus");
-    dom.aiEngineSummary = qs("aiEngineSummary");
-    dom.aiOpenBrowser = qs("aiOpenBrowser");
     dom.aiOperationLog = qs("aiOperationLog");
     dom.aiOperationLogList = qs("aiOperationLogList");
     dom.aiOperationLogCount = qs("aiOperationLogCount");
@@ -139,24 +136,16 @@
   // ==================== Dual-Mode Switch (Manual <-> Zero-Config AI) ====================
 
   async function refreshAiCapabilities() {
-    if (!dom.aiBackendStatus) return;
-    dom.aiBackendStatus.textContent = "正在检测语义操控后端...";
     try {
       const data = await aiFetchJson("/api/ai/capabilities");
       const c = data.capabilities || {};
       aiState.capabilities = c;
-      renderEngineSummary(c);
       const linuxBlocked = c.linux_input && !(c.linux_input.xdotool && c.linux_input.display);
       qs("aiQuickPanel").querySelector("p").textContent = linuxBlocked
         ? "此电脑缺少 X11 图形会话或 xdotool，暂时无法使用本机快捷指令。"
         : "点击后直接操作当前窗口，不调用模型。网页指令需要浏览器位于前台。";
       for (const button of document.querySelectorAll("[data-quick]")) button.disabled = Boolean(linuxBlocked);
       renderOptions();
-      const pw = c.playwright || {};
-      const status = !pw.driver ? "Playwright 驱动不可用" : pw.connected ? "Playwright 已连接"
-        : pw.browser ? "Playwright 就绪" : "未检测到 Edge / Chrome / Chromium";
-      const native = c.windows_uia?.active ? "Windows UIA" :
-        c.macos_accessibility?.active ? "macOS 辅助功能" : "坐标回退";
       const level = qs("aiWindowsPermission");
       if (level) {
         level.hidden = c.platform !== "win32";
@@ -165,54 +154,8 @@
           : "Windows · 普通权限。控制管理员窗口时，请在电脑端设置中点「以管理员身份重启」。";
         if (c.windows_uia?.target_higher) level.textContent += " 当前窗口权限更高。";
       }
-      dom.aiBackendStatus.textContent = [status, native].join(" · ");
-      dom.aiBackendStatus.classList.toggle("is-ready", Boolean(pw.connected || c.windows_uia?.active || c.macos_accessibility?.active));
-      if (dom.aiOpenBrowser) {
-        dom.aiOpenBrowser.hidden = !pw.driver || !(pw.browser || pw.connected);
-        dom.aiOpenBrowser.textContent = pw.connected ? "切到 AI 浏览器" : "打开 AI 浏览器";
-      }
     } catch (_) {
-      if (dom.aiOpenBrowser) dom.aiOpenBrowser.hidden = true;
-      dom.aiBackendStatus.textContent = "后端检测失败 · 仍可使用截图坐标回退";
-      dom.aiBackendStatus.classList.remove("is-ready");
-      renderEngineSummary({});
-    }
-  }
-
-  function renderEngineSummary(capabilities) {
-    if (!dom.aiEngineSummary) return;
-    const c = capabilities || {};
-    const names = {browser_dom: "网页 DOM", windows_uia: "Windows UIA",
-      macos_accessibility: "macOS Accessibility", coordinate_fallback: "截图坐标回退"};
-    const active = new Set(c.semantic_backends || []);
-    const chips = [];
-    for (const key of (c.execution_order || ["browser_dom", "windows_uia", "macos_accessibility", "coordinate_fallback"])) {
-      if (key === "coordinate_fallback" || active.has(key)) chips.push([names[key] || key, key === "coordinate_fallback" ? "fallback" : "ready"]);
-    }
-    if (c.freefall?.streaming) chips.push(["Freefall 流式规划", "ready"]);
-    if (c.freefall?.independent_decider) chips.push([c.freefall.decision_backend === "model" ? "独立模型复核" : "本地独立决策", "ready"]);
-    if (c.task_context?.full_screen) chips.push(["全屏上下文", "ready"]);
-    dom.aiEngineSummary.replaceChildren(...chips.map(([label, state]) => {
-      const chip = modelText("span", "", "ai-engine-chip " + state);
-      chip.append(modelText("i", "", "ai-engine-dot"), modelText("span", label));
-      return chip;
-    }));
-  }
-
-  async function openAiBrowser() {
-    dom.aiOpenBrowser.disabled = true;
-    try {
-      await aiFetchJson("/api/ai/browser/open", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ open: true }),
-      });
-      toast("请在打开的窗口访问目标网页。独立浏览器首次使用需要登录。");
-    } catch (err) {
-      toast(err.message || "浏览器启动失败");
-    } finally {
-      await refreshAiCapabilities();
-      dom.aiOpenBrowser.disabled = false;
+      // Retain the last known settings if the capabilities request fails.
     }
   }
 
@@ -624,8 +567,9 @@
   function renderPermission() {
     const allowed = aiState.task?.allow_all === true;
     dom.aiPermissionBtn.dataset.allowed = String(allowed);
-    dom.aiPermissionLabel.textContent = allowed ? "全部允许" : "操作权限";
-    dom.aiPermissionBtn.setAttribute("aria-label", "操作权限，当前" + (allowed ? "全部允许" : "逐次确认"));
+    const label = !aiState.task ? "操作权限" : allowed ? "全部允许" : "逐次确认";
+    dom.aiPermissionLabel.textContent = label;
+    dom.aiPermissionBtn.setAttribute("aria-label", aiState.task ? "操作权限，当前" + label : label);
     for (const button of dom.aiPermissionDialog.querySelectorAll("[data-permission]")) {
       button.setAttribute("aria-pressed", String((button.dataset.permission === "all") === allowed));
       button.disabled = aiState.permissionPending;
@@ -1303,7 +1247,6 @@
   function renderOptions() {
     const task = aiState.task || {};
     const c = aiState.capabilities;
-    renderEngineSummary(c);
     const busy = isTaskRunning();
     qs("aiModelNames").textContent = "主模型 · " + (c.primary_model || task.model || "请在电脑端配置")
       + "　独立决策 · " + (c.decision_model ? c.decision_model + "（按需另发整屏和目标）" : "仅本地规则");
@@ -1588,7 +1531,6 @@
       dom.aiModelDialog.close();
       stopAiTask("已从模型输出面板停止任务");
     });
-    if (dom.aiOpenBrowser) dom.aiOpenBrowser.addEventListener("click", openAiBrowser);
     if (dom.ctrlModeManualBtn) {
       dom.ctrlModeManualBtn.addEventListener("click", () => setControlMode(false));
     }

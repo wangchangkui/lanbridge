@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>LanBridge · 局域网剪贴板、传文件与 AI 远程桌面</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=41">
+  <link rel="stylesheet" href="/static/css/style.css?v=42">
 </head>
 <body>
   <!-- Top Utility Bar -->
@@ -508,7 +508,7 @@
           <div id="aiMessages"></div>
           <div id="aiLiveReply" hidden></div>
         </section>
-        <div class="ai-command-row">
+        <div class="ai-command-row" role="group" aria-label="AI 指令">
           <button id="aiHoldTalkBtn" type="button" class="ai-mic-btn" aria-pressed="false" title="按住说话松手即执行，或轻点开始/结束语音">
             <svg class="ai-mic-icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
@@ -529,19 +529,14 @@
             placeholder="输入指令或追问…" maxlength="6000" enterkeyhint="send" autocomplete="off"
           >
 
-          <button id="aiRunBtn" type="button" class="rk-send-btn primary ai-run-btn" aria-label="发送指令">发送</button>
-        </div>
-        <div class="ai-backend-row">
-          <button id="aiPermissionBtn" type="button" class="ai-browser-btn ai-permission-btn" aria-haspopup="dialog" aria-controls="aiPermissionDialog">
+          <button id="aiPermissionBtn" type="button" class="ai-permission-btn" aria-haspopup="dialog" aria-controls="aiPermissionDialog">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12 3 4 6v6c0 4 4 7.5 8 9 4-1.5 8-5 8-9V6L12 3Z"/><path d="m9 12 2 2 4-4"/>
             </svg>
             <span id="aiPermissionLabel">操作权限</span>
           </button>
-          <span id="aiBackendStatus" class="ai-backend-status" role="status" aria-live="polite">正在检测操控能力…</span>
-          <button id="aiOpenBrowser" type="button" class="ai-browser-btn" hidden>打开 AI 浏览器</button>
+          <button id="aiRunBtn" type="button" class="rk-send-btn primary ai-run-btn" aria-label="发送指令">发送</button>
         </div>
-        <div id="aiEngineSummary" class="ai-engine-summary" role="status" aria-live="polite" aria-label="AI 执行引擎状态"></div>
         <dialog id="aiToolsDialog" class="ai-permission-dialog" aria-labelledby="aiToolsTitle">
           <header><strong id="aiToolsTitle">对话设置</strong><button type="button" id="aiToolsClose">关闭</button></header>
           <section id="aiQuickPanel" hidden>
@@ -788,6 +783,6 @@
   <script src="/static/js/qrcode.js?v=29"></script>
   <script src="/static/js/app.js?v=31"></script>
   <script src="/static/js/remote.js?v=30"></script>
-  <script src="/static/js/ai_control.js?v=44"></script>
+  <script src="/static/js/ai_control.js?v=45"></script>
 </body>
 </html>
