@@ -65,7 +65,7 @@ if "--self-test-updater" in sys.argv:
                 mac_rtc_ok = False
             res["macos_sck_dylib_ok"] = mac_sck_ok
             res["macos_rtc_dylib_ok"] = mac_rtc_ok
-        payload = "UPDATER_SELF_TEST: " + json.dumps(res, ensure_ascii=False)
+        payload = "UPDATER_SELF_TEST: " + json.dumps(res, ensure_ascii=True)
         if sys.stdout is not None:
             print(payload, flush=True)
         for stream in (sys.stdout, sys.stderr):
@@ -3934,7 +3934,7 @@ def main():
                 mac_rtc_ok = False
             res["macos_sck_dylib_ok"] = mac_sck_ok
             res["macos_rtc_dylib_ok"] = mac_rtc_ok
-        payload = "UPDATER_SELF_TEST: " + json.dumps(res, ensure_ascii=False)
+        payload = "UPDATER_SELF_TEST: " + json.dumps(res, ensure_ascii=True)
         if sys.stdout is not None:
             print(payload, flush=True)
         for stream in (sys.stdout, sys.stderr):
