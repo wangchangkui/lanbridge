@@ -346,11 +346,15 @@ def _build_routed_url(raw_github_url: str, route: Dict[str, Any]) -> str:
 
 def _fetch_github_latest_api(use_system_proxy: bool, timeout: float = 5.0) -> Optional[Dict[str, Any]]:
     url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+    hdrs = {"Accept": "application/vnd.github+json"}
+    gh_token = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+    if gh_token:
+        hdrs["Authorization"] = f"Bearer {gh_token}"
     raw = _http_fetch_bytes(
         url,
         use_system_proxy=use_system_proxy,
         timeout=timeout,
-        extra_headers={"Accept": "application/vnd.github+json"},
+        extra_headers=hdrs,
     )
     data = json.loads(raw.decode("utf-8", errors="replace"))
     tag = normalize_tag(data.get("tag_name") or "")
@@ -402,8 +406,8 @@ def _fetch_jsdelivr_latest_tag(use_system_proxy: bool = False, timeout: float = 
         return None
     parsed.sort(key=lambda x: x[0], reverse=True)
 
-    # Check the newest version (and fallback to second newest if newest CI is still running)
-    for _, cand_tag in parsed[:2]:
+    # Check recent tags in descending order until we find one with published SHA256SUMS.txt
+    for _, cand_tag in parsed[:6]:
         asset_name = expected_asset_name(cand_tag)
         sums_map = fetch_sha256sums_for_tag(cand_tag, timeout=3.8)
         if asset_name in sums_map:
