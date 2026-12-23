@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release version tag (e.g. v1.11.1)"
+        description: "Release version tag (e.g. v1.11.2)"
         required: true
-        default: "v1.11.1"
+        default: "v1.11.2"
 
 permissions:
   contents: write
@@ -20,6 +20,7 @@ env:
 jobs:
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -50,7 +51,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-build.txt
           python -m unittest discover -s tests -v
-          python -m compileall -q ai_agent.py lean_agent.py screen_marks.py wechat_skill.py agent_dialog.py ui_automation.py control_tree.py playwright_bridge.py remote_control.py app.py launcher.py build_release.py
+          python -m compileall -q ai_agent.py lean_agent.py screen_marks.py wechat_skill.py agent_dialog.py ui_automation.py control_tree.py playwright_bridge.py remote_control.py upload_manager.py app.py launcher.py build_release.py
 
       - name: Resolve version tag
         id: meta
@@ -72,7 +73,16 @@ jobs:
           $tmpData = Join-Path $env:RUNNER_TEMP "lanbridge-smoke"
           New-Item -ItemType Directory -Force -Path $tmpData | Out-Null
           $env:LANBRIDGE_DATA_DIR = $tmpData
-          $updProc = Start-Process -FilePath "dist\LanBridge.exe" -ArgumentList "--self-test-updater" -Wait -PassThru -RedirectStandardOutput "$tmpData\upd.log" -RedirectStandardError "$tmpData\upd_err.log"
+          $updProc = Start-Process -FilePath "dist\LanBridge.exe" -ArgumentList "--self-test-updater" -PassThru -RedirectStandardOutput "$tmpData\upd.log" -RedirectStandardError "$tmpData\upd_err.log"
+          $null = $updProc.Handle
+          if (-not $updProc.WaitForExit(60000)) {
+            Write-Host "Windows packaged updater SSL self-test timed out after 60s!"
+            & taskkill /F /T /PID $updProc.Id 2>$null | Out-Null
+            Get-Content "$tmpData\upd.log" -ErrorAction SilentlyContinue
+            Get-Content "$tmpData\upd_err.log" -ErrorAction SilentlyContinue
+            exit 1
+          }
+          $updProc.WaitForExit()
           Get-Content "$tmpData\upd.log" -ErrorAction SilentlyContinue
           if ($updProc.ExitCode -ne 0) {
             Write-Host "Windows packaged updater SSL self-test failed (exit $($updProc.ExitCode)):"
@@ -109,6 +119,7 @@ jobs:
               exit 1
             }
           } finally {
+            & taskkill /F /T /PID $proc.Id 2>$null | Out-Null
             Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
             Get-Process LanBridge, lanbridge-rtc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           }
@@ -162,7 +173,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-build.txt
           python -m unittest discover -s tests -v
-          python -m compileall -q ai_agent.py lean_agent.py screen_marks.py wechat_skill.py agent_dialog.py ui_automation.py control_tree.py playwright_bridge.py remote_control.py app.py launcher.py build_release.py
+          python -m compileall -q ai_agent.py lean_agent.py screen_marks.py wechat_skill.py agent_dialog.py ui_automation.py control_tree.py playwright_bridge.py remote_control.py upload_manager.py app.py launcher.py build_release.py
 
       - name: Resolve version tag
         id: meta
@@ -249,7 +260,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-build.txt
           python -m unittest discover -s tests -v
-          python -m compileall -q ai_agent.py lean_agent.py screen_marks.py wechat_skill.py agent_dialog.py ui_automation.py control_tree.py playwright_bridge.py remote_control.py app.py launcher.py build_release.py
+          python -m compileall -q ai_agent.py lean_agent.py screen_marks.py wechat_skill.py agent_dialog.py ui_automation.py control_tree.py playwright_bridge.py remote_control.py upload_manager.py app.py launcher.py build_release.py
 
       - name: Resolve version tag
         id: meta

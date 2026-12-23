@@ -214,6 +214,7 @@ def _http_fetch_bytes(
         try:
             out = subprocess.check_output(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=timeout + 2.0,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

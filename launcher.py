@@ -3871,6 +3871,12 @@ def main():
         payload = "UPDATER_SELF_TEST: " + json.dumps(res, ensure_ascii=False)
         if sys.stdout is not None:
             print(payload, flush=True)
+        for stream in (sys.stdout, sys.stderr):
+            if stream is not None:
+                try:
+                    stream.flush()
+                except Exception:
+                    pass
         ok_all = bool(
             urllib_ok
             and mac_sck_ok
@@ -3879,7 +3885,9 @@ def main():
             and res.get("ok")
             and res.get("has_update")
         )
-        sys.exit(0 if ok_all else 1)
+        # check_for_updates() races multiple mirrors in ThreadPoolExecutor threads;
+        # use os._exit() so atexit does not block waiting on losing mirror threads.
+        os._exit(0 if ok_all else 1)
 
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
     cleanup_stale_updates()
