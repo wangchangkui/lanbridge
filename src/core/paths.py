@@ -2,6 +2,9 @@ import os
 import sys
 
 
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
 def is_frozen() -> bool:
     """Return True when running from a PyInstaller bundled executable."""
     return bool(getattr(sys, "frozen", False))
@@ -11,7 +14,8 @@ def get_resource_dir() -> str:
     """Directory holding bundled static assets (templates/, static/)."""
     if is_frozen():
         return getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
-    return os.path.dirname(os.path.abspath(__file__))
+    web_dir = os.path.join(PROJECT_ROOT, "web")
+    return web_dir if os.path.isdir(web_dir) else PROJECT_ROOT
 
 
 def get_app_dir() -> str:
@@ -26,7 +30,7 @@ def get_app_dir() -> str:
             os.makedirs(support_dir, exist_ok=True)
             return support_dir
         return os.path.dirname(os.path.abspath(sys.executable))
-    return os.path.dirname(os.path.abspath(__file__))
+    return PROJECT_ROOT
 
 
 def get_data_dir() -> str:

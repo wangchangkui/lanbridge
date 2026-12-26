@@ -11,8 +11,9 @@ build/
 dist/
 release/
 bin/
-rust-rtc/target/
+native/rust-rtc/target/
 *.spec
+direct-build.log
 
 # Python caches & virtual environments
 __pycache__/

@@ -190,7 +190,7 @@ python launcher.py
 
 - 无界面启动使用 `python launcher.py --cli --port 8787`。
 - 运行测试使用 `python -m unittest discover -s tests -v`。网页集成测试使用独立的本地浏览器实例。
-- 构建当前平台安装包，先运行 `python -m pip install -r requirements-build.txt`，再执行 `python build_release.py --version v1.12.0`。Windows 和 macOS 原生远控组件还需要对应平台的构建工具链。
+- 构建当前平台安装包，先运行 `python -m pip install -r requirements-build.txt`，再执行 `python scripts/build_release.py --version v1.12.0`。Windows 和 macOS 原生远控组件还需要对应平台的构建工具链。
 - 推送 `v*` 标签会触发 [GitHub Actions](./.github/workflows/release.yml) 的多平台构建、测试和发布流程。产物包括五个安装包和 `SHA256SUMS.txt`。
 
 </details>

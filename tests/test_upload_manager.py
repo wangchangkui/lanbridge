@@ -1,3 +1,4 @@
+import _paths  # noqa: F401
 import io
 import os
 import struct

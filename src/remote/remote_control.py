@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PIL import Image, ImageChops, ImageDraw, ImageGrab
-from paths import get_resource_dir
+from paths import get_app_dir, get_resource_dir
 
 # =============================================================================
 # Platform Bindings (Windows Win32 GDI + SendInput / macOS Quartz / Linux)
@@ -533,7 +533,7 @@ def load_macos_sck_dylib():
 
         res_dir = get_resource_dir()
         exe_dir = os.path.dirname(os.path.abspath(sys.executable))
-        here_dir = os.path.dirname(os.path.abspath(__file__))
+        here_dir = get_app_dir()
         candidates = [
             os.path.join(res_dir, "bin", "liblanbridge_sck.dylib"),
             os.path.join(res_dir, "liblanbridge_sck.dylib"),
@@ -545,7 +545,9 @@ def load_macos_sck_dylib():
 
         # Auto-compile on the fly if running from raw git source on a Mac with Xcode / CommandLineTools
         if dylib_path is None:
-            swift_src = os.path.join(here_dir, "mac_sck.swift")
+            swift_src = os.path.join(here_dir, "native", "mac_sck.swift")
+            if not os.path.isfile(swift_src):
+                swift_src = os.path.join(here_dir, "mac_sck.swift")
             swiftc_bin = shutil.which("swiftc")
             if os.path.isfile(swift_src) and swiftc_bin:
                 out_p = os.path.join(here_dir, "bin", "liblanbridge_sck.dylib")
@@ -2098,11 +2100,12 @@ class RustRtcSidecar:
     def find_binary() -> Optional[str]:
         exe_name = "lanbridge-rtc.exe" if sys.platform == "win32" else "lanbridge-rtc"
         res_dir = get_resource_dir()
-        here = os.path.dirname(os.path.abspath(__file__))
+        here = get_app_dir()
         candidates = [
             os.path.join(res_dir, "bin", exe_name),
             os.path.join(res_dir, exe_name),
             os.path.join(here, "bin", exe_name),
+            os.path.join(here, "native", "rust-rtc", "target", "release", exe_name),
             os.path.join(here, "rust-rtc", "target", "release", exe_name),
         ]
         for p in candidates:
@@ -2116,13 +2119,14 @@ class RustRtcSidecar:
             return None
         res_dir = get_resource_dir()
         exe_dir = os.path.dirname(os.path.abspath(sys.executable))
-        here = os.path.dirname(os.path.abspath(__file__))
+        here = get_app_dir()
         for dylib_name in ("liblanbridge_rtc_lib.dylib", "liblanbridge_rtc.dylib"):
             for p in (
                 os.path.join(res_dir, "bin", dylib_name),
                 os.path.join(res_dir, dylib_name),
                 os.path.join(exe_dir, dylib_name),
                 os.path.join(here, "bin", dylib_name),
+                os.path.join(here, "native", "rust-rtc", "target", "release", dylib_name),
                 os.path.join(here, "rust-rtc", "target", "release", dylib_name),
             ):
                 if os.path.isfile(p):

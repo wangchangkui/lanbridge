@@ -1,3 +1,4 @@
+import _paths  # noqa: F401
 import io, threading, unittest
 from agent_stream import StreamTurn, ModelOutputError
 from agent_workflow import Workflow

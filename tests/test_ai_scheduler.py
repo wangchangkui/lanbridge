@@ -1,4 +1,5 @@
 """Unit tests for cron_utils, SQLite schedule persistence, and AiTaskScheduler."""
+import _paths  # noqa: F401
 import datetime
 import json
 import tempfile

@@ -21,10 +21,17 @@ import uuid
 import webbrowser
 from typing import Callable, Optional
 
-# Ensure project directory is on sys.path regardless of working directory
+# Ensure project root and src/* sub-layers are on sys.path regardless of working directory
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-if BASE_DIR not in sys.path:
-    sys.path.insert(0, BASE_DIR)
+for _p in (
+    BASE_DIR,
+    os.path.join(BASE_DIR, "src", "core"),
+    os.path.join(BASE_DIR, "src", "desktop"),
+    os.path.join(BASE_DIR, "src", "remote"),
+    os.path.join(BASE_DIR, "src", "ai"),
+):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 # Reconfigure stdout/stderr to UTF-8 with replacement so frozen Windows builds
 # never crash with cp1252 UnicodeEncodeError when printing Chinese status lines.

@@ -1,3 +1,4 @@
+import _paths  # noqa: F401
 import tempfile
 import unittest
 from unittest.mock import Mock, patch

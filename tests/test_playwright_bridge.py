@@ -1,4 +1,5 @@
 """Offline integration tests. No personal profiles, external sites or host input."""
+import _paths  # noqa: F401
 import socket
 from pathlib import Path
 import threading
@@ -49,14 +50,14 @@ class BrowserTests(unittest.TestCase):
     def test_phone_chat_controls_preserve_viewport_and_never_stop_on_submit(self):
         # Load the shipped drawer, but no network, physical input, or remote desktop.
         root = Path(__file__).resolve().parents[1]
-        html = (root / "templates/index.html").read_text(encoding="utf-8")
+        html = (root / "web/templates/index.html").read_text(encoding="utf-8")
         page = self.page
         errors = []
         page.on("pageerror", lambda err: errors.append(str(err)))
         page.set_default_timeout(4000)
         page.set_viewport_size(dict(width=375, height=812))
         page.set_content(html[html.index('<section id="remoteSection"'):].split("<script")[0])
-        page.add_style_tag(path=str(root / "static/css/style.css"))
+        page.add_style_tag(path=str(root / "web/static/css/style.css"))
         page.evaluate("""() => {
             document.body.replaceChildren(document.getElementById('remoteSection'));
             remoteSection.hidden = false;
@@ -84,7 +85,7 @@ class BrowserTests(unittest.TestCase):
                 return new Response(JSON.stringify({ok:true,task,capabilities:{}}));
             };
         }""")
-        page.add_script_tag(path=str(root / "static/js/ai_control.js"))
+        page.add_script_tag(path=str(root / "web/static/js/ai_control.js"))
         page.click("#ctrlModeAiBtn")
         height = page.locator("#remoteViewport").evaluate("e => e.clientHeight")
         self.assertEqual(page.locator("#aiEngineSummary, #aiOpenBrowser, #aiBackendStatus").count(), 0)
@@ -126,14 +127,14 @@ class BrowserTests(unittest.TestCase):
 
     def test_replay_confirms_selected_instruction_and_never_steers_a_live_task(self):
         root = Path(__file__).resolve().parents[1]
-        html = (root / "templates/index.html").read_text(encoding="utf-8")
+        html = (root / "web/templates/index.html").read_text(encoding="utf-8")
         page = self.page
         errors = []
         page.on("pageerror", lambda err: errors.append(str(err)))
         page.set_default_timeout(4000)
         page.set_viewport_size(dict(width=320, height=640))
         page.set_content(html[html.index('<section id="remoteSection"'):].split("<script")[0])
-        page.add_style_tag(path=str(root / "static/css/style.css"))
+        page.add_style_tag(path=str(root / "web/static/css/style.css"))
         page.evaluate("""() => {
             document.body.replaceChildren(remoteSection);
             document.body.className = "remote-connected";
@@ -157,7 +158,7 @@ class BrowserTests(unittest.TestCase):
                 return new Response(JSON.stringify({ok:true,task,capabilities:{}}));
             };
         }""")
-        page.add_script_tag(path=str(root / "static/js/ai_control.js"))
+        page.add_script_tag(path=str(root / "web/static/js/ai_control.js"))
         page.click("#ctrlModeAiBtn")
         page.fill("#aiPromptInput", "还未发送的草稿")
         buttons = page.locator("#aiMessages .ai-replay")
@@ -192,14 +193,14 @@ class BrowserTests(unittest.TestCase):
 
     def test_phone_frame_viewer_is_lazy_step_specific_and_clears_on_disconnect(self):
         root = Path(__file__).resolve().parents[1]
-        html = (root / "templates/index.html").read_text(encoding="utf-8")
+        html = (root / "web/templates/index.html").read_text(encoding="utf-8")
         page = self.page
         errors = []
         page.on("pageerror", lambda err: errors.append(str(err)))
         page.set_default_timeout(4000)
         page.set_viewport_size(dict(width=375, height=812))
         page.set_content(html[html.index('<div id="remoteStageWrap"'):].split("<script")[0])
-        page.add_style_tag(path=str(root / "static/css/style.css"))
+        page.add_style_tag(path=str(root / "web/static/css/style.css"))
         page.evaluate("""() => {
             document.body.replaceChildren(document.getElementById('remoteStageWrap'));
             document.body.className = "remote-connected";
@@ -237,7 +238,7 @@ class BrowserTests(unittest.TestCase):
                 return new Response(await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg")));
             };
         }""")
-        page.add_script_tag(path=str(root / "static/js/ai_control.js"))
+        page.add_script_tag(path=str(root / "web/static/js/ai_control.js"))
         page.click("#ctrlModeAiBtn")
         page.click("#aiLogTab")
         page.wait_for_selector("#aiFramesOpen")

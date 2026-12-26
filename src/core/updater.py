@@ -19,7 +19,7 @@ import urllib.request
 import zipfile
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from paths import get_data_dir, is_frozen
+from paths import get_app_dir, get_data_dir, is_frozen
 from version import APP_VERSION, GITHUB_REPO
 
 try:
@@ -912,7 +912,7 @@ def apply_verified_update_and_relaunch(pkg_path: str) -> Tuple[bool, str]:
 
     # Developer source-code mode safety guard: never overwrite python.exe!
     if not is_frozen():
-        here = os.path.dirname(os.path.abspath(__file__))
+        here = get_app_dir()
         if os.path.isdir(os.path.join(here, ".git")) and shutil.which("git"):
             try:
                 subprocess.check_call(["git", "pull", "--ff-only"], cwd=here, timeout=20)

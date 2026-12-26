@@ -36,14 +36,14 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "rust-rtc -> target"
+          workspaces: "native/rust-rtc -> target"
 
       - name: Build native Rust 60FPS WebRTC engine (lanbridge-rtc)
         shell: pwsh
         run: |
-          cargo build --release --manifest-path rust-rtc/Cargo.toml
+          cargo build --release --manifest-path native/rust-rtc/Cargo.toml
           New-Item -ItemType Directory -Force -Path bin | Out-Null
-          Copy-Item -Force rust-rtc/target/release/lanbridge-rtc.exe bin/lanbridge-rtc.exe
+          Copy-Item -Force native/rust-rtc/target/release/lanbridge-rtc.exe bin/lanbridge-rtc.exe
           Get-Item bin/lanbridge-rtc.exe | Select-Object FullName, Length
 
       - name: Install build dependencies
@@ -51,7 +51,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-build.txt
           python -m unittest discover -s tests -v
-          python -m compileall -q ai_agent.py ai_scheduler.py cron_utils.py lean_agent.py screen_marks.py wechat_skill.py agent_dialog.py ui_automation.py control_tree.py playwright_bridge.py remote_control.py upload_manager.py app.py launcher.py build_release.py
+          python -m compileall -q src launcher.py scripts/build_release.py
 
       - name: Resolve version tag
         id: meta
@@ -65,7 +65,7 @@ jobs:
           echo "tag=$tag" >> $env:GITHUB_OUTPUT
 
       - name: Build Windows release package
-        run: python build_release.py --version ${{ steps.meta.outputs.tag }}
+        run: python scripts/build_release.py --version ${{ steps.meta.outputs.tag }}
 
       - name: Smoke-test Windows standalone executable & bundled Rust WebRTC engine
         env:
@@ -197,14 +197,14 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "rust-rtc -> target"
+          workspaces: "native/rust-rtc -> target"
 
       - name: Build native Rust 60FPS in-process WebRTC dylib (liblanbridge_rtc_lib.dylib)
         shell: bash
         run: |
-          cargo build --release --lib --manifest-path rust-rtc/Cargo.toml
+          cargo build --release --lib --manifest-path native/rust-rtc/Cargo.toml
           mkdir -p bin
-          cp -f rust-rtc/target/release/liblanbridge_rtc_lib.dylib bin/liblanbridge_rtc_lib.dylib
+          cp -f native/rust-rtc/target/release/liblanbridge_rtc_lib.dylib bin/liblanbridge_rtc_lib.dylib
           file bin/liblanbridge_rtc_lib.dylib
           ls -lh bin/liblanbridge_rtc_lib.dylib
 
@@ -213,7 +213,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-build.txt
           python -m unittest discover -s tests -v
-          python -m compileall -q ai_agent.py ai_scheduler.py cron_utils.py lean_agent.py screen_marks.py wechat_skill.py agent_dialog.py ui_automation.py control_tree.py playwright_bridge.py remote_control.py upload_manager.py app.py launcher.py build_release.py
+          python -m compileall -q src launcher.py scripts/build_release.py
 
       - name: Resolve version tag
         id: meta
@@ -227,7 +227,7 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Build macOS (${{ matrix.arch }}) DMG package
-        run: python build_release.py --version ${{ steps.meta.outputs.tag }}
+        run: python scripts/build_release.py --version ${{ steps.meta.outputs.tag }}
 
       - name: Smoke-test macOS (${{ matrix.arch }}) app bundle
         env:
@@ -302,7 +302,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-build.txt
           python -m unittest discover -s tests -v
-          python -m compileall -q ai_agent.py ai_scheduler.py cron_utils.py lean_agent.py screen_marks.py wechat_skill.py agent_dialog.py ui_automation.py control_tree.py playwright_bridge.py remote_control.py upload_manager.py app.py launcher.py build_release.py
+          python -m compileall -q src launcher.py scripts/build_release.py
 
       - name: Resolve version tag
         id: meta
@@ -316,7 +316,7 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Build Linux (${{ matrix.arch }}) release package
-        run: python build_release.py --version ${{ steps.meta.outputs.tag }}
+        run: python scripts/build_release.py --version ${{ steps.meta.outputs.tag }}
 
       - name: Smoke-test Linux (${{ matrix.arch }}) binary
         env:

@@ -1,4 +1,5 @@
 """Windows desktop tests never launch software, request elevation or send input."""
+import _paths  # noqa: F401
 import os
 import sys
 import tempfile

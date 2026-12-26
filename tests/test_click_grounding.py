@@ -1,4 +1,5 @@
 """Projection from model screenshots to physical monitor pixels, without sending input."""
+import _paths  # noqa: F401
 import unittest
 from unittest.mock import Mock, patch
 

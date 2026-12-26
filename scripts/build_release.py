@@ -11,7 +11,24 @@ import tarfile
 import time
 import zipfile
 
-ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _src_paths() -> list[str]:
+    return [
+        ROOT_DIR,
+        os.path.join(ROOT_DIR, "src", "core"),
+        os.path.join(ROOT_DIR, "src", "desktop"),
+        os.path.join(ROOT_DIR, "src", "remote"),
+        os.path.join(ROOT_DIR, "src", "ai"),
+    ]
+
+
+def _pyinstaller_path_args() -> list[str]:
+    args: list[str] = []
+    for p in _src_paths():
+        args.extend(["--paths", p])
+    return args
 
 
 def sha256_file(path: str) -> str:
@@ -43,16 +60,18 @@ def playwright_args():
 
 
 def build_windows(version: str, release_dir: str, dist_dir: str):
-    sys.path.insert(0, ROOT_DIR)
+    for p in _src_paths():
+        if p not in sys.path:
+            sys.path.insert(0, p)
     from tray import ensure_tray_icon_file
 
-    ico_path = ensure_tray_icon_file(os.path.join(ROOT_DIR, "static", "lanbridge.ico"))
+    ico_path = ensure_tray_icon_file(os.path.join(ROOT_DIR, "web", "static", "lanbridge.ico"))
     rtc_bin = os.path.join(ROOT_DIR, "bin", "lanbridge-rtc.exe")
-    cargo_manifest = os.path.join(ROOT_DIR, "rust-rtc", "Cargo.toml")
+    cargo_manifest = os.path.join(ROOT_DIR, "native", "rust-rtc", "Cargo.toml")
     if not os.path.isfile(rtc_bin) and os.path.isfile(cargo_manifest) and shutil.which("cargo"):
         print("Building native Rust 60FPS WebRTC engine (lanbridge-rtc)...")
         subprocess.check_call(["cargo", "build", "--release", "--manifest-path", cargo_manifest], cwd=ROOT_DIR)
-        built_rtc = os.path.join(ROOT_DIR, "rust-rtc", "target", "release", "lanbridge-rtc.exe")
+        built_rtc = os.path.join(ROOT_DIR, "native", "rust-rtc", "target", "release", "lanbridge-rtc.exe")
         if os.path.isfile(built_rtc):
             os.makedirs(os.path.dirname(rtc_bin), exist_ok=True)
             shutil.copy2(built_rtc, rtc_bin)
@@ -69,10 +88,11 @@ def build_windows(version: str, release_dir: str, dist_dir: str):
         "LanBridge",
         "--icon",
         ico_path,
+        *_pyinstaller_path_args(),
         "--add-data",
-        f"{os.path.join(ROOT_DIR, 'templates')}{os.pathsep}templates",
+        f"{os.path.join(ROOT_DIR, 'web', 'templates')}{os.pathsep}templates",
         "--add-data",
-        f"{os.path.join(ROOT_DIR, 'static')}{os.pathsep}static",
+        f"{os.path.join(ROOT_DIR, 'web', 'static')}{os.pathsep}static",
         "--collect-data",
         "certifi",
     ]
@@ -145,7 +165,7 @@ def build_windows(version: str, release_dir: str, dist_dir: str):
         "6. 如其他设备首次无法访问或 WebRTC 被防火墙拦截，请右键「放行防火墙8787端口」脚本选择以管理员身份运行（自动放行 TCP 8787 与 UDP 18788）。\r\n"
     )
 
-    fw_script = os.path.join(ROOT_DIR, "放行防火墙8787端口(如Mac连不上请右键管理员运行).bat")
+    fw_script = os.path.join(ROOT_DIR, "scripts", "windows", "放行防火墙8787端口(如Mac连不上请右键管理员运行).bat")
     license_file = os.path.join(ROOT_DIR, "LICENSE")
 
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -218,7 +238,7 @@ def build_macos(version: str, release_dir: str, dist_dir: str, build_dir: str):
     os.makedirs(build_dir, exist_ok=True)
     icns_path = _generate_macos_icns(build_dir)
 
-    sck_swift = os.path.join(ROOT_DIR, "mac_sck.swift")
+    sck_swift = os.path.join(ROOT_DIR, "native", "mac_sck.swift")
     sck_dylib = os.path.join(ROOT_DIR, "bin", "liblanbridge_sck.dylib")
     if os.path.isfile(sck_swift):
         os.makedirs(os.path.dirname(sck_dylib), exist_ok=True)
@@ -256,7 +276,7 @@ def build_macos(version: str, release_dir: str, dist_dir: str, build_dir: str):
         subprocess.check_call(["codesign", "--force", "--sign", "-", sck_dylib])
 
     rtc_dylib = os.path.join(ROOT_DIR, "bin", "liblanbridge_rtc_lib.dylib")
-    rtc_manifest = os.path.join(ROOT_DIR, "rust-rtc", "Cargo.toml")
+    rtc_manifest = os.path.join(ROOT_DIR, "native", "rust-rtc", "Cargo.toml")
     if not os.path.isfile(rtc_dylib) and os.path.isfile(rtc_manifest):
         os.makedirs(os.path.dirname(rtc_dylib), exist_ok=True)
         print(f"Compiling native macOS in-process Rust WebRTC engine ({arch})...")
@@ -264,7 +284,7 @@ def build_macos(version: str, release_dir: str, dist_dir: str, build_dir: str):
             ["cargo", "build", "--release", "--lib", "--manifest-path", rtc_manifest],
             cwd=ROOT_DIR,
         )
-        built_rtc = os.path.join(ROOT_DIR, "rust-rtc", "target", "release", "liblanbridge_rtc_lib.dylib")
+        built_rtc = os.path.join(ROOT_DIR, "native", "rust-rtc", "target", "release", "liblanbridge_rtc_lib.dylib")
         if os.path.isfile(built_rtc):
             shutil.copy2(built_rtc, rtc_dylib)
     if os.path.isfile(rtc_dylib):
@@ -284,10 +304,11 @@ def build_macos(version: str, release_dir: str, dist_dir: str, build_dir: str):
         icns_path,
         "--osx-bundle-identifier",
         "com.lanbridge.app",
+        *_pyinstaller_path_args(),
         "--add-data",
-        f"{os.path.join(ROOT_DIR, 'templates')}{os.pathsep}templates",
+        f"{os.path.join(ROOT_DIR, 'web', 'templates')}{os.pathsep}templates",
         "--add-data",
-        f"{os.path.join(ROOT_DIR, 'static')}{os.pathsep}static",
+        f"{os.path.join(ROOT_DIR, 'web', 'static')}{os.pathsep}static",
     ]
     if os.path.isfile(sck_dylib):
         cmd.extend(["--add-binary", f"{sck_dylib}{os.pathsep}bin"])
@@ -401,10 +422,11 @@ def build_linux(version: str, release_dir: str, dist_dir: str):
         "--onefile",
         "--name",
         "LanBridge",
+        *_pyinstaller_path_args(),
         "--add-data",
-        f"{os.path.join(ROOT_DIR, 'templates')}{os.pathsep}templates",
+        f"{os.path.join(ROOT_DIR, 'web', 'templates')}{os.pathsep}templates",
         "--add-data",
-        f"{os.path.join(ROOT_DIR, 'static')}{os.pathsep}static",
+        f"{os.path.join(ROOT_DIR, 'web', 'static')}{os.pathsep}static",
         "--collect-data",
         "certifi",
         *playwright_args(),
@@ -494,7 +516,7 @@ echo "Check status with: systemctl --user status lanbridge.service"
 
 def _stamp_version_file(version: str):
     ver_tag = version if version.startswith("v") else f"v{version}"
-    ver_file = os.path.join(ROOT_DIR, "version.py")
+    ver_file = os.path.join(ROOT_DIR, "src", "core", "version.py")
     content = f'APP_VERSION = "{ver_tag}"\nGITHUB_REPO = "wangchangkui/lanbridge"\n'
     with open(ver_file, "w", encoding="utf-8") as f:
         f.write(content)

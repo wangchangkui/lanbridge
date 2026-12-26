@@ -1,4 +1,5 @@
 """Synthetic calibration and decision checks. No provider, desktop input or credentials."""
+import _paths  # noqa: F401
 import io
 import json
 import unittest
