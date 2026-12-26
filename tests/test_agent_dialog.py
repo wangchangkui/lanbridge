@@ -34,6 +34,24 @@ class DialogHelperTests(unittest.TestCase):
         self.assertNotIn("private", guide_step("type", {"text": "private"}))
         self.assertNotIn("12345", guide_step("click", {"target": "验证码 12345"}))
 
+    def test_replay_only_uses_complete_visible_user_instructions(self):
+        chat = Conversation()
+        text = "输入以下文字\n第一行  第二列"
+        chat.append("user", text, "task")
+        self.assertTrue(chat.turns[-1]["replayable"])
+        self.assertEqual(chat.turns[-1]["text"], text)
+        chat.append("assistant", "已完成", "task")
+        self.assertNotIn("replayable", chat.turns[-1])
+        for command in ["验证码 12345", "API   key 12345", "长" * 1200 + "12345"]:
+            chat.append("user", command, "task")
+            self.assertFalse(chat.turns[-1]["replayable"])
+            self.assertNotIn("12345", str(chat.turns[-1]))
+        chat.full_text = True
+        chat.append("user", "长" * 6000, "task")
+        self.assertTrue(chat.turns[-1]["replayable"])
+        chat.append("user", "长" * 6001, "task")
+        self.assertFalse(chat.turns[-1]["replayable"])
+
     def test_local_commands_use_whole_utterance(self):
         self.assertIsNone(instant("不要刷新网页"))
         self.assertIsNone(instant("往下滚并找到第六行"))

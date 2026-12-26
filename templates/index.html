@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>LanBridge · 局域网剪贴板、传文件与 AI 远程桌面</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=42">
+  <link rel="stylesheet" href="/static/css/style.css?v=43">
 </head>
 <body>
   <!-- Top Utility Bar -->
@@ -486,6 +486,11 @@
         <div class="ai-chat-tools">
           <button type="button" id="aiChatTab" aria-controls="aiChat" aria-pressed="true">对话</button>
           <button type="button" id="aiLogTab" aria-controls="aiOperationLog" aria-pressed="false">记录</button>
+          <button type="button" id="aiHistoryBtn" aria-haspopup="dialog" aria-label="历史对话" title="历史对话">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 4v5h5M3 9a9 9 0 1 1 0 6M12 7v5l3 2"/>
+            </svg>
+          </button>
           <span id="aiChatState" role="status">就绪</span>
           <button type="button" id="aiFramesOpen" aria-haspopup="dialog" hidden>截图</button>
           <button type="button" id="aiQuickBtn" aria-haspopup="dialog">快捷</button>
@@ -505,7 +510,7 @@
             <div><button type="button" data-quick="往下滚">↓ 往下滚</button>
               <button type="button" data-quick="下一个标签页">下一个标签页 →</button></div>
           </div>
-          <div id="aiMessages"></div>
+          <div id="aiMessages" class="ai-messages"></div>
           <div id="aiLiveReply" hidden></div>
         </section>
         <div class="ai-command-row" role="group" aria-label="AI 指令">
@@ -537,8 +542,27 @@
           </button>
           <button id="aiRunBtn" type="button" class="rk-send-btn primary ai-run-btn" aria-label="发送指令">发送</button>
         </div>
+        <template id="aiReplayTemplate">
+          <button class="ai-replay" type="button" aria-label="重新执行这条指令" title="重新执行这条指令" aria-haspopup="dialog">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M20 4v6h-6M20 10a8.5 8.5 0 1 0-.6 6"/>
+            </svg>
+          </button>
+        </template>
+        <dialog id="aiReplayDialog" class="ai-permission-dialog" aria-labelledby="aiReplayTitle" aria-describedby="aiReplayText">
+          <strong id="aiReplayTitle">是否重新开始本次任务？</strong>
+          <p id="aiReplayText"></p>
+          <footer>
+            <button type="button" id="aiReplayCancel" autofocus>取消</button>
+            <button type="button" id="aiReplayConfirm">确定</button>
+          </footer>
+        </dialog>
         <dialog id="aiToolsDialog" class="ai-permission-dialog" aria-labelledby="aiToolsTitle">
           <header><strong id="aiToolsTitle">对话设置</strong><button type="button" id="aiToolsClose">关闭</button></header>
+          <section id="aiHistoryPanel" hidden>
+            <div id="aiHistoryList" class="ai-messages" tabindex="0" aria-label="最近的对话"></div>
+            <p id="aiHistoryEmpty">还没有对话。发送第一条指令后，就能在这里查看和重新执行。</p>
+          </section>
           <section id="aiQuickPanel" hidden>
             <p>点击后直接操作当前窗口，不调用模型。网页指令需要浏览器位于前台。</p>
             <div id="aiQuickList"></div>
@@ -783,6 +807,6 @@
   <script src="/static/js/qrcode.js?v=29"></script>
   <script src="/static/js/app.js?v=31"></script>
   <script src="/static/js/remote.js?v=30"></script>
-  <script src="/static/js/ai_control.js?v=45"></script>
+  <script src="/static/js/ai_control.js?v=46"></script>
 </body>
 </html>

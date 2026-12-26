@@ -167,6 +167,7 @@
     if (!isAi) frameViewer.close();
     if (!isAi && dom.aiModelDialog?.open) dom.aiModelDialog.close();
     if (!isAi && qs("aiToolsDialog").open) qs("aiToolsDialog").close();
+    if (!isAi) closeReplay();
 
     if (persist) {
       try {
@@ -623,8 +624,9 @@
     await submitAiInstruction(text);
   }
 
-  async function submitAiInstruction(customText) {
+  async function submitAiInstruction(customText, { replay = false } = {}) {
     if (dom.aiRunBtn.disabled) return;
+    if (replay && (isTaskRunning() || !window.LanBridgeRemote?.isConnected() || !aiState.aiMode)) return;
     const text = String(
       typeof customText === "string" ? customText : (dom.aiPromptInput && dom.aiPromptInput.value) || ""
     ).trim();
@@ -647,10 +649,15 @@
       const data = await aiFetchJson("/api/ai/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ instruction: text, monitor: monId, guide_id: aiState.guide?.id || "" }),
+        body: JSON.stringify({ instruction: text, monitor: monId, guide_id: replay ? "" : aiState.guide?.id || "" }),
       });
-      if (dom.aiPromptInput.value.trim() === text) dom.aiPromptInput.value = "";
-      selectGuide(null);
+      if (!replay) {
+        if (dom.aiPromptInput.value.trim() === text) dom.aiPromptInput.value = "";
+        selectGuide(null);
+      } else {
+        qs("aiToolsDialog").close();
+        chatPanel(false);
+      }
       if (data.task) onTaskEvent(data.task);
     } catch (err) {
       toast(err.message || "启动 AI 操控失败");
@@ -1215,6 +1222,37 @@
     }
   }
 
+  function closeReplay() {
+    qs("aiReplayDialog").close();
+    qs("aiReplayText").textContent = "";
+  }
+
+  function messageBubble(row) {
+    if (row.role !== "user") return modelText("div", row.text, "ai-reply");
+    const line = document.createElement("div");
+    line.className = "ai-user-line";
+    if (row.replayable) {
+      const button = qs("aiReplayTemplate").content.firstElementChild.cloneNode(true);
+      button.onclick = () => {
+        if (isTaskRunning() || dom.aiRunBtn.disabled) return;
+        qs("aiReplayText").textContent = row.text;
+        qs("aiReplayDialog").showModal();
+        qs("aiReplayText").scrollTop = 0;
+      };
+      line.append(button);
+    }
+    line.append(modelText("div", row.text, "ai-sent"));
+    return line;
+  }
+
+  function renderHistory(rows) {
+    const list = qs("aiHistoryList");
+    list.replaceChildren(...rows.map(messageBubble));
+    qs("aiHistoryEmpty").hidden = rows.length > 0;
+    list.hidden = !rows.length;
+    list.scrollTop = list.scrollHeight;
+  }
+
   function renderChat(task, reset) {
     const chat = qs("aiChat");
     const active = isTaskRunning();
@@ -1222,11 +1260,14 @@
     const follow = reset || chat.scrollHeight - chat.scrollTop - chat.clientHeight < 16;
     const rows = task.messages || [];
     const stamp = JSON.stringify(rows);
+    if (active || reset || stamp !== aiState.messageStamp) closeReplay();
     if (stamp !== aiState.messageStamp) {
-      qs("aiMessages").replaceChildren(...rows.map(row =>
-        modelText("div", row.text, row.role === "user" ? "ai-sent" : "ai-reply")));
+      qs("aiMessages").replaceChildren(...rows.map(messageBubble));
+      if (qs("aiToolsDialog").open && !qs("aiHistoryPanel").hidden) renderHistory(rows);
       aiState.messageStamp = stamp;
     }
+    qs("aiHistoryBtn").hidden = active;
+    for (const button of qs("aiMessages").querySelectorAll(".ai-replay")) button.disabled = active;
     qs("aiWelcome").hidden = Boolean(rows.length || active);
     qs("aiLiveReply").hidden = !active;
     const live = own ? (task.confirm_question || task.thought || stateLabels[task.state]) : "其他设备正在操作电脑";
@@ -1297,18 +1338,29 @@
   }
 
   function openTools(panel, title) {
-    for (const name of ["Quick", "Guide", "Options"]) qs("ai" + name + "Panel").hidden = panel !== name;
+    for (const name of ["Quick", "Guide", "Options", "History"]) qs("ai" + name + "Panel").hidden = panel !== name;
     qs("aiToolsTitle").textContent = title;
     qs("aiToolsError").textContent = "";
     if (panel === "Guide") renderGuides();
     if (panel === "Options") { renderOptions(); refreshAiCapabilities(); }
     qs("aiToolsDialog").showModal();
+    if (panel === "History") renderHistory(aiState.task?.messages || []);
   }
 
   function bindChat() {
     const dialog = qs("aiToolsDialog");
     qs("aiChatTab").onclick = () => chatPanel(false);
     qs("aiLogTab").onclick = () => chatPanel(true);
+    qs("aiHistoryBtn").onclick = () => openTools("History", "历史对话");
+    dialog.addEventListener("close", () => qs("aiHistoryList").replaceChildren());
+    qs("aiReplayCancel").onclick = closeReplay;
+    qs("aiReplayDialog").addEventListener("cancel", closeReplay);
+    qs("aiReplayConfirm").onclick = () => {
+      if (!qs("aiReplayDialog").open) return;
+      const text = qs("aiReplayText").textContent;
+      closeReplay();
+      submitAiInstruction(text, { replay: true });
+    };
     qs("aiPauseBtn").onclick = () => control(aiState.task?.state === "paused" ? "resume" : "pause");
     qs("aiStopBtn").onclick = () => stopAiTask();
     qs("aiOptionsBtn").onclick = () => openTools("Options", "对话设置");
@@ -1654,6 +1706,7 @@
       if (aiState.recording) finishVoiceRecording(true);
       selectGuide(null);
       dom.aiPromptInput.value = "";
+      closeReplay();
       if (qs("aiToolsDialog").open) qs("aiToolsDialog").close();
       if (dom.aiPermissionDialog.open) dom.aiPermissionDialog.close();
       onTaskEvent({ state: "idle", task_id: "" });

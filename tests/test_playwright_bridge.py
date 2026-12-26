@@ -124,6 +124,72 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(len({c[2] for c in calls}), 1)
         self.assertEqual(errors, [])
 
+    def test_replay_confirms_selected_instruction_and_never_steers_a_live_task(self):
+        root = Path(__file__).resolve().parents[1]
+        html = (root / "templates/index.html").read_text(encoding="utf-8")
+        page = self.page
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        page.set_default_timeout(4000)
+        page.set_viewport_size(dict(width=320, height=640))
+        page.set_content(html[html.index('<section id="remoteSection"'):].split("<script")[0])
+        page.add_style_tag(path=str(root / "static/css/style.css"))
+        page.evaluate("""() => {
+            document.body.replaceChildren(remoteSection);
+            document.body.className = "remote-connected";
+            remoteSection.hidden = remoteStageWrap.hidden = false;
+            remoteGate.hidden = true;
+            window.LanBridgeRemote = {isConnected: () => true, getActiveMonitor: () => 2};
+            window.calls = [];
+            window.task = {task_id:"b", state:"completed", updated_at:1, model_log:[], steps_log:[],
+                messages:[
+                    {role:"user", text:"查找 <文件>  A", task_id:"a", replayable:true},
+                    {role:"assistant", text:"已完成", task_id:"a"},
+                    {role:"user", text:"（敏感内容已隐藏）", task_id:"b", replayable:false},
+                    {role:"user", text:"打开日历", task_id:"b", replayable:true},
+                    {role:"assistant", text:"已打开", task_id:"b"}
+                ]};
+            window.fetch = async (url, opts) => {
+                if (opts.method === "POST") {
+                    calls.push([url, JSON.parse(opts.body)]);
+                    Object.assign(task, {task_id:"c", state:"thinking", updated_at:task.updated_at+1});
+                }
+                return new Response(JSON.stringify({ok:true,task,capabilities:{}}));
+            };
+        }""")
+        page.add_script_tag(path=str(root / "static/js/ai_control.js"))
+        page.click("#ctrlModeAiBtn")
+        page.fill("#aiPromptInput", "还未发送的草稿")
+        buttons = page.locator("#aiMessages .ai-replay")
+        buttons.first.wait_for()
+        self.assertEqual(buttons.count(), 2)
+        buttons.last.click()
+        self.assertEqual(page.text_content("#aiReplayText"), "打开日历")
+        page.click("#aiReplayCancel")
+        self.assertEqual(page.evaluate("calls"), [])
+        page.click("#aiHistoryBtn")
+        page.locator("#aiHistoryList .ai-replay").first.click()
+        self.assertEqual(page.text_content("#aiReplayText"), "查找 <文件>  A")
+        page.press("#aiReplayCancel", "Escape")
+        self.assertFalse(page.is_visible("#aiReplayDialog"))
+        self.assertEqual(page.evaluate("calls"), [])
+        page.locator("#aiHistoryList .ai-replay").first.click()
+        page.evaluate("() => { aiReplayConfirm.click(); aiReplayConfirm.click(); }")
+        page.wait_for_function("aiRunBtn.textContent === '补充'")
+        self.assertEqual(page.evaluate("calls"), [["/api/ai/start", {
+            "instruction": "查找 <文件>  A", "monitor": 2, "guide_id": ""}]])
+        self.assertEqual(page.input_value("#aiPromptInput"), "还未发送的草稿")
+        self.assertTrue(buttons.first.is_disabled())
+        self.assertFalse(page.is_visible("#aiToolsDialog"))
+        page.evaluate("() => { task.state = 'completed'; task.updated_at++; LanBridgeAI.refreshTask(); }")
+        buttons.first.click()
+        page.evaluate("LanBridgeAI.onRemoteDisconnected()")
+        self.assertFalse(page.is_visible("#aiReplayDialog"))
+        self.assertEqual(page.text_content("#aiReplayText"), "")
+        self.assertEqual(buttons.count(), 0)
+        self.assertEqual(len(page.evaluate("calls")), 1)
+        self.assertEqual(errors, [])
+
     def test_phone_frame_viewer_is_lazy_step_specific_and_clears_on_disconnect(self):
         root = Path(__file__).resolve().parents[1]
         html = (root / "templates/index.html").read_text(encoding="utf-8")

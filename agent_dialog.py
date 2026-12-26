@@ -35,11 +35,19 @@ class Conversation:
 
     def append(self, role, text, task_id, *, private=False):
         self.updated = time.monotonic()
-        if self.full_text:
-            value = str(text or "")[:6000]
-        else:
-            value = "（敏感任务已结束）" if private else brief(text, 1200)
-        self.turns.append({"role": role, "text": value, "task_id": task_id})
+        original = str(text or "")
+        limit = 6000 if self.full_text else 1200
+        value = original if self.full_text else " ".join(original.split())
+        hidden = not self.full_text and (private or bool(PRIVATE.search(value)))
+        if hidden:
+            value = "（敏感任务已结束）" if private else "（敏感内容已隐藏）"
+        item = {"role": role, "text": value[:limit], "task_id": task_id}
+        if role == "user":
+            # A shortened preview or a privacy placeholder is never a command.
+            item["replayable"] = not hidden and bool(original.strip()) and len(original) <= limit
+            if item["replayable"]:
+                item["text"] = original
+        self.turns.append(item)
 
     def prompt(self):
         rows = []
