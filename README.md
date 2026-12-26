@@ -168,7 +168,7 @@ Windows 电脑端「设置」显示 LanBridge 当前的系统权限。控制以�
 
 **Linux 服务器能否控制桌面？**
 
-纯命令行或标准 Docker 容器适合运行网页工作台和文件服务。远控和桌面 AI 操作依赖可用的图形会话、屏幕捕获与输入能力。Linux 桌面同步系统剪贴板时，Wayland 需要 `wl-clipboard`，X11 可选 `xclip` 或 `xsel`，其中 `xsel` 仅处理文字。
+纯命令行模式适合运行网页工作台和文件服务。远控和桌面 AI 操作依赖可用的图形会话、屏幕捕获与输入能力。Linux 桌面同步系统剪贴板时，Wayland 需要 `wl-clipboard`，X11 可选 `xclip` 或 `xsel`，其中 `xsel` 仅处理文字。
 
 ## 开发与部署
 
@@ -190,25 +190,15 @@ python launcher.py
 
 - 无界面启动使用 `python launcher.py --cli --port 8787`。
 - 运行测试使用 `python -m unittest discover -s tests -v`。网页集成测试使用独立的本地浏览器实例。
-- 构建当前平台安装包，先运行 `python -m pip install -r requirements-build.txt`，再执行 `python build_release.py --version v1.11.3`。Windows 和 macOS 原生远控组件还需要对应平台的构建工具链。
+- 构建当前平台安装包，先运行 `python -m pip install -r requirements-build.txt`，再执行 `python build_release.py --version v1.12.0`。Windows 和 macOS 原生远控组件还需要对应平台的构建工具链。
 - 推送 `v*` 标签会触发 [GitHub Actions](./.github/workflows/release.yml) 的多平台构建、测试和发布流程。产物包括五个安装包和 `SHA256SUMS.txt`。
 
 </details>
 
 <details>
-<summary><strong>Docker 与持久化目录</strong></summary>
+<summary><strong>数据与持久化目录</strong></summary>
 
-在仓库根目录运行。下例只将端口绑定到本机，供本机访问 `http://127.0.0.1:8787`。需要局域网访问时，请根据自己的可信网络设置绑定地址和访问范围。
-
-```sh
-docker build -t lanbridge .
-docker run -d --name lanbridge --restart unless-stopped \
-  -p 127.0.0.1:8787:8787 \
-  -e LANBRIDGE_SAVE_DIR=/data/files \
-  -v lanbridge-data:/data lanbridge
-```
-
-`LANBRIDGE_DATA_DIR` 指定数据目录，`LANBRIDGE_SAVE_DIR` 指定默认接收目录。Docker 镜像使用 `/data` 存储数据。macOS 安装版的默认数据目录在 `~/Library/Application Support/LanBridge/data`。备份时请同时检查实际接收目录。
+`LANBRIDGE_DATA_DIR` 指定数据目录，`LANBRIDGE_SAVE_DIR` 指定默认接收目录。macOS 安装版的默认数据目录在 `~/Library/Application Support/LanBridge/data`。备份时请同时检查实际接收目录。
 
 </details>
 
