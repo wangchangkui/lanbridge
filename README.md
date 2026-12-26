@@ -14,7 +14,7 @@
 
 只在被连接的电脑上安装 LanBridge。**传文件、同步剪贴板和手动远控都不需要配置 AI。**
 
-> **[v1.12.0](https://github.com/wangchangkui/lanbridge/releases/tag/v1.12.0) 新增 AI 定时任务（自动化）与 Codex OAuth 直连**。在 AI 面板「定时」标签用一句话创建 Cron 定时任务（如每 30 分钟查看微信群聊并总结），支持自然语言或手动修改时间与内容、后台常驻自动执行与执行记录回看；同时支持浏览器 OAuth 直连 Codex 和历史指令一键重跑。升级后请刷新手机网页并重启电脑端。
+> **[v1.12.1](https://github.com/wangchangkui/lanbridge/releases/tag/v1.12.1) 工程结构重构与稳定性升级**。在 `v1.12.0`（AI 定时任务、Codex OAuth 直连、DX12 全屏游戏 DXGI 卡死自动重建）基础上完成 `src/` 模块化目录重构并清理冗余配置。升级后请刷新手机网页并重启电脑端。
 
 [安装与连接](#安装与连接) · [手机 AI 操控](#手机-ai-操控) · [常用功能](#常用功能) · [数据与权限](#数据与权限) · [常见问题](#常见问题) · [开发与部署](#开发与部署)
 
@@ -190,7 +190,7 @@ python launcher.py
 
 - 无界面启动使用 `python launcher.py --cli --port 8787`。
 - 运行测试使用 `python -m unittest discover -s tests -v`。网页集成测试使用独立的本地浏览器实例。
-- 构建当前平台安装包，先运行 `python -m pip install -r requirements-build.txt`，再执行 `python scripts/build_release.py --version v1.12.0`。Windows 和 macOS 原生远控组件还需要对应平台的构建工具链。
+- 构建当前平台安装包，先运行 `python -m pip install -r requirements-build.txt`，再执行 `python scripts/build_release.py --version v1.12.1`。Windows 和 macOS 原生远控组件还需要对应平台的构建工具链。
 - 推送 `v*` 标签会触发 [GitHub Actions](./.github/workflows/release.yml) 的多平台构建、测试和发布流程。产物包括五个安装包和 `SHA256SUMS.txt`。
 
 </details>

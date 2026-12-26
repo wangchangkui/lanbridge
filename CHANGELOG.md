@@ -2,6 +2,13 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v1.12.1] - 2026-12-26
+
+### 工程结构重构与维护
+- **模块化目录重构**：将原有平铺根目录的 39 个 Python 模块归类至 `src/{core,desktop,remote,ai}/`，原生引擎移至 `native/`（`rust-rtc/`、`mac_sck.swift`），前端资源移至 `web/`，构建与 Windows 脚本移至 `scripts/`，根目录仅保留入口 `launcher.py` 与项目元数据。
+- **清理冗余配置与测试稳定性**：移除已废弃的 `Dockerfile` 及 README 部署段，修复 macOS `DialogApiTests` 临时目录 SQLite 清理竞争；包含 `v1.12.0` 的全部功能与《三角洲》DXGI 远控卡死自动重建修复。
+- 同步更新 `build_release.py`、GitHub Actions 五大平台发布流程与 `pyproject.toml`，全量 223 项单元测试及打包冒烟验证通过。
+
 ## [v1.12.0] - 2026-12-26
 
 ### AI 定时任务（自然语言自动化）
