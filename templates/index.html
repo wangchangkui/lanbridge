@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>LanBridge · 局域网剪贴板、传文件与 AI 远程桌面</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=43">
+  <link rel="stylesheet" href="/static/css/style.css?v=45">
 </head>
 <body>
   <!-- Top Utility Bar -->
@@ -486,6 +486,10 @@
         <div class="ai-chat-tools">
           <button type="button" id="aiChatTab" aria-controls="aiChat" aria-pressed="true">对话</button>
           <button type="button" id="aiLogTab" aria-controls="aiOperationLog" aria-pressed="false">记录</button>
+          <button type="button" id="aiScheduleTab" aria-controls="aiSchedulesPane" aria-pressed="false">
+            <span>定时</span>
+            <span id="aiScheduleCount" class="ai-sched-tab-badge" hidden>0</span>
+          </button>
           <button type="button" id="aiHistoryBtn" aria-haspopup="dialog" aria-label="历史对话" title="历史对话">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M3 4v5h5M3 9a9 9 0 1 1 0 6M12 7v5l3 2"/>
@@ -512,6 +516,30 @@
           </div>
           <div id="aiMessages" class="ai-messages"></div>
           <div id="aiLiveReply" hidden></div>
+        </section>
+        <section id="aiSchedulesPane" class="ai-schedules-pane" aria-label="AI 定时任务" hidden>
+          <div class="ai-sched-bar">
+            <span id="aiSchedulesMeta" class="ai-sched-bar-meta">用一句话创建 AI 定时任务</span>
+            <button type="button" id="aiScheduleNewBtn" class="ai-sched-new-btn">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+                <line x1="12" y1="5" x2="12" y2="19"/>
+                <line x1="5" y1="12" x2="19" y2="12"/>
+              </svg>
+              <span>新增任务</span>
+            </button>
+          </div>
+          <p id="aiSchedulesError" class="ai-sched-error" role="alert" hidden></p>
+          <div id="aiSchedulesEmpty" class="ai-sched-empty">
+            <div class="ai-sched-empty-copy">
+              <strong>让 AI 按时替你值守电脑</strong>
+              <span>输入自然语言，自动生成标题与 Cron 周期，到点后台执行。</span>
+            </div>
+            <div class="ai-sched-examples">
+              <button type="button" data-schedule-example="帮我每30分钟打开微信看看V2交流群聊了一些什么">每30分钟看微信V2交流群</button>
+              <button type="button" data-schedule-example="每天早上9点打开日历，汇总今天的会议安排">每天9点汇总今日会议</button>
+            </div>
+          </div>
+          <div id="aiSchedulesList" class="ai-sched-list" hidden></div>
         </section>
         <div class="ai-command-row" role="group" aria-label="AI 指令">
           <button id="aiHoldTalkBtn" type="button" class="ai-mic-btn" aria-pressed="false" title="按住说话松手即执行，或轻点开始/结束语音">
@@ -549,6 +577,126 @@
             </svg>
           </button>
         </template>
+        <dialog id="aiScheduleCreateDialog" class="ai-permission-dialog ai-sched-dialog" aria-labelledby="aiScheduleCreateTitle">
+          <header>
+            <strong id="aiScheduleCreateTitle">新增定时任务</strong>
+            <button type="button" id="aiScheduleCreateClose" aria-label="关闭新增定时任务">关闭</button>
+          </header>
+          <p class="ai-sched-dialog-hint">用日常语言说明频率和要做的事，AI 会自动拟定标题并转为 Cron 周期。</p>
+          <form id="aiScheduleCreateForm">
+            <label for="aiScheduleCreateInput" class="sr-only">定时任务自然语言描述</label>
+            <textarea
+              id="aiScheduleCreateInput"
+              class="ai-sched-textarea"
+              rows="4"
+              maxlength="2000"
+              placeholder="例如：帮我每30分钟打开微信看看V2交流群聊了一些什么，并总结重点内容"
+            ></textarea>
+            <div class="ai-sched-chips-row" aria-label="示例指令">
+              <button type="button" data-schedule-example="帮我每30分钟打开微信看看V2交流群聊了一些什么">每30分钟看群聊</button>
+              <button type="button" data-schedule-example="工作日每天18:30检查浏览器邮箱，整理未读重要邮件">工作日18:30查邮件</button>
+              <button type="button" data-schedule-example="每2小时查看一次系统下载目录并告诉我有没有新文件">每2小时看下载目录</button>
+            </div>
+            <p id="aiScheduleCreateError" class="ai-sched-error" role="alert" hidden></p>
+            <footer>
+              <button type="button" id="aiScheduleCreateCancel">取消</button>
+              <button type="submit" id="aiScheduleCreateSubmit" class="is-submit">AI 创建任务</button>
+            </footer>
+          </form>
+        </dialog>
+        <dialog id="aiScheduleEditDialog" class="ai-permission-dialog ai-sched-dialog" aria-labelledby="aiScheduleEditTitle">
+          <header>
+            <strong id="aiScheduleEditTitle">修改定时任务</strong>
+            <button type="button" id="aiScheduleEditClose" aria-label="关闭修改对话框">关闭</button>
+          </header>
+          <div class="ai-sched-mode-tabs" role="tablist" aria-label="修改方式">
+            <button type="button" id="aiScheduleEditTabNl" role="tab" aria-selected="true" aria-controls="aiScheduleEditForm">一句话修改</button>
+            <button type="button" id="aiScheduleEditTabManual" role="tab" aria-selected="false" aria-controls="aiScheduleEditManualForm">手动编辑</button>
+          </div>
+          <div id="aiScheduleEditCurrentBox" class="ai-sched-current-box">
+            <strong id="aiScheduleEditTaskTitle"></strong>
+            <div class="ai-sched-current-meta">
+              <code id="aiScheduleEditCurrent"></code>
+              <span id="aiScheduleEditNext"></span>
+            </div>
+            <p id="aiScheduleEditDesc"></p>
+          </div>
+          <form id="aiScheduleEditForm">
+            <label for="aiScheduleEditInput" class="ai-sched-field-label">告诉 AI 要改时间、改内容，或一起改</label>
+            <textarea
+              id="aiScheduleEditInput"
+              class="ai-sched-textarea"
+              rows="3"
+              maxlength="1000"
+              placeholder="例如：改为每1小时一次；或改成只总结重要通知；或改成每天21:00并补充发送重点"
+            ></textarea>
+            <div class="ai-sched-chips-row" aria-label="快捷修改示例">
+              <button type="button" data-schedule-tweak="帮我调整至1小时查看一次">改为每 1 小时</button>
+              <button type="button" data-schedule-tweak="保留时间不变，改成只总结重要通知和待办事项">只总结重点与待办</button>
+              <button type="button" data-schedule-tweak="改成每天晚上9点执行，并把结果整理成3条要点">改晚 9 点 + 3 条要点</button>
+            </div>
+            <p id="aiScheduleEditError" class="ai-sched-error" role="alert" hidden></p>
+            <footer>
+              <button type="button" id="aiScheduleEditCancel">取消</button>
+              <button type="submit" id="aiScheduleEditSubmit" class="is-submit">AI 更新任务</button>
+            </footer>
+          </form>
+          <form id="aiScheduleEditManualForm" hidden>
+            <label for="aiScheduleManualTitle" class="ai-sched-field-label">任务标题</label>
+            <input
+              id="aiScheduleManualTitle"
+              type="text"
+              class="ai-sched-input"
+              maxlength="40"
+              placeholder="简短概括任务，例如：查看微信 V2 交流群"
+              autocomplete="off"
+            >
+            <label for="aiScheduleManualInstruction" class="ai-sched-field-label">任务内容（交给 AI 执行的指令）</label>
+            <textarea
+              id="aiScheduleManualInstruction"
+              class="ai-sched-textarea"
+              rows="3"
+              maxlength="2000"
+              placeholder="完整描述 AI 到点后要执行的操作与总结要求"
+            ></textarea>
+            <label for="aiScheduleManualCron" class="ai-sched-field-label">Cron 表达式（分 时 日 月 周）</label>
+            <input
+              id="aiScheduleManualCron"
+              type="text"
+              class="ai-sched-input is-mono"
+              maxlength="64"
+              placeholder="例如：*/30 * * * *"
+              autocomplete="off"
+            >
+            <div class="ai-sched-chips-row" aria-label="常用 Cron">
+              <button type="button" data-schedule-cron="*/30 * * * *">每 30 分钟</button>
+              <button type="button" data-schedule-cron="0 * * * *">每小时</button>
+              <button type="button" data-schedule-cron="0 9 * * *">每天 09:00</button>
+              <button type="button" data-schedule-cron="0 9 * * 1-5">工作日 09:00</button>
+            </div>
+            <p id="aiScheduleManualError" class="ai-sched-error" role="alert" hidden></p>
+            <footer>
+              <button type="button" id="aiScheduleManualCancel">取消</button>
+              <button type="submit" id="aiScheduleManualSubmit" class="is-submit">保存修改</button>
+            </footer>
+          </form>
+        </dialog>
+        <dialog id="aiScheduleDeleteDialog" class="ai-permission-dialog ai-sched-dialog" aria-labelledby="aiScheduleDeleteTitle">
+          <strong id="aiScheduleDeleteTitle">删除这个定时任务？</strong>
+          <p id="aiScheduleDeleteText" class="ai-sched-dialog-hint"></p>
+          <footer>
+            <button type="button" id="aiScheduleDeleteCancel" autofocus>取消</button>
+            <button type="button" id="aiScheduleDeleteConfirm" class="is-danger-solid">确认删除</button>
+          </footer>
+        </dialog>
+        <dialog id="aiScheduleRunsDialog" class="ai-permission-dialog ai-sched-dialog" aria-labelledby="aiScheduleRunsTitle">
+          <header>
+            <strong id="aiScheduleRunsTitle">执行记录</strong>
+            <button type="button" id="aiScheduleRunsClose" aria-label="关闭执行记录">关闭</button>
+          </header>
+          <p id="aiScheduleRunsEmpty" class="ai-sched-dialog-hint"></p>
+          <div id="aiScheduleRunsList" class="ai-sched-runs-list"></div>
+        </dialog>
         <dialog id="aiReplayDialog" class="ai-permission-dialog" aria-labelledby="aiReplayTitle" aria-describedby="aiReplayText">
           <strong id="aiReplayTitle">是否重新开始本次任务？</strong>
           <p id="aiReplayText"></p>
@@ -805,8 +953,9 @@
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
   <script src="/static/js/qrcode.js?v=29"></script>
-  <script src="/static/js/app.js?v=31"></script>
+  <script src="/static/js/app.js?v=32"></script>
   <script src="/static/js/remote.js?v=30"></script>
-  <script src="/static/js/ai_control.js?v=46"></script>
+  <script src="/static/js/ai_schedules.js?v=2"></script>
+  <script src="/static/js/ai_control.js?v=47"></script>
 </body>
 </html>

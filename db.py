@@ -88,6 +88,39 @@ class Database:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS ai_scheduled_tasks (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    instruction TEXT NOT NULL,
+                    raw_prompt TEXT NOT NULL DEFAULT '',
+                    cron_expr TEXT NOT NULL,
+                    schedule_text TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    monitor_id INTEGER NOT NULL DEFAULT 0,
+                    next_run_at REAL,
+                    last_run_at REAL,
+                    last_status TEXT NOT NULL DEFAULT 'idle',
+                    last_summary TEXT NOT NULL DEFAULT '',
+                    last_error TEXT NOT NULL DEFAULT '',
+                    run_count INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_ai_sched_next ON ai_scheduled_tasks(enabled, next_run_at);
+
+                CREATE TABLE IF NOT EXISTS ai_schedule_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    schedule_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL DEFAULT '',
+                    trigger TEXT NOT NULL DEFAULT 'cron',
+                    status TEXT NOT NULL DEFAULT 'running',
+                    summary TEXT NOT NULL DEFAULT '',
+                    error TEXT NOT NULL DEFAULT '',
+                    started_at REAL NOT NULL,
+                    finished_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS idx_ai_sched_runs ON ai_schedule_runs(schedule_id, started_at DESC);
                 """
             )
             # Safe schema migration: add file_path column to shared_files if missing
@@ -580,3 +613,173 @@ class Database:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM upload_sessions WHERE upload_id = ?", (upload_id,))
             conn.commit()
+
+    # ---------------- AI Scheduled Tasks ----------------
+
+    def _row_to_schedule(self, row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["enabled"] = bool(d.get("enabled"))
+        return d
+
+    def create_ai_schedule(
+        self,
+        schedule_id: str,
+        title: str,
+        instruction: str,
+        raw_prompt: str,
+        cron_expr: str,
+        schedule_text: str,
+        next_run_at: Optional[float],
+        enabled: bool = True,
+        monitor_id: int = 0,
+    ) -> Dict[str, Any]:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO ai_scheduled_tasks
+                (id, title, instruction, raw_prompt, cron_expr, schedule_text, enabled, monitor_id,
+                 next_run_at, last_status, last_summary, last_error, run_count, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', '', '', 0, ?, ?)
+                """,
+                (
+                    schedule_id,
+                    title,
+                    instruction,
+                    raw_prompt,
+                    cron_expr,
+                    schedule_text,
+                    1 if enabled else 0,
+                    int(monitor_id),
+                    next_run_at,
+                    now,
+                    now,
+                ),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM ai_scheduled_tasks WHERE id = ?", (schedule_id,)).fetchone()
+            return self._row_to_schedule(row)
+
+    def list_ai_schedules(self) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM ai_scheduled_tasks
+                ORDER BY enabled DESC,
+                         CASE WHEN next_run_at IS NULL THEN 1 ELSE 0 END ASC,
+                         next_run_at ASC,
+                         created_at DESC
+                """
+            ).fetchall()
+            return [self._row_to_schedule(r) for r in rows]
+
+    def get_ai_schedule(self, schedule_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM ai_scheduled_tasks WHERE id = ?", (schedule_id,)
+            ).fetchone()
+            return self._row_to_schedule(row) if row else None
+
+    def update_ai_schedule(self, schedule_id: str, **fields) -> Optional[Dict[str, Any]]:
+        allowed = {
+            "title", "instruction", "raw_prompt", "cron_expr", "schedule_text",
+            "enabled", "monitor_id", "next_run_at", "last_run_at",
+            "last_status", "last_summary", "last_error", "run_count",
+        }
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        if not updates:
+            return self.get_ai_schedule(schedule_id)
+        if "enabled" in updates:
+            updates["enabled"] = 1 if updates["enabled"] else 0
+        updates["updated_at"] = time.time()
+        cols = ", ".join(f"{k} = ?" for k in updates)
+        vals = list(updates.values()) + [schedule_id]
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(f"UPDATE ai_scheduled_tasks SET {cols} WHERE id = ?", vals)
+            if cur.rowcount == 0:
+                return None
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM ai_scheduled_tasks WHERE id = ?", (schedule_id,)
+            ).fetchone()
+            return self._row_to_schedule(row) if row else None
+
+    def delete_ai_schedule(self, schedule_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM ai_schedule_runs WHERE schedule_id = ?", (schedule_id,))
+            cur = conn.execute("DELETE FROM ai_scheduled_tasks WHERE id = ?", (schedule_id,))
+            conn.commit()
+            return cur.rowcount > 0
+
+    def add_ai_schedule_run(
+        self,
+        schedule_id: str,
+        task_id: str,
+        trigger: str,
+        status: str,
+        summary: str = "",
+        error: str = "",
+        started_at: Optional[float] = None,
+        finished_at: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        st = started_at if started_at is not None else time.time()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO ai_schedule_runs
+                (schedule_id, task_id, trigger, status, summary, error, started_at, finished_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (schedule_id, task_id, trigger, status, summary, error, st, finished_at),
+            )
+            run_id = cur.lastrowid
+            # Retain latest 20 records per schedule to keep DB compact.
+            conn.execute(
+                """
+                DELETE FROM ai_schedule_runs
+                WHERE schedule_id = ?
+                  AND id NOT IN (
+                      SELECT id FROM ai_schedule_runs
+                      WHERE schedule_id = ?
+                      ORDER BY started_at DESC, id DESC
+                      LIMIT 20
+                  )
+                """,
+                (schedule_id, schedule_id),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM ai_schedule_runs WHERE id = ?", (run_id,)).fetchone()
+            return dict(row)
+
+    def update_ai_schedule_run(
+        self,
+        run_id: int,
+        status: str,
+        summary: str = "",
+        error: str = "",
+        finished_at: Optional[float] = None,
+    ) -> None:
+        fin = finished_at if finished_at is not None else time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE ai_schedule_runs
+                SET status = ?, summary = ?, error = ?, finished_at = ?
+                WHERE id = ?
+                """,
+                (status, summary, error, fin, int(run_id)),
+            )
+            conn.commit()
+
+    def list_ai_schedule_runs(self, schedule_id: str, limit: int = 10) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM ai_schedule_runs
+                WHERE schedule_id = ?
+                ORDER BY started_at DESC, id DESC
+                LIMIT ?
+                """,
+                (schedule_id, max(1, min(int(limit), 50))),
+            ).fetchall()
+            return [dict(r) for r in rows]

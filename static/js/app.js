@@ -1436,6 +1436,11 @@
       window.LanBridgeAI?.refreshTask();
     });
 
+    es.addEventListener("ai_schedules_updated", () => {
+      sseState.lastActivityAt = Date.now();
+      window.LanBridgeSchedules?.onUpdated();
+    });
+
     es.addEventListener("ai_config_updated", (e) => {
       sseState.lastActivityAt = Date.now();
       try {

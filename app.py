@@ -28,6 +28,7 @@ from PIL import Image
 from werkzeug.serving import WSGIRequestHandler, make_server
 
 from ai_agent import ComputerUseAgentManager
+from ai_scheduler import AiTaskScheduler
 from agent_dialog import control_word
 from clipboard_watcher import create_clipboard_watcher
 from db import Database
@@ -102,7 +103,7 @@ def detect_client_label(user_agent: str) -> str:
     return "浏览器"
 
 
-def create_app(port: int = 8787, start_watcher: bool = True):
+def create_app(port: int = 8787, start_watcher: bool = True, start_scheduler: bool = True):
     app = Flask(
         __name__,
         template_folder=os.path.join(RESOURCE_DIR, "templates"),
@@ -125,6 +126,9 @@ def create_app(port: int = 8787, start_watcher: bool = True):
 
     remote_mgr = RemoteDesktopManager(db=db, write_clipboard_fn=watcher.write_text)
     ai_mgr = ComputerUseAgentManager(db=db, remote_mgr=remote_mgr, bus=bus)
+    ai_scheduler = AiTaskScheduler(db=db, ai_mgr=ai_mgr, bus=bus)
+    if start_scheduler:
+        ai_scheduler.start()
 
     app.extensions["db"] = db
     app.extensions["bus"] = bus
@@ -132,6 +136,7 @@ def create_app(port: int = 8787, start_watcher: bool = True):
     app.extensions["watcher"] = watcher
     app.extensions["remote_mgr"] = remote_mgr
     app.extensions["ai_mgr"] = ai_mgr
+    app.extensions["ai_scheduler"] = ai_scheduler
 
     @app.after_request
     def add_no_cache_headers(resp):
@@ -479,6 +484,109 @@ def create_app(port: int = 8787, start_watcher: bool = True):
         except RuntimeError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 409
         return jsonify({"ok": True, "task": snap})
+
+    # ---------------- AI Scheduled Automation Tasks APIs ----------------
+
+    @app.route("/api/ai/schedules", methods=["GET"])
+    def api_ai_schedules_list():
+        if not _verify_ai_access():
+            return jsonify({"ok": False, "error": "未授权"}), 403
+        return jsonify({"ok": True, "schedules": ai_scheduler.list_tasks()})
+
+    @app.route("/api/ai/schedules/from-nl", methods=["POST"])
+    def api_ai_schedules_create_nl():
+        if not _verify_ai_access():
+            return jsonify({"ok": False, "error": "未授权"}), 403
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"ok": False, "error": "请求参数无效"}), 400
+        prompt = str(data.get("prompt") or "").strip()
+        monitor_id = int(data.get("monitor_id") or 0) if str(data.get("monitor_id") or "0").isdigit() else 0
+        try:
+            item = ai_scheduler.create_from_nl(prompt, monitor_id=monitor_id)
+            return jsonify({"ok": True, "schedule": item}), 201
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except Exception as exc:
+            return jsonify({"ok": False, "error": f"AI 解析定时任务失败：{exc}"}), 502
+
+    @app.route("/api/ai/schedules/<schedule_id>/modify-nl", methods=["POST"])
+    def api_ai_schedules_modify_nl(schedule_id: str):
+        if not _verify_ai_access():
+            return jsonify({"ok": False, "error": "未授权"}), 403
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"ok": False, "error": "请求参数无效"}), 400
+        instruction = str(data.get("instruction") or "").strip()
+        try:
+            item, summary = ai_scheduler.modify_from_nl(schedule_id, instruction)
+            return jsonify({"ok": True, "schedule": item, "change_summary": summary})
+        except KeyError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 404
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except Exception as exc:
+            return jsonify({"ok": False, "error": f"AI 修改定时任务失败：{exc}"}), 502
+
+    @app.route("/api/ai/schedules/<schedule_id>/toggle", methods=["POST"])
+    def api_ai_schedules_toggle(schedule_id: str):
+        if not _verify_ai_access():
+            return jsonify({"ok": False, "error": "未授权"}), 403
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or type(data.get("enabled")) is not bool:
+            return jsonify({"ok": False, "error": "缺少 enabled 布尔参数"}), 400
+        try:
+            item = ai_scheduler.set_enabled(schedule_id, data["enabled"])
+            return jsonify({"ok": True, "schedule": item})
+        except KeyError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 404
+
+    @app.route("/api/ai/schedules/<schedule_id>/run-now", methods=["POST"])
+    def api_ai_schedules_run_now(schedule_id: str):
+        if not _verify_ai_access() or not db.get_settings().get("remote_control_enabled", True):
+            return jsonify({"ok": False, "error": "未授权或远程控制已关闭"}), 403
+        try:
+            item = ai_scheduler.run_now(schedule_id)
+            return jsonify({"ok": True, "schedule": item})
+        except KeyError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 404
+        except RuntimeError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 409
+
+    @app.route("/api/ai/schedules/<schedule_id>/runs", methods=["GET"])
+    def api_ai_schedules_runs(schedule_id: str):
+        if not _verify_ai_access():
+            return jsonify({"ok": False, "error": "未授权"}), 403
+        limit = request.args.get("limit", 10, type=int)
+        return jsonify({"ok": True, "runs": ai_scheduler.get_runs(schedule_id, limit=limit)})
+
+    @app.route("/api/ai/schedules/<schedule_id>", methods=["PUT"])
+    def api_ai_schedules_update_manual(schedule_id: str):
+        if not _verify_ai_access():
+            return jsonify({"ok": False, "error": "未授权"}), 403
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"ok": False, "error": "请求参数无效"}), 400
+        try:
+            item = ai_scheduler.update_manual(
+                schedule_id,
+                title=str(data.get("title") or ""),
+                instruction=str(data.get("instruction") or ""),
+                cron_expr=str(data.get("cron_expr") or ""),
+            )
+            return jsonify({"ok": True, "schedule": item})
+        except KeyError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 404
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+
+    @app.route("/api/ai/schedules/<schedule_id>", methods=["DELETE"])
+    def api_ai_schedules_delete(schedule_id: str):
+        if not _verify_ai_access():
+            return jsonify({"ok": False, "error": "未授权"}), 403
+        if not ai_scheduler.delete_task(schedule_id):
+            return jsonify({"ok": False, "error": "定时任务不存在"}), 404
+        return jsonify({"ok": True})
 
     @app.route("/api/ai/transcribe", methods=["POST"])
     def api_ai_transcribe():

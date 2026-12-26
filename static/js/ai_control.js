@@ -167,6 +167,7 @@
     if (!isAi) frameViewer.close();
     if (!isAi && dom.aiModelDialog?.open) dom.aiModelDialog.close();
     if (!isAi && qs("aiToolsDialog").open) qs("aiToolsDialog").close();
+    if (!isAi) window.LanBridgeSchedules?.closeDialogs();
     if (!isAi) closeReplay();
 
     if (persist) {
@@ -198,7 +199,10 @@
       const list = dom.aiOperationLogList;
       if (list) list.scrollTop = list.scrollHeight;
       if (dom.aiModelLogList) dom.aiModelLogList.scrollTop = dom.aiModelLogList.scrollHeight;
-      if (window.LanBridgeRemote?.isConnected()) onRemoteConnected();
+      if (window.LanBridgeRemote?.isConnected()) {
+        onRemoteConnected();
+        window.LanBridgeSchedules?.onRemoteConnected();
+      }
       if (window.LanBridgeRemote && typeof window.LanBridgeRemote.closeManualDrawers === "function") {
         window.LanBridgeRemote.closeManualDrawers();
       }
@@ -1202,12 +1206,17 @@
     }
   }
 
-  function chatPanel(log) {
-    qs("aiChatTab").setAttribute("aria-pressed", String(!log));
-    qs("aiLogTab").setAttribute("aria-pressed", String(log));
-    dom.aiOperationLog.hidden = !log;
-    qs("aiFramesOpen").hidden = !log || !Object.keys(aiState.task?.frames || {}).length;
-    qs("aiChat").hidden = log;
+  function chatPanel(mode) {
+    const view = mode === true || mode === "log" ? "log" : mode === "schedule" ? "schedule" : "chat";
+    qs("aiChatTab").setAttribute("aria-pressed", String(view === "chat"));
+    qs("aiLogTab").setAttribute("aria-pressed", String(view === "log"));
+    qs("aiChat").hidden = view !== "chat";
+    dom.aiOperationLog.hidden = view !== "log";
+    qs("aiFramesOpen").hidden = view !== "log" || !Object.keys(aiState.task?.frames || {}).length;
+    if (dom.remoteAiDrawer) {
+      dom.remoteAiDrawer.classList.toggle("is-schedules-open", view === "schedule");
+    }
+    window.LanBridgeSchedules?.setVisible(view === "schedule");
     window.LanBridgeRemote?.fitLayout?.();
   }
 
@@ -1349,8 +1358,10 @@
 
   function bindChat() {
     const dialog = qs("aiToolsDialog");
-    qs("aiChatTab").onclick = () => chatPanel(false);
-    qs("aiLogTab").onclick = () => chatPanel(true);
+    qs("aiChatTab").onclick = () => chatPanel("chat");
+    qs("aiLogTab").onclick = () => chatPanel("log");
+    const schedTab = qs("aiScheduleTab");
+    if (schedTab) schedTab.onclick = () => chatPanel("schedule");
     qs("aiHistoryBtn").onclick = () => openTools("History", "历史对话");
     dialog.addEventListener("close", () => qs("aiHistoryList").replaceChildren());
     qs("aiReplayCancel").onclick = closeReplay;
@@ -1709,6 +1720,7 @@
       closeReplay();
       if (qs("aiToolsDialog").open) qs("aiToolsDialog").close();
       if (dom.aiPermissionDialog.open) dom.aiPermissionDialog.close();
+      window.LanBridgeSchedules?.closeDialogs();
       onTaskEvent({ state: "idle", task_id: "" });
     },
     onConfigEvent: () => { if (window.LanBridgeRemote?.isConnected()) onRemoteConnected(); },
