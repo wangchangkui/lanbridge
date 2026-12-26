@@ -149,6 +149,8 @@ mod win_dxgi {
         dupl: IDXGIOutputDuplication,
         last_nv12: Vec<u8>,
         has_frame: bool,
+        dupl_lost_streak: u32,
+        dupl_needs_frame: bool,
     }
 
     unsafe fn build_vp_pipeline(
@@ -339,6 +341,8 @@ mod win_dxgi {
                     dupl,
                     last_nv12: vec![0u8; nv12_len],
                     has_frame: false,
+                    dupl_lost_streak: 0,
+                    dupl_needs_frame: false,
                 })
             }
         }
@@ -552,7 +556,7 @@ mod win_dxgi {
                 out_buf.resize(expected_len, 0);
             }
 
-            let poll_ms = if self.has_frame { 0 } else { timeout_ms };
+            let poll_ms = if self.has_frame && !self.dupl_needs_frame { 0 } else { timeout_ms };
 
             unsafe {
                 let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -561,6 +565,8 @@ mod win_dxgi {
 
                 match acq {
                     Ok(()) => {
+                        self.dupl_lost_streak = 0;
+                        self.dupl_needs_frame = false;
                         let res = resource.ok_or("AcquireNextFrame returned None resource")?;
                         let copy_res = res
                             .cast::<ID3D11Texture2D>()
@@ -577,16 +583,32 @@ mod win_dxgi {
                     }
                     Err(err) => {
                         if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                            if self.dupl_needs_frame {
+                                // Still transitioning or desktop motionless right after reopen.
+                                self.dupl_needs_frame = false;
+                                let _ = self.seed_initial_frame_via_gdi();
+                            }
                             if !self.has_frame && !self.seed_initial_frame_via_gdi() {
                                 return Ok(false);
                             }
                         } else if err.code() == DXGI_ERROR_ACCESS_LOST
                             || err.code() == DXGI_ERROR_INVALID_CALL
                         {
-                            let _ = self.reopen_duplication();
-                            if !self.has_frame && !self.seed_initial_frame_via_gdi() {
-                                return Ok(false);
+                            self.dupl_lost_streak += 1;
+                            if self.dupl_lost_streak > 3 {
+                                return Err(format!(
+                                    "Persistent DXGI access lost ({}) after {} attempts",
+                                    err.code().0,
+                                    self.dupl_lost_streak
+                                ));
                             }
+                            // Propagate reopen errors so lib.rs performs a full D3D11 + DXGI + encoder rebuild
+                            // instead of serving a frozen last_nv12 frame forever with only the cursor moving.
+                            if let Err(re_err) = self.reopen_duplication() {
+                                return Err(format!("DXGI duplication reopen failed: {re_err}"));
+                            }
+                            self.dupl_needs_frame = true;
+                            return Ok(false);
                         } else {
                             return Err(format!("AcquireNextFrame error: {err}"));
                         }

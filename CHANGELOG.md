@@ -12,6 +12,7 @@ All notable changes to **LanBridge** will be documented in this file.
 ### AI 操控与登录体验升级
 - **直连 Codex 浏览器 OAuth 登录（`chatgpt_auth.py`）**：支持个人与 Team 工作区直接通过浏览器授权登录并自动刷新 Token，无需安装或打包 Codex CLI。
 - **历史指令确认重跑与精简指令栏**：支持从对话历史确认并重新执行指令，将操作权限切换按钮移至发送前，界面更清爽。
+- **修复全屏游戏切换导致的远控画面卡死（`rust-rtc`）**：启动 DX12/全屏游戏（如《三角洲行动》）触发 `DXGI_ERROR_ACCESS_LOST` 时，不再吞掉重建错误并停留在旧帧；支持失败或连续失效自动完整重建 D3D11/DXGI 抓屏与编码管线，并检测同一显示器的分辨率与刷新率变化。
 
 ## [v1.11.3] - 2026-12-23
 

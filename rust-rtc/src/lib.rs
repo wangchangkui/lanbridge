@@ -254,7 +254,12 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
                     tier.target_params(mon.w, mon.h, mon.hz, client_cap);
 
                 let reconfig = ctx.reconfig_needed.swap(false, Ordering::AcqRel);
-                let mon_changed = capturer.as_ref().map_or(true, |c| c.mon.id != mon.id);
+                let mon_changed = capturer.as_ref().map_or(true, |c| {
+                    c.mon.id != mon.id
+                        || c.mon.w != mon.w
+                        || c.mon.h != mon.h
+                        || c.mon.hz != mon.hz
+                });
                 let size_changed = capturer
                     .as_ref()
                     .map_or(true, |c| c.out_w != out_w || c.out_h != out_h);
@@ -341,10 +346,16 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
                         }
                     }
                     Ok(false) => {}
-                    Err(_) => {
+                    Err(e) => {
+                        eprintln!("[lanbridge-rtc] capture error, rebuilding DXGI pipeline: {e}");
+                        let fresh = enumerate_monitors();
+                        if !fresh.is_empty() {
+                            *ctx.monitors.write().unwrap() = fresh;
+                        }
+                        last_mon_scan = Instant::now();
                         capturer = None;
                         encoder = None;
-                        std::thread::sleep(Duration::from_millis(40));
+                        std::thread::sleep(Duration::from_millis(60));
                         next_deadline = Instant::now();
                         continue;
                     }
