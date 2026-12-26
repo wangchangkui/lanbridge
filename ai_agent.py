@@ -39,6 +39,7 @@ from desktop_context import app_key, focus_window, foreground_matches, observe_d
 from windows_apps import destination_visible, parse_launch, resolve_app
 from model_trace import model_entry
 from lean_agent import LeanAgent
+import chatgpt_auth
 
 from net_utils import get_lan_addresses
 from remote_control import (
@@ -107,6 +108,15 @@ VISION_PRESETS: List[Dict[str, Any]] = [
         "model": "gpt-4o",
         "coord_mode": "pixel",
         "note": "支持 OpenAI 官方账号及任意 OpenAI 兼容网关",
+    },
+    {
+        "preset_id": "openai_codex",
+        "name": "Codex OAuth（ChatGPT 订阅）",
+        "protocol": "openai_codex",
+        "base_url": chatgpt_auth.PROVIDER,
+        "model": "",
+        "coord_mode": "pixel",
+        "note": "在浏览器登录 Codex，选择个人或 Team / Business 工作区，无需填写 API Key",
     },
     {
         "preset_id": "volc_uitars",
@@ -391,7 +401,11 @@ def _auto_profile_label(model: str, base_url: str, protocol: str) -> str:
         return m[:28]
     if _is_local_or_lan_url(base_url):
         return "本地模型"
-    return "Anthropic" if protocol == "anthropic" else "OpenAI"
+    if protocol == "anthropic":
+        return "Anthropic"
+    if protocol == "openai_codex":
+        return "ChatGPT 订阅"
+    return "OpenAI"
 
 
 def _transcribe_wav_windows_native(wav_bytes: bytes) -> str:
@@ -922,6 +936,9 @@ class ComputerUseAgentManager:
             profiles = loaded.get("profiles")
             if not isinstance(profiles, list) or not profiles:
                 loaded["profiles"] = default_cfg["profiles"]
+            for profile in loaded["profiles"]:
+                if profile.get("protocol") == "openai_codex":
+                    profile.update(api_key="", base_url=chatgpt_auth.PROVIDER)
             if not loaded.get("active_profile_id"):
                 loaded["active_profile_id"] = loaded["profiles"][0]["id"]
             agent = default_cfg["agent"].copy()
@@ -950,7 +967,8 @@ class ComputerUseAgentManager:
         safe_profiles = []
         for p in cfg.get("profiles") or []:
             raw_key = str(p.get("api_key") or "")
-            proto = "anthropic" if str(p.get("protocol") or "").lower() == "anthropic" else "openai_chat"
+            raw_proto = str(p.get("protocol") or "").lower()
+            proto = raw_proto if raw_proto in ("anthropic", "openai_codex") else "openai_chat"
             model_id = str(p.get("model") or "")
             base_u = str(p.get("base_url") or "")
             label = _auto_profile_label(model_id, base_u, proto)
@@ -964,6 +982,7 @@ class ComputerUseAgentManager:
                     "coord_mode": str(p.get("coord_mode") or "auto"),
                     "api_key_masked": _mask_secret(raw_key),
                     "has_key": bool(raw_key.strip()),
+                    **({"codex_account": p.get("codex_account", "")} if proto == "openai_codex" else {}),
                 }
             )
         return {
@@ -995,8 +1014,10 @@ class ComputerUseAgentManager:
                         final_key = str(submitted_key or "").strip()
 
                     raw_proto = str(item.get("protocol") or "openai_chat").strip().lower()
-                    proto = "anthropic" if raw_proto == "anthropic" else "openai_chat"
+                    proto = raw_proto if raw_proto in ("anthropic", "openai_codex") else "openai_chat"
                     base_u = str(item.get("base_url") or "").strip().rstrip("/")
+                    if proto == "openai_codex":
+                        base_u, final_key = chatgpt_auth.PROVIDER, ""
                     model_id = str(item.get("model") or "").strip()[:120]
 
                     # Auto-detect single loaded model on local OpenAI-compatible servers (e.g. Strata / vLLM)
@@ -1017,6 +1038,9 @@ class ComputerUseAgentManager:
                     label = _auto_profile_label(model_id, base_u, proto)
 
                     stored = next((p for p in existing["profiles"] if p.get("id") == pid), {})
+                    account = str(item.get("codex_account", stored.get("codex_account", "")) or "")
+                    if proto == "openai_codex" and account and not re.fullmatch("[0-9a-f]{32}", account):
+                        raise ValueError("无效的 ChatGPT 账号")
                     coord_mode = str(item.get("coord_mode", stored.get("coord_mode")) or "auto").strip().lower()
                     if coord_mode not in ("auto", "pixel", "norm_1000", "norm_1"):
                         raise ValueError("不支持的坐标单位")
@@ -1027,6 +1051,7 @@ class ComputerUseAgentManager:
                             "protocol": proto,
                             "base_url": base_u,
                             "api_key": final_key,
+                            **({"codex_account": account} if proto == "openai_codex" else {}),
                             "model": model_id,
                             "coord_mode": coord_mode,
                         }
@@ -1052,7 +1077,7 @@ class ComputerUseAgentManager:
             old_primary = self.get_active_profile()
             self._save_raw_config(existing)
             primary = self.get_active_profile()
-            if any(old_primary.get(k) != primary.get(k) for k in ("id", "base_url", "model")):
+            if any(old_primary.get(k) != primary.get(k) for k in ("id", "protocol", "base_url", "model", "codex_account")):
                 self._chats.clear()
                 self._frames.clear()
             self._task_state["updated_at"] = time.time()
@@ -1072,6 +1097,8 @@ class ComputerUseAgentManager:
         merged.update(partial_profile)
         merged["api_key"] = final_key
         merged["base_url"] = str(merged.get("base_url") or "").strip().rstrip("/")
+        if merged.get("protocol") == "openai_codex":
+            merged.update(api_key="", base_url=chatgpt_auth.PROVIDER)
         return merged
 
     # ---------------- Model Discovery & Connectivity Test ----------------
@@ -1083,6 +1110,9 @@ class ComputerUseAgentManager:
         api_key = prof["api_key"]
         if not base_url:
             raise ValueError("请先填写接口地址 (Base URL)")
+
+        if proto == "openai_codex":
+            return list(chatgpt_auth.models(prof.get("codex_account")))
 
         if proto == "gemini":
             url = f"{base_url}/models?key={urllib.parse.quote(api_key)}"
@@ -1170,6 +1200,9 @@ class ComputerUseAgentManager:
             raw = _open_http_request(req, timeout=15.0)
             resp = json.loads(raw.decode("utf-8"))
             reply = ((resp.get("content") or [{}])[0]).get("text", "")
+        elif proto == "openai_codex":
+            probe = {"model": model, "codex_account": prof.get("codex_account"), "_read_timeout": 45}
+            reply = chatgpt_auth.request(probe, "Reply with exactly OK.", "Test connection")
         else:
             url = f"{base_url}/chat/completions"
             headers = {"Content-Type": "application/json", "User-Agent": "LanBridge-Agent/2.0"}
@@ -1229,7 +1262,7 @@ class ComputerUseAgentManager:
             proto = str(prof.get("protocol") or "openai_chat").lower()
             base_url = str(prof.get("base_url") or "").strip().rstrip("/")
             api_key = str(prof.get("api_key") or "").strip()
-            if proto == "anthropic" or not base_url:
+            if proto in ("anthropic", "openai_codex") or not base_url:
                 continue
             # Local Ollama / vLLM usually doesn't expose /audio/transcriptions unless it's a Whisper gateway
             if _is_local_or_lan_url(base_url) and ":11434" in base_url:
@@ -1384,7 +1417,7 @@ class ComputerUseAgentManager:
     def _review_profile(cfg):
         return next((p for p in cfg["profiles"] if p.get("id") == cfg.get("review_profile_id")
                      and p.get("id") != cfg.get("active_profile_id") and p.get("model") and p.get("base_url")
-                     and (p.get("api_key") or _is_local_or_lan_url(p["base_url"]))), None)
+                     and (p.get("api_key") or p.get("protocol") == "openai_codex" or _is_local_or_lan_url(p["base_url"]))), None)
 
     @staticmethod
     def _decision_profile(cfg):
@@ -1395,7 +1428,7 @@ class ComputerUseAgentManager:
             selected = cfg.get("active_profile_id")
         return next((p for p in cfg["profiles"] if p.get("id") == selected
                      and p.get("protocol") != "ui_tars" and p.get("model") and p.get("base_url")
-                     and (p.get("api_key") or _is_local_or_lan_url(p["base_url"]))), None)
+                     and (p.get("api_key") or p.get("protocol") == "openai_codex" or _is_local_or_lan_url(p["base_url"]))), None)
 
     def get_capabilities(self) -> Dict[str, Any]:
         """Report semantic computer-use backends detected on this host."""
@@ -1701,14 +1734,19 @@ class ComputerUseAgentManager:
                 raise ValueError("没有对应的运行中任务")
             quick = instant(clean_inst, chat.scroll)
         local_launch = None
+        is_codex = str(prof.get("protocol") or "").lower() == "openai_codex"
         if not quick and sys.platform == "win32" and (not base_url or not model or
-                (not api_key and not _is_local_or_lan_url(base_url))):
+                (not api_key and not is_codex and not _is_local_or_lan_url(base_url))):
             request = parse_launch(clean_inst)
             if request and not request.destination:
                 local_launch = resolve_app(request.app)
+        if not quick and not local_launch and is_codex:
+            account = chatgpt_auth.accounts().get(prof.get("codex_account"))
+            if not account:
+                raise ValueError(chatgpt_auth.LOGIN_REQUIRED)
         if not quick and not local_launch and (not base_url or not model):
             raise ValueError("请先在电脑端 LanBridge「设置 → AI 远程操控模型」中填写 Base URL 与模型名称")
-        if not quick and not local_launch and not _is_local_or_lan_url(base_url) and not api_key:
+        if not quick and not local_launch and not _is_local_or_lan_url(base_url) and not api_key and not is_codex:
             raise ValueError(f"模型「{prof.get('name')}」尚未填写 API Key，请在电脑端 LanBridge「设置 → AI 远程操控模型」中配置")
 
         max_steps = _configured_step_limit(cfg.get("agent") or {})
@@ -1804,6 +1842,8 @@ class ComputerUseAgentManager:
         base_url = str(prof.get("base_url") or "").strip().rstrip("/")
         api_key = str(prof.get("api_key") or "").strip()
         model = str(prof.get("model") or "").strip()
+        if proto == "openai_codex":
+            return chatgpt_auth.request(prof, sys_prompt, user_prompt, jpeg_bytes)
         b64_img = base64.b64encode(jpeg_bytes).decode("ascii")
 
         if proto == "gemini":
@@ -1967,7 +2007,8 @@ class ComputerUseAgentManager:
         def fetch():
             try:
                 if not cancel.is_set():
-                    result.append(self._call_vision_model(prof, system, prompt, jpeg))
+                    request_profile = dict(prof, _cancel=cancel) if prof.get("protocol") == "openai_codex" else prof
+                    result.append(self._call_vision_model(request_profile, system, prompt, jpeg))
             except Exception as exc:
                 result.append(exc)
             finally:

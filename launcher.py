@@ -126,6 +126,7 @@ from flask import jsonify
 from PIL import Image, ImageDraw, ImageTk
 from werkzeug.serving import make_server
 
+import chatgpt_auth
 from ai_agent import MASK_SENTINEL, _is_local_or_lan_url
 from app import (
     create_app,
@@ -2767,7 +2768,12 @@ class LanBridgeLauncherApp:
                     m_name = str(ap.get("model") or "").strip()
                     b_url = str(ap.get("base_url") or "").strip()
                     has_k = bool(str(ap.get("api_key") or "").strip())
-                    ready = bool(b_url and m_name and (_is_local_or_lan_url(b_url) or has_k))
+                    subscription = ap.get("protocol") == "openai_codex"
+                    if subscription:
+                        info = chatgpt_auth.accounts().get(ap.get("codex_account"), {})
+                        ready = bool(m_name and info)
+                    else:
+                        ready = bool(b_url and m_name and (has_k or _is_local_or_lan_url(b_url)))
                     short_m = m_name.split("/")[-1]
                     if short_m.lower().startswith("atomicchat-"):
                         short_m = short_m[11:]
@@ -2779,7 +2785,7 @@ class LanBridgeLauncherApp:
                         )
                     else:
                         self.https_ai_badge.configure(
-                            text=f" 待填密钥 ({short_m or '未配置'}) ", bg="#FEF3C7", fg="#B45309"
+                            text=" 待登录 Codex " if subscription else f" 待填密钥 ({short_m or '未配置'}) ", bg="#FEF3C7", fg="#B45309"
                         )
                     badge_set = True
                 except Exception:
@@ -2876,10 +2882,11 @@ class LanBridgeLauncherApp:
                 {
                     "id": str(p.get("id") or f"prof_{uuid.uuid4().hex[:8]}"),
                     "name": str(p.get("name") or ""),
-                    "protocol": "anthropic" if p.get("protocol") == "anthropic" else "openai_chat",
+                    "protocol": p.get("protocol") if p.get("protocol") in ("anthropic", "openai_codex") else "openai_chat",
                     "base_url": str(p.get("base_url") or ""),
                     "model": str(p.get("model") or ""),
                     "coord_mode": p.get("coord_mode", "auto"),
+                    "codex_account": p.get("codex_account", ""),
                     "has_key": bool(p.get("has_key")),
                     "api_key_masked": str(p.get("api_key_masked") or ""),
                     "dirty_key": "",
@@ -2967,7 +2974,11 @@ class LanBridgeLauncherApp:
                 if m.lower().startswith("atomicchat-"):
                     m = m[11:]
                 return (m[:16] + "…") if len(m) > 17 else m
-            return "Anthropic" if prof.get("protocol") == "anthropic" else "OpenAI"
+            if prof.get("protocol") == "anthropic":
+                return "Anthropic"
+            if prof.get("protocol") == "openai_codex":
+                return "ChatGPT 订阅"
+            return "OpenAI"
 
         def _cur_prof() -> Optional[dict]:
             return next((p for p in editing_profiles if p["id"] == state["selected_id"]), None)
@@ -2982,8 +2993,13 @@ class LanBridgeLauncherApp:
             cur["coord_mode"] = coord_var.get()
             cur["name"] = _short_tab_title(cur)
             typed_k = api_key_var.get().strip()
-            if typed_k:
+            if typed_k and cur["protocol"] != "openai_codex":
                 cur["dirty_key"] = typed_k
+
+        def _profile_key(profile):
+            if profile["protocol"] == "openai_codex":
+                return ""
+            return profile["dirty_key"] or (MASK_SENTINEL if profile["has_key"] else "")
 
         def _build_candidate_payload() -> Optional[dict]:
             _flush_form_to_profile()
@@ -2996,7 +3012,8 @@ class LanBridgeLauncherApp:
                 "protocol": cur["protocol"],
                 "base_url": cur["base_url"],
                 "model": cur["model"],
-                "api_key": cur["dirty_key"] if cur["dirty_key"] else (MASK_SENTINEL if cur["has_key"] else ""),
+                "api_key": _profile_key(cur),
+                "codex_account": cur.get("codex_account", ""),
             }
 
         # Main Form Card
@@ -3023,32 +3040,54 @@ class LanBridgeLauncherApp:
         proto_row = tk.Frame(card, bg="#FFFFFF")
         proto_row.pack(fill="x", pady=(0, 11))
 
-        def _set_protocol(p_val: str):
+        def _fit_form():
+            win.update_idletasks()
+            width = max(476 if self._is_mac else 456, win.winfo_reqwidth())
+            win.geometry(f"{width}x{win.winfo_reqheight()}")
+
+        def _set_protocol(p_val: str, *, binding=False):
+            cur = _cur_prof()
+            if not binding and (state["busy"] or proto_var.get() == p_val):
+                return
+            if not binding:
+                _flush_form_to_profile()
+                if p_val == "openai_codex":
+                    cur["prior"] = (base_url_var.get(), model_var.get())
+                    model_var.set(cur.get("chatgpt_model", ""))
+                elif proto_var.get() == "openai_codex":
+                    cur["chatgpt_model"] = model_var.get()
+                    previous_url, previous_model = cur.get("prior", ("https://api.openai.com/v1", ""))
+                    base_url_var.set(previous_url)
+                    model_var.set(previous_model)
             proto_var.set(p_val)
-            is_anth = p_val == "anthropic"
-            btn_openai.configure(
-                bg="#2563EB" if not is_anth else "#F1F5F9",
-                fg="#FFFFFF" if not is_anth else "#475569",
-                hover_bg="#1D4ED8" if not is_anth else "#E2E8F0",
-                hover_fg="#FFFFFF" if not is_anth else "#0F172A",
-            )
-            btn_anthropic.configure(
-                bg="#2563EB" if is_anth else "#F1F5F9",
-                fg="#FFFFFF" if is_anth else "#475569",
-                hover_bg="#1D4ED8" if is_anth else "#E2E8F0",
-                hover_fg="#FFFFFF" if is_anth else "#0F172A",
-            )
-            cur_u = base_url_var.get().strip()
-            if is_anth and (not cur_u or cur_u == "https://api.openai.com/v1"):
-                base_url_var.set("https://api.anthropic.com/v1")
-            elif not is_anth and cur_u == "https://api.anthropic.com/v1":
-                base_url_var.set("https://api.openai.com/v1")
+            for button, protocol in ((btn_openai, "openai_chat"), (btn_anthropic, "anthropic"),
+                                     (btn_chatgpt, "openai_codex")):
+                selected = protocol == p_val
+                button.configure(bg="#2563EB" if selected else "#F1F5F9", fg="#FFFFFF" if selected else "#475569",
+                                 hover_bg="#1D4ED8" if selected else "#E2E8F0",
+                                 hover_fg="#FFFFFF" if selected else "#0F172A")
+            status_var.set("")
+            if p_val == "openai_codex":
+                base_url_var.set(chatgpt_auth.PROVIDER)
+                key_form.pack_forget()
+                chatgpt_panel.pack(fill="x", pady=(0, 12))
+                _chatgpt_action()
+            else:
+                chatgpt_panel.pack_forget()
+                key_form.pack(fill="x")
+                cur_u = base_url_var.get().strip()
+                if p_val == "anthropic" and (not cur_u or cur_u == "https://api.openai.com/v1"):
+                    base_url_var.set("https://api.anthropic.com/v1")
+                elif p_val == "openai_chat" and cur_u == "https://api.anthropic.com/v1":
+                    base_url_var.set("https://api.openai.com/v1")
             _flush_form_to_profile()
             _render_tabs()
+            _refresh_review_choices()
+            _fit_form()
 
         btn_openai = FlatButton(
             proto_row,
-            text="OpenAI 兼容 (本地 / GPT / Qwen / DeepSeek)",
+            text="OpenAI 兼容 / 本地",
             font=(ui_font, fs(8), "bold"),
             bg="#2563EB",
             fg="#FFFFFF",
@@ -3060,7 +3099,7 @@ class LanBridgeLauncherApp:
 
         btn_anthropic = FlatButton(
             proto_row,
-            text="Anthropic (Claude)",
+            text="Anthropic",
             font=(ui_font, fs(8), "bold"),
             bg="#F1F5F9",
             fg="#475569",
@@ -3070,8 +3109,23 @@ class LanBridgeLauncherApp:
         )
         btn_anthropic.pack(side="left", fill="x", expand=True)
 
+        btn_chatgpt = FlatButton(
+            proto_row,
+            text="Codex OAuth",
+            font=(ui_font, fs(8), "bold"),
+            bg="#F1F5F9",
+            fg="#475569",
+            padx=12,
+            pady=6,
+            command=lambda: _set_protocol("openai_codex"),
+        )
+        btn_chatgpt.pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+        credentials = tk.Frame(card, bg="#FFFFFF")
+        credentials.pack(fill="x")
+        key_form = tk.Frame(credentials, bg="#FFFFFF")
         # 2. Base URL
-        url_lbl_row = tk.Frame(card, bg="#FFFFFF")
+        url_lbl_row = tk.Frame(key_form, bg="#FFFFFF")
         url_lbl_row.pack(fill="x", pady=(0, 5))
         tk.Label(
             url_lbl_row,
@@ -3089,7 +3143,7 @@ class LanBridgeLauncherApp:
         ).pack(side="right")
 
         url_entry = tk.Entry(
-            card,
+            key_form,
             textvariable=base_url_var,
             font=(mono_font, fs(9)),
             bg="#EEF2F7",
@@ -3102,7 +3156,7 @@ class LanBridgeLauncherApp:
         url_entry.pack(fill="x", pady=(0, 11))
 
         # 3. API Key
-        key_lbl_row = tk.Frame(card, bg="#FFFFFF")
+        key_lbl_row = tk.Frame(key_form, bg="#FFFFFF")
         key_lbl_row.pack(fill="x", pady=(0, 5))
         tk.Label(
             key_lbl_row,
@@ -3119,7 +3173,7 @@ class LanBridgeLauncherApp:
             fg="#94A3B8",
         ).pack(side="left", padx=(6, 0))
 
-        key_row = tk.Frame(card, bg="#FFFFFF")
+        key_row = tk.Frame(key_form, bg="#FFFFFF")
         key_row.pack(fill="x", pady=(0, 11))
 
         key_entry = tk.Entry(
@@ -3152,6 +3206,109 @@ class LanBridgeLauncherApp:
             command=_toggle_key_vis,
         )
         show_key_btn.pack(side="right")
+
+        chatgpt_panel = tk.Frame(credentials, bg="#F1F5F9", padx=10, pady=9)
+        account_row = tk.Frame(chatgpt_panel, bg="#F1F5F9")
+        account_row.pack(fill="x")
+        account_btn = tk.Menubutton(account_row, bg="#F1F5F9", fg="#0F172A", anchor="w",
+                                    font=(ui_font, fs(9), "bold"), cursor="hand2", relief="flat")
+        account_btn.pack(side="left", fill="x", expand=True)
+        account_menu = tk.Menu(account_btn, tearoff=False, font=(ui_font, fs(9)))
+        account_btn.configure(menu=account_menu)
+        chat_status = tk.Label(chatgpt_panel, bg="#F1F5F9", fg="#475569", anchor="w",
+                               font=(ui_font, fs(8)), wraplength=355, justify="left")
+        chat_status.pack(fill="x", pady=(5, 0))
+        closed = threading.Event()
+        cancel_login = threading.Event()
+        win.bind("<Destroy>", lambda event: closed.set() if event.widget is win else None, add="+")
+
+        def _chatgpt_action(action="load", selected=None):
+            if state["busy"]:
+                return
+            cur = _cur_prof()
+            ref = cur.get("codex_account", "") if selected is None else selected
+            state["busy"] = True
+            cancel_login.clear()
+            login = action == "login"
+            account_btn.configure(state="disabled", text="ChatGPT")
+            login_btn.set_enabled(login, "取消登录" if login else "请稍候")
+            chat_status.configure(text="请在浏览器登录并选择个人或 Team / Business 工作区…" if login else "正在检查账号…", fg="#475569")
+            status_var.set("")
+
+            def _worker():
+                error, choices, catalog, current = "", {}, {}, ref
+                try:
+                    if login:
+                        current = chatgpt_auth.login(ref, lambda: closed.is_set() or cancel_login.is_set())
+                    elif action == "logout":
+                        if not chatgpt_auth.logout(ref):
+                            error = "已退出本机，无法确认远端撤销，请检查 ChatGPT 安全设置"
+                        current = ""
+                    choices = chatgpt_auth.accounts()
+                    if not current and action == "load" and len(choices) == 1:
+                        current = next(iter(choices))
+                    if current in choices:
+                        catalog = chatgpt_auth.models(current)
+                        choices = chatgpt_auth.accounts()
+                except Exception as exc:
+                    error = ("已取消登录" if cancel_login.is_set() else
+                             str(exc) if isinstance(exc, (RuntimeError, ConnectionError, TimeoutError))
+                             else "无法连接 Codex，请重试")
+                    if not choices:
+                        current = cur.get("codex_account", "")
+                        try:
+                            choices = chatgpt_auth.accounts()
+                            if not current and len(choices) == 1:
+                                current = next(iter(choices))
+                        except Exception:
+                            pass
+
+                def _done():
+                    state["busy"] = False
+                    if closed.is_set() or not win.winfo_exists():
+                        return
+                    previous = cur.get("codex_account", "")
+                    cur["codex_account"] = current
+                    info = choices.get(current, {})
+                    connected = cur["plan_enabled"] = bool(info)
+                    account_menu.delete(0, "end")
+                    for key, entry in choices.items():
+                        account_menu.add_command(label=entry["label"], command=lambda k=key: _chatgpt_action("select", k))
+                    if choices:
+                        account_menu.add_separator()
+                    account_menu.add_command(label="添加账号或工作区", command=lambda: _chatgpt_action("login", ""))
+                    if connected:
+                        account_menu.add_command(label="退出此账号", command=lambda: _chatgpt_action("logout"))
+                    label = info.get("label", "选择账号" if choices else "ChatGPT")
+                    if len(label) > 28:
+                        label = label[:17] + "…" + label[-9:]
+                    account_btn.configure(text=label + " ▾", state="normal")
+                    login_btn.set_enabled(True, "重新登录" if connected else "登录 ChatGPT")
+                    if connected:
+                        hint = f"已登录 · {info['plan']}  ·  请测试所选模型" if catalog else "未找到可用的视觉模型"
+                    else:
+                        hint = "浏览器授权直连，支持个人和 Team / Business 工作区"
+                    chat_status.configure(text=error or hint, fg="#B45309" if error or (connected and not catalog)
+                                          else "#15803D" if connected else "#475569")
+                    if catalog and model_var.get() not in catalog:
+                        model_var.set(next(iter(catalog)))
+                    elif current != previous and not catalog:
+                        model_var.set("")
+                    _flush_form_to_profile()
+                    _render_tabs()
+                    _refresh_review_choices()
+                    if action in ("login", "logout"):
+                        self._refresh_remote_ui_state()
+                    _fit_form()
+
+                self._ui_cb_queue.put(_done)
+
+            threading.Thread(target=_worker, name="LanBridge-ChatGPT", daemon=True).start()
+
+        login_btn = FlatButton(account_row, text="登录 ChatGPT", font=(ui_font, fs(8), "bold"),
+                               bg="#111827", fg="#FFFFFF", padx=9, pady=6,
+                               command=lambda: cancel_login.set() if state["busy"] else _chatgpt_action("login"))
+        login_btn.pack(side="right")
 
         # 4. Model ID + Fetch Models Dropdown
         tk.Label(
@@ -3195,7 +3352,12 @@ class LanBridgeLauncherApp:
 
             def _worker():
                 try:
-                    models = self.ai_mgr.list_provider_models(cand)
+                    display = {}
+                    if cand["protocol"] == "openai_codex":
+                        display = chatgpt_auth.models(cand["codex_account"])
+                        models = list(display)
+                    else:
+                        models = self.ai_mgr.list_provider_models(cand)
 
                     def _ok():
                         state["busy"] = False
@@ -3216,7 +3378,7 @@ class LanBridgeLauncherApp:
                             menu = tk.Menu(win, tearoff=0, font=(mono_font, fs(9)))
                             for mid in models[:40]:
                                 menu.add_command(
-                                    label=mid,
+                                    label=display.get(mid, mid),
                                     command=lambda m=mid: (
                                         model_var.set(m),
                                         _flush_form_to_profile(),
@@ -3295,7 +3457,7 @@ class LanBridgeLauncherApp:
             cand = _build_candidate_payload()
             if not cand or not cand.get("base_url") or not cand.get("model"):
                 status_lbl.configure(fg="#DC2626")
-                status_var.set("请先填写 Base URL 和模型名称")
+                status_var.set("请使用 Codex 登录并选择模型" if proto_var.get() == "openai_codex" else "请先填写 Base URL 和模型名称")
                 return
             state["busy"] = True
             test_btn.set_enabled(False, "测试中...")
@@ -3493,7 +3655,7 @@ class LanBridgeLauncherApp:
             else:
                 key_hint_var.set("（本地模型可留空）")
             status_var.set("")
-            _set_protocol(cur.get("protocol") or "openai_chat")
+            _set_protocol(cur.get("protocol") or "openai_chat", binding=True)
             if len(editing_profiles) <= 1:
                 if del_btn.winfo_ismapped():
                     del_btn.pack_forget()
@@ -3517,6 +3679,11 @@ class LanBridgeLauncherApp:
                 status_var.set("请先填写 Base URL")
                 return
 
+            if cur and cur["protocol"] == "openai_codex" and (not cur["model"] or not cur.get("codex_account")
+                    or not cur.get("plan_enabled")):
+                status_lbl.configure(fg="#DC2626")
+                status_var.set("请使用 Codex 登录并选择模型")
+                return
             out_profiles = []
             for p in editing_profiles:
                 out_profiles.append(
@@ -3527,7 +3694,8 @@ class LanBridgeLauncherApp:
                         "base_url": p["base_url"],
                         "model": p["model"],
                         "coord_mode": p.get("coord_mode", "auto"),
-                        "api_key": p["dirty_key"] if p["dirty_key"] else (MASK_SENTINEL if p["has_key"] else ""),
+                        "api_key": _profile_key(p),
+                        "codex_account": p.get("codex_account", ""),
                     }
                 )
 
@@ -3595,7 +3763,7 @@ class LanBridgeLauncherApp:
         _bind_selected_to_form()
         win.bind("<Escape>", lambda _e: win.destroy() if not state["busy"] else None)
         win.update_idletasks()
-        w = 476 if self._is_mac else 456
+        w = max(476 if self._is_mac else 456, win.winfo_reqwidth())
         req_h = win.winfo_reqheight()
         rx = max(16, self.root.winfo_x() + (self.WIN_WIDTH - w) // 2)
         ry = max(16, self.root.winfo_y() - 18)

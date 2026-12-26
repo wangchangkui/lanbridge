@@ -67,6 +67,26 @@ def _draft(text):
 
 
 def _event(data, protocol):
+    if protocol == "openai_codex" and isinstance(data, dict):
+        kind = data.get("type")
+        response = data.get("response") or {}
+        error = data.get("error") or response.get("error")
+        if error or kind in ("error", "response.failed", "response.incomplete", "response.cancelled"):
+            code = (error or data).get("code")
+            if code in ("server_error", "service_unavailable", "timeout", "rate_limit_exceeded"):
+                raise ModelStreamInterrupted("Codex 服务暂时不可用，已丢弃本次输出")
+            raise ModelOutputError("Codex 未正常完成回复，已丢弃本次输出", retryable=False)
+        if kind in ("response.refusal.delta", "response.refusal.done"):
+            _check_finish("refusal")
+        if kind == "response.output_text.delta":
+            if not isinstance(data.get("delta"), str):
+                raise ValueError()
+            return data["delta"], None
+        if kind == "response.completed":
+            if response.get("status") != "completed" or response.get("incomplete_details"):
+                raise ModelOutputError("Codex 回复不完整，未执行操作")
+            return "", "stop"
+        return "", None
     if not isinstance(data, dict) or data.get("error") or data.get("type") == "error":
         raise ModelOutputError("模型流返回错误，已丢弃本次输出")
     if protocol == "gemini":
@@ -135,6 +155,16 @@ class StreamTurn:
             label += f" · 去重 {self.guard.repeats} · 重排 {self.guard.reordered}"
         return label
 
+    def feed(self, part):
+        """Accept one provider delta for guarded plan previews."""
+        with self._lock:
+            if self.guard.feed(part):
+                self.pieces += 1
+                if self.first_ms is None:
+                    self.first_ms = round((time.monotonic() - self.started) * 1000)
+            if self.guard.diverged or len(self.guard.text) > 128 * 1024:
+                raise ModelOutputError("模型流出现冲突或超过长度限制")
+
     def read(self, response, protocol):
         self.streaming = True
         try:
@@ -160,7 +190,7 @@ class StreamTurn:
             field = line.decode("utf-8-sig").rstrip("\r\n")
             if field.startswith("data:"):
                 lines.append(field[5:].lstrip(" "))
-            elif field.startswith("event:") and field[6:].strip() == "error":
+            elif field.startswith("event:") and field[6:].strip() == "error" and protocol != "openai_codex":
                 raise ValueError()
             if field or not lines:
                 continue
@@ -168,7 +198,7 @@ class StreamTurn:
             if not payload:
                 continue
             if payload == "[DONE]":
-                finished = True
+                finished = protocol != "openai_codex"
                 break
             data = json.loads(payload)
             part, reason = _event(data, protocol)
@@ -183,14 +213,10 @@ class StreamTurn:
                     if type(offset) is not int or type(attempt) is not int or attempt < 0:
                         raise ValueError()
                     part = Delta(part, offset, attempt)
-                with self._lock:
-                    if self.guard.feed(part):
-                        self.pieces += 1
-                        if self.first_ms is None:
-                            self.first_ms = round((time.monotonic() - self.started) * 1000)
-                    if self.guard.diverged or len(self.guard.text) > 128 * 1024:
-                        raise ValueError()
+                self.feed(part)
             finished |= bool(reason)
+            if finished and protocol == "openai_codex":
+                break
         if not finished:
             raise ModelStreamInterrupted("模型流提前断开，已丢弃本次输出")
         if lines or self.guard.missing or self.guard.diverged or not self.guard.text.strip():
