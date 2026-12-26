@@ -85,7 +85,7 @@ class DialogApiTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         with patch.object(app, "DATA_DIR", directory.name):
-            server = app.create_app(start_watcher=False)
+            server = app.create_app(start_watcher=False, start_scheduler=False)
         self.manager = server.extensions["ai_mgr"]
         self.client = server.test_client()
         self.headers = {"X-LanBridge-Conversation": "a" * 32}
