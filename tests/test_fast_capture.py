@@ -69,6 +69,50 @@ class FastCaptureTests(unittest.TestCase):
             img = long_screenshot.grab_screen(target_size=(3, 3))
         self.assertEqual(img.size, (3, 3))
 
+    def test_macos_long_screenshot_uses_four_outer_border_strips(self):
+        created = []
+
+        class FakeTop:
+            def __init__(self, _parent):
+                self.geom = ""
+                self.destroyed = False
+                created.append(self)
+
+            def withdraw(self): pass
+            def overrideredirect(self, _v): pass
+            def attributes(self, *_a): pass
+            def configure(self, **_k): pass
+            def geometry(self, g): self.geom = g
+            def deiconify(self): pass
+            def update_idletasks(self): pass
+            def winfo_exists(self): return not self.destroyed
+            def destroy(self): self.destroyed = True
+
+        sess = object.__new__(long_screenshot.LongScreenshotSession)
+        sess.parent = object()
+        sess.screen_bbox = (100, 200, 500, 600)
+        sess._frame_win = None
+        sess._border_wins = []
+        sess._hud_win = None
+        sess._closed = False
+        sess._after_id = None
+        sess.on_close = None
+        sess._position_toplevel = lambda *_a: None
+
+        fake_tk = types.SimpleNamespace(Toplevel=FakeTop)
+        with patch.object(sys, "platform", "darwin"), patch.object(long_screenshot, "tk", fake_tk):
+            sess._build_hollow_frame()
+            self.assertIsNone(sess._frame_win)
+            self.assertEqual(len(sess._border_wins), 4)
+            # Every strip is strictly outside (100,200,500,600)
+            geoms = [w.geom for w in sess._border_wins]
+            self.assertIn("404x2+98+198", geoms)   # top
+            self.assertIn("404x2+98+600", geoms)   # bottom
+            self.assertIn("2x400+98+200", geoms)   # left
+            self.assertIn("2x400+500+200", geoms)  # right
+            sess._cleanup()
+            self.assertTrue(all(w.destroyed for w in created))
+
 
 if __name__ == "__main__":
     unittest.main()

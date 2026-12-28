@@ -498,6 +498,52 @@ class LongImageStitcher:
         return best_dy, movable_y2
 
 
+class _HudBtn(tk.Label if tk is not None else object):
+    """Cross-platform flat button built on tk.Label (fixes white Aqua NSButton on macOS)."""
+
+    def __init__(
+        self,
+        parent,
+        text: str,
+        font,
+        command: Optional[Callable[[], None]] = None,
+        bg: str = "#1E293B",
+        fg: str = "#E2E8F0",
+        hover_bg: str = "#334155",
+        hover_fg: str = "#FFFFFF",
+        pady: int = 5,
+    ):
+        super().__init__(
+            parent,
+            text=text,
+            font=font,
+            bg=bg,
+            fg=fg,
+            pady=pady,
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+            anchor="center",
+        )
+        self._cmd = command
+        self._bg = bg
+        self._fg = fg
+        self._hover_bg = hover_bg
+        self._hover_fg = hover_fg
+        self.bind("<Enter>", lambda _e: super(_HudBtn, self).configure(bg=self._hover_bg, fg=self._hover_fg))
+        self.bind("<Leave>", lambda _e: super(_HudBtn, self).configure(bg=self._bg, fg=self._fg))
+        self.bind("<ButtonRelease-1>", self._on_release)
+
+    def _on_release(self, event):
+        if self._cmd is None:
+            return
+        try:
+            if 0 <= event.x <= self.winfo_width() and 0 <= event.y <= self.winfo_height():
+                self._cmd()
+        except Exception:
+            self._cmd()
+
+
 class LongScreenshotSession:
     """
     User mouse-wheel driven scrolling capture controller:
@@ -530,7 +576,14 @@ class LongScreenshotSession:
         self._closed = False
         self._after_id: Optional[str] = None
         self._esc_armed = False
-        self._ui_font = "Microsoft YaHei UI" if sys.platform == "win32" else "Sans"
+        if sys.platform == "win32":
+            self._ui_font, self._mono_font = "Microsoft YaHei UI", "Consolas"
+        elif sys.platform == "darwin":
+            self._ui_font, self._mono_font = "PingFang SC", "Menlo"
+        else:
+            self._ui_font, self._mono_font = "Sans", "Monospace"
+        self._frame_win: Optional[tk.Toplevel] = None
+        self._border_wins: List[tk.Toplevel] = []
         self._preview_photo: Optional[ImageTk.PhotoImage] = None
 
         self._build_hollow_frame()
@@ -547,17 +600,40 @@ class LongScreenshotSession:
         fw = (sx2 - sx1) + pad * 2
         fh = (sy2 - sy1) + pad * 2
 
+        if sys.platform != "win32":
+            # `-transparentcolor` is Windows-only; on macOS Aqua it renders as a solid black box
+            # covering the entire capture region! Draw 4 thin border strips strictly OUTSIDE screen_bbox
+            # so the capture area stays 100% live, scrollable, and never polluted.
+            t = 2
+            strips = [
+                (sx1 - t, sy1 - t, (sx2 - sx1) + t * 2, t),  # top
+                (sx1 - t, sy2, (sx2 - sx1) + t * 2, t),      # bottom
+                (sx1 - t, sy1, t, max(1, sy2 - sy1)),        # left
+                (sx2, sy1, t, max(1, sy2 - sy1)),            # right
+            ]
+            for bx, by, bw, bh in strips:
+                w = tk.Toplevel(self.parent)
+                w.withdraw()
+                w.overrideredirect(True)
+                w.attributes("-topmost", True)
+                w.configure(bg="#2563EB")
+                w.geometry(f"{max(1, bw)}x{max(1, bh)}+{bx}+{by}")
+                w.deiconify()
+                w.update_idletasks()
+                self._position_toplevel(w, bx, by, max(1, bw), max(1, bh))
+                self._border_wins.append(w)
+            return
+
         key_color = "#010203"
         self._frame_win = tk.Toplevel(self.parent)
         self._frame_win.withdraw()
         self._frame_win.overrideredirect(True)
         self._frame_win.attributes("-topmost", True)
         self._frame_win.configure(bg=key_color)
-        if sys.platform == "win32":
-            try:
-                self._frame_win.wm_attributes("-transparentcolor", key_color)
-            except Exception:
-                pass
+        try:
+            self._frame_win.wm_attributes("-transparentcolor", key_color)
+        except Exception:
+            pass
 
         cv = tk.Canvas(
             self._frame_win,
@@ -568,7 +644,7 @@ class LongScreenshotSession:
             bd=0,
         )
         cv.pack(fill="both", expand=True)
-        # Draw 2px emerald/blue indicator strictly inside the 3px outer margin
+        # Draw 2px blue indicator strictly inside the 3px outer margin
         cv.create_rectangle(1, 1, fw - 2, fh - 2, outline="#2563EB", width=2)
 
         self._frame_win.deiconify()
@@ -627,51 +703,42 @@ class LongScreenshotSession:
         row2 = tk.Frame(shell, bg="#0F172A")
         row2.pack(side="bottom", fill="x")
 
-        tk.Button(
+        _HudBtn(
             row2,
             text="✓ 完成长截图",
-            font=(self._ui_font, 9, "bold"),
+            font=(self._ui_font, 10 if sys.platform == "darwin" else 9, "bold"),
             bg="#2563EB",
             fg="#FFFFFF",
-            activebackground="#1D4ED8",
-            activeforeground="#FFFFFF",
-            relief="flat",
-            bd=0,
+            hover_bg="#1D4ED8",
+            hover_fg="#FFFFFF",
             pady=7,
-            cursor="hand2",
             command=self.finish,
         ).pack(fill="x")
 
         row1 = tk.Frame(shell, bg="#0F172A")
         row1.pack(side="bottom", fill="x", pady=(0, 6))
 
-        tk.Button(
+        _HudBtn(
             row1,
             text="另存为",
-            font=(self._ui_font, 8, "bold"),
+            font=(self._ui_font, 9 if sys.platform == "darwin" else 8, "bold"),
             bg="#1E293B",
             fg="#E2E8F0",
-            activebackground="#334155",
-            activeforeground="#FFFFFF",
-            relief="flat",
-            bd=0,
+            hover_bg="#334155",
+            hover_fg="#FFFFFF",
             pady=5,
-            cursor="hand2",
             command=self.save_as_file,
         ).pack(side="left", fill="x", expand=True, padx=(0, 6))
 
-        tk.Button(
+        _HudBtn(
             row1,
             text="✕ 取消 (Esc)",
-            font=(self._ui_font, 8, "bold"),
+            font=(self._ui_font, 9 if sys.platform == "darwin" else 8, "bold"),
             bg="#1E293B",
             fg="#FCA5A5",
-            activebackground="#334155",
-            activeforeground="#FECACA",
-            relief="flat",
-            bd=0,
+            hover_bg="#334155",
+            hover_fg="#FECACA",
             pady=5,
-            cursor="hand2",
             command=self.cancel,
         ).pack(side="right", fill="x", expand=True)
 
@@ -689,7 +756,7 @@ class LongScreenshotSession:
         self._dim_lbl = tk.Label(
             shell,
             text=f"{w0} × {h0} px  (1.0 屏)",
-            font=("Consolas", 9, "bold"),
+            font=(self._mono_font, 9, "bold"),
             bg="#0F172A",
             fg="#93C5FD",
             anchor="w",
@@ -902,6 +969,13 @@ class LongScreenshotSession:
             except Exception:
                 pass
             self._after_id = None
+        for bw in getattr(self, "_border_wins", []):
+            try:
+                if bw.winfo_exists():
+                    bw.destroy()
+            except Exception:
+                pass
+        self._border_wins = []
         for win_attr in ("_frame_win", "_hud_win"):
             w = getattr(self, win_attr, None)
             if w is not None:

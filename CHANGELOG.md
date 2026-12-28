@@ -2,6 +2,12 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v1.12.8] - 2026-12-28
+
+### 修复 macOS 滚动长截图黑屏、无法滚动与按钮样式异常
+- **修复黑屏与无法滚动**：Tkinter `-transparentcolor` 仅在 Windows 生效，macOS Aqua 会把整块选区画成不透明纯黑并拦截所有滚轮事件。现改为在选区外围绘制 4 条 `2px` 蓝色细边框，选区内部完全无遮挡、可正常滚动且不污染逐帧拼接画面。
+- **修复长截图悬浮面板按钮样式**：将 `另存为`、`取消`、`完成长截图` 三个 `tk.Button` 替换为跨平台 `_HudBtn`（基于 `tk.Label`），配合 `PingFang SC` / `Menlo` 字体，在 macOS 下正确显示深色底与高对比度文字。
+
 ## [v1.12.7] - 2026-12-28
 
 ### macOS 截图秒开、无闪烁
