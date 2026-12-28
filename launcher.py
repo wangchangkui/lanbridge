@@ -1480,6 +1480,36 @@ class LanBridgeLauncherApp:
                            bg="#EFF6FF", fg="#2563EB", hover_bg="#DBEAFE", hover_fg="#1D4ED8",
                            padx=10, pady=4, command=self.restart_as_admin).pack(side="right")
 
+            tk.Frame(remote_card, height=1, bg="#F1F5F9").pack(fill="x", pady=(2, 0))
+            cap_row = tk.Frame(remote_card, bg="#FFFFFF", pady=7)
+            cap_row.pack(fill="x")
+            tk.Label(
+                cap_row,
+                text="采集引擎",
+                font=(ui_font, fs(9)),
+                bg="#FFFFFF",
+                fg="#64748B",
+            ).pack(side="left", padx=(0, 8))
+            cap_pills = tk.Frame(cap_row, bg="#F1F5F9", padx=2, pady=2)
+            cap_pills.pack(side="right")
+            self._cap_backend_btns = {}
+            cur_backend = str(current_settings.get("capture_backend", "auto") or "auto")
+            for key, label in (("auto", "自动"), ("wgc", "WGC"), ("dxgi", "DXGI")):
+                btn = FlatButton(
+                    cap_pills,
+                    text=label,
+                    font=(ui_font, fs(8), "bold"),
+                    bg="#2563EB" if cur_backend == key else "#F1F5F9",
+                    fg="#FFFFFF" if cur_backend == key else "#475569",
+                    hover_bg="#1D4ED8" if cur_backend == key else "#E2E8F0",
+                    hover_fg="#FFFFFF" if cur_backend == key else "#0F172A",
+                    padx=9,
+                    pady=3,
+                    command=lambda m=key: self.set_capture_backend(m),
+                )
+                btn.pack(side="left", padx=1)
+                self._cap_backend_btns[key] = btn
+
         if self._is_mac:
             tk.Frame(remote_card, height=1, bg="#F1F5F9").pack(fill="x", pady=(4, 0))
             mac_perm_row = tk.Frame(remote_card, bg="#FFFFFF", pady=8)
@@ -3845,6 +3875,28 @@ class LanBridgeLauncherApp:
             settings = self.db.set_setting("watcher_enabled", bool(self.watcher_var.get()))
             if self.bus:
                 self.bus.publish("settings_updated", settings)
+
+    def set_capture_backend(self, mode: str):
+        norm = (mode or "auto").strip().lower()
+        if norm not in ("auto", "wgc", "dxgi"):
+            norm = "auto"
+        if self.remote_mgr is not None:
+            norm = self.remote_mgr.apply_capture_backend(norm)
+        elif self.db is not None:
+            norm = self.db.set_capture_backend(norm)
+        for key, btn in getattr(self, "_cap_backend_btns", {}).items():
+            active = key == norm
+            btn.configure(
+                bg="#2563EB" if active else "#F1F5F9",
+                fg="#FFFFFF" if active else "#475569",
+                hover_bg="#1D4ED8" if active else "#E2E8F0",
+                hover_fg="#FFFFFF" if active else "#0F172A",
+            )
+        if self.db is not None and self.bus is not None:
+            try:
+                self.bus.publish("settings_updated", self.db.get_settings())
+            except Exception:
+                pass
 
     def toggle_auto_sync(self):
         if self.db:

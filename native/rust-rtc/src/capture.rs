@@ -153,7 +153,7 @@ mod win_dxgi {
         dupl_needs_frame: bool,
     }
 
-    unsafe fn build_vp_pipeline(
+    pub(crate) unsafe fn build_vp_pipeline(
         device: &ID3D11Device,
         video_dev: &ID3D11VideoDevice,
         video_ctx: &ID3D11VideoContext,
@@ -622,53 +622,61 @@ mod win_dxgi {
             }
         }
 
-        unsafe fn overlay_cursor_on_nv12(&self, nv12: &mut [u8]) {
-            let mut ci = CURSORINFO {
-                cbSize: std::mem::size_of::<CURSORINFO>() as u32,
-                flags: Default::default(),
-                hCursor: Default::default(),
-                ptScreenPos: POINT::default(),
-            };
-            if GetCursorInfo(&mut ci).is_err() || (ci.flags.0 & CURSOR_SHOWING.0) == 0 {
-                return;
-            }
-            let px = ci.ptScreenPos.x;
-            let py = ci.ptScreenPos.y;
-            if px < self.mon.x
-                || py < self.mon.y
-                || px >= self.mon.x + self.mon.w as i32
-                || py >= self.mon.y + self.mon.h as i32
-            {
-                return;
-            }
+        pub(crate) unsafe fn overlay_cursor_on_nv12(&self, nv12: &mut [u8]) {
+            draw_cursor_on_nv12(&self.mon, self.out_w, self.out_h, nv12);
+        }
+    }
 
-            let cx = (((px - self.mon.x) as f32) * (self.out_w as f32) / (self.mon.w as f32)) as i32;
-            let cy = (((py - self.mon.y) as f32) * (self.out_h as f32) / (self.mon.h as f32)) as i32;
-            let w = self.out_w as i32;
-            let h = self.out_h as i32;
-            let uv_offset = (w * h) as usize;
+    pub(crate) unsafe fn draw_cursor_on_nv12(
+        mon: &MonitorDescriptor,
+        out_w: u32,
+        out_h: u32,
+        nv12: &mut [u8],
+    ) {
+        let mut ci = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            flags: Default::default(),
+            hCursor: Default::default(),
+            ptScreenPos: POINT::default(),
+        };
+        if GetCursorInfo(&mut ci).is_err() || (ci.flags.0 & CURSOR_SHOWING.0) == 0 {
+            return;
+        }
+        let px = ci.ptScreenPos.x;
+        let py = ci.ptScreenPos.y;
+        if px < mon.x
+            || py < mon.y
+            || px >= mon.x + mon.w as i32
+            || py >= mon.y + mon.h as i32
+        {
+            return;
+        }
 
-            for (dy, row_mask) in CURSOR_MASK.iter().enumerate() {
-                let ty = cy + dy as i32;
-                if ty < 0 || ty >= h {
+        let cx = (((px - mon.x) as f32) * (out_w as f32) / (mon.w as f32)) as i32;
+        let cy = (((py - mon.y) as f32) * (out_h as f32) / (mon.h as f32)) as i32;
+        let w = out_w as i32;
+        let h = out_h as i32;
+        let uv_offset = (w * h) as usize;
+
+        for (dy, row_mask) in CURSOR_MASK.iter().enumerate() {
+            let ty = cy + dy as i32;
+            if ty < 0 || ty >= h {
+                continue;
+            }
+            for (dx, &px_val) in row_mask.iter().enumerate() {
+                if px_val == 0 {
                     continue;
                 }
-                for (dx, &px_val) in row_mask.iter().enumerate() {
-                    if px_val == 0 {
-                        continue;
-                    }
-                    let tx = cx + dx as i32;
-                    if tx < 0 || tx >= w {
-                        continue;
-                    }
-                    let y_luma = if px_val == 2 { 242u8 } else { 18u8 };
-                    nv12[(ty * w + tx) as usize] = y_luma;
-                    // Neutral chroma (128, 128) so cursor stays pure crisp white/black without color bleeding
-                    let uv_idx = uv_offset + ((ty / 2) * w + (tx & !1)) as usize;
-                    if uv_idx + 1 < nv12.len() {
-                        nv12[uv_idx] = 128;
-                        nv12[uv_idx + 1] = 128;
-                    }
+                let tx = cx + dx as i32;
+                if tx < 0 || tx >= w {
+                    continue;
+                }
+                let y_luma = if px_val == 2 { 242u8 } else { 18u8 };
+                nv12[(ty * w + tx) as usize] = y_luma;
+                let uv_idx = uv_offset + ((ty / 2) * w + (tx & !1)) as usize;
+                if uv_idx + 1 < nv12.len() {
+                    nv12[uv_idx] = 128;
+                    nv12[uv_idx + 1] = 128;
                 }
             }
         }
@@ -677,3 +685,5 @@ mod win_dxgi {
 
 #[cfg(windows)]
 pub use win_dxgi::{enumerate_monitors, DxgiNv12Capturer};
+#[cfg(windows)]
+pub(crate) use win_dxgi::{build_vp_pipeline, draw_cursor_on_nv12};

@@ -1,4 +1,6 @@
 mod capture;
+#[cfg(windows)]
+mod wgc_capture;
 mod encoder;
 mod input;
 #[cfg(not(windows))]
@@ -16,6 +18,111 @@ use axum::{Json, Router};
 use capture::MonitorDescriptor;
 #[cfg(windows)]
 use capture::{enumerate_monitors, DxgiNv12Capturer};
+#[cfg(windows)]
+use wgc_capture::WgcNv12Capturer;
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureMode {
+    Auto,
+    Wgc,
+    Dxgi,
+}
+
+#[cfg(windows)]
+impl CaptureMode {
+    fn from_env() -> Self {
+        match std::env::var("LANBRIDGE_CAPTURE_BACKEND")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "dxgi" => Self::Dxgi,
+            "wgc" | "dwm" => Self::Wgc,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[cfg(windows)]
+enum ScreenCapturer {
+    Wgc(WgcNv12Capturer),
+    Dxgi(DxgiNv12Capturer),
+}
+
+#[cfg(windows)]
+impl ScreenCapturer {
+    fn new(mode: CaptureMode, mon: MonitorDescriptor, out_w: u32, out_h: u32, force_dxgi: bool) -> Result<Self, String> {
+        let try_wgc = !force_dxgi && matches!(mode, CaptureMode::Auto | CaptureMode::Wgc);
+        if try_wgc {
+            match WgcNv12Capturer::new(mon.clone(), out_w, out_h) {
+                Ok(cap) => {
+                    eprintln!(
+                        "[lanbridge-rtc] capture backend active: wgc ({}x{} -> {}x{} @ {}Hz)",
+                        mon.w, mon.h, out_w, out_h, mon.hz
+                    );
+                    return Ok(Self::Wgc(cap));
+                }
+                Err(e) => {
+                    eprintln!("[lanbridge-rtc] WGC init failed: {e}");
+                    if mode == CaptureMode::Wgc {
+                        return Err(e);
+                    }
+                    eprintln!("[lanbridge-rtc] falling back to DXGI Desktop Duplication");
+                }
+            }
+        }
+        let cap = DxgiNv12Capturer::new(mon.clone(), out_w, out_h)?;
+        eprintln!(
+            "[lanbridge-rtc] capture backend active: dxgi ({}x{} -> {}x{} @ {}Hz)",
+            mon.w, mon.h, out_w, out_h, mon.hz
+        );
+        Ok(Self::Dxgi(cap))
+    }
+
+    fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Wgc(_) => "wgc",
+            Self::Dxgi(_) => "dxgi",
+        }
+    }
+
+    fn mon(&self) -> &MonitorDescriptor {
+        match self {
+            Self::Wgc(c) => &c.mon,
+            Self::Dxgi(c) => &c.mon,
+        }
+    }
+
+    fn out_w(&self) -> u32 {
+        match self {
+            Self::Wgc(c) => c.out_w,
+            Self::Dxgi(c) => c.out_w,
+        }
+    }
+
+    fn out_h(&self) -> u32 {
+        match self {
+            Self::Wgc(c) => c.out_h,
+            Self::Dxgi(c) => c.out_h,
+        }
+    }
+
+    fn resize_output(&mut self, out_w: u32, out_h: u32) -> Result<(), String> {
+        match self {
+            Self::Wgc(c) => c.resize_output(out_w, out_h),
+            Self::Dxgi(c) => c.resize_output(out_w, out_h),
+        }
+    }
+
+    fn capture_nv12(&mut self, timeout_ms: u32, out_buf: &mut Vec<u8>) -> Result<bool, String> {
+        match self {
+            Self::Wgc(c) => c.capture_nv12(timeout_ms, out_buf),
+            Self::Dxgi(c) => c.capture_nv12(timeout_ms, out_buf),
+        }
+    }
+}
 #[cfg(windows)]
 use encoder::MfH264Encoder;
 use serde::{Deserialize, Serialize};
@@ -113,6 +220,7 @@ struct EngineContext {
     force_idr: AtomicBool,
     reconfig_needed: AtomicBool,
     monitors: RwLock<Vec<MonitorDescriptor>>,
+    capture_backend: RwLock<String>,
 }
 
 impl EngineContext {
@@ -222,18 +330,23 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
                 let _ = windows::Win32::Media::timeBeginPeriod(1);
             }
 
-            let mut capturer: Option<DxgiNv12Capturer> = None;
+            let capture_mode = CaptureMode::from_env();
+            let mut capturer: Option<ScreenCapturer> = None;
             let mut encoder: Option<MfH264Encoder> = None;
             let mut last_req_fps = 60u32;
             let mut nv12_buf = Vec::new();
             let mut last_mon_scan = Instant::now();
             let mut next_deadline = Instant::now();
+            let mut wgc_fallback_until: Option<Instant> = None;
+            let mut wgc_err_streak = 0u32;
 
             loop {
                 if ctx.active_peers.load(Ordering::Acquire) == 0 {
                     // Zero idle overhead when nobody is watching
                     capturer = None;
                     encoder = None;
+                    wgc_fallback_until = None;
+                    wgc_err_streak = 0;
                     std::thread::sleep(Duration::from_millis(60));
                     next_deadline = Instant::now();
                     continue;
@@ -255,25 +368,29 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
 
                 let reconfig = ctx.reconfig_needed.swap(false, Ordering::AcqRel);
                 let mon_changed = capturer.as_ref().map_or(true, |c| {
-                    c.mon.id != mon.id
-                        || c.mon.w != mon.w
-                        || c.mon.h != mon.h
-                        || c.mon.hz != mon.hz
+                    let cm = c.mon();
+                    cm.id != mon.id || cm.w != mon.w || cm.h != mon.h || cm.hz != mon.hz
                 });
                 let size_changed = capturer
                     .as_ref()
-                    .map_or(true, |c| c.out_w != out_w || c.out_h != out_h);
+                    .map_or(true, |c| c.out_w() != out_w || c.out_h() != out_h);
                 let fps_changed = last_req_fps != req_fps;
 
                 if mon_changed {
                     capturer = None;
                     encoder = None;
+                    let force_dxgi = wgc_fallback_until
+                        .map_or(false, |until| Instant::now() < until);
+                    if !force_dxgi {
+                        wgc_fallback_until = None;
+                    }
                     match (
-                        DxgiNv12Capturer::new(mon.clone(), out_w, out_h),
+                        ScreenCapturer::new(capture_mode, mon.clone(), out_w, out_h, force_dxgi),
                         MfH264Encoder::new(out_w, out_h, req_fps, bitrate),
                     ) {
                         (Ok(cap), Ok(enc)) => {
                             last_req_fps = req_fps;
+                            *ctx.capture_backend.write().unwrap() = cap.backend_name().to_string();
                             capturer = Some(cap);
                             encoder = Some(enc);
                             ctx.force_idr.store(true, Ordering::Release);
@@ -282,7 +399,7 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
                         }
                         (cap_res, enc_res) => {
                             if let Err(e) = cap_res {
-                                eprintln!("[lanbridge-rtc] DxgiNv12Capturer::new error: {e}");
+                                eprintln!("[lanbridge-rtc] ScreenCapturer::new error: {e}");
                             }
                             if let Err(e) = enc_res {
                                 eprintln!("[lanbridge-rtc] MfH264Encoder::new error: {e}");
@@ -326,6 +443,7 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
 
                 match cap.capture_nv12(16, &mut nv12_buf) {
                     Ok(true) => {
+                        wgc_err_streak = 0;
                         let force_key = ctx.force_idr.swap(false, Ordering::AcqRel);
                         if let Ok(nal_packets) = enc.encode_nv12(&nv12_buf, force_key) {
                             for packet in nal_packets {
@@ -347,7 +465,17 @@ fn spawn_media_worker(ctx: Arc<EngineContext>, rt_handle: tokio::runtime::Handle
                     }
                     Ok(false) => {}
                     Err(e) => {
-                        eprintln!("[lanbridge-rtc] capture error, rebuilding DXGI pipeline: {e}");
+                        let was_wgc = cap.backend_name() == "wgc";
+                        let is_res_change = e.contains("content size changed");
+                        eprintln!("[lanbridge-rtc] capture error ({}), rebuilding pipeline: {e}", cap.backend_name());
+                        if was_wgc && !is_res_change && capture_mode == CaptureMode::Auto {
+                            wgc_err_streak += 1;
+                            if wgc_err_streak >= 3 {
+                                eprintln!("[lanbridge-rtc] persistent WGC error, falling back to DXGI for 30s");
+                                wgc_fallback_until = Some(Instant::now() + Duration::from_secs(30));
+                                wgc_err_streak = 0;
+                            }
+                        }
                         let fresh = enumerate_monitors();
                         if !fresh.is_empty() {
                             *ctx.monitors.write().unwrap() = fresh;
@@ -574,9 +702,11 @@ fn wire_data_channel(ctx: Arc<EngineContext>, dc: Arc<RTCDataChannel>, last_seen
 
 async fn health_handler(State(ctx): State<Arc<EngineContext>>) -> Json<Value> {
     let mons = ctx.monitors.read().unwrap().clone();
+    let backend = ctx.capture_backend.read().unwrap().clone();
     Json(json!({
         "ok": true,
         "engine": "rust-dxgi-h264-webrtc",
+        "capture_backend": backend,
         "active_peers": ctx.active_peers.load(Ordering::Relaxed),
         "monitors": mons,
     }))
@@ -762,7 +892,9 @@ pub fn run_standalone_cli() -> Result<(), Box<dyn std::error::Error>> {
         println!("Monitors: {:?}", mons);
         let mon = mons.first().expect("No monitor found").clone();
         let (ow, oh, br, fps) = QualityTier::Hd.target_params(mon.w, mon.h, mon.hz, 240);
-        let mut cap = DxgiNv12Capturer::new(mon, ow, oh).expect("DXGI init failed");
+        let mode = CaptureMode::from_env();
+        let mut cap = ScreenCapturer::new(mode, mon, ow, oh, false).expect("Capture init failed");
+        println!("Active capture backend: {} (mode={:?})", cap.backend_name(), mode);
         let mut enc = MfH264Encoder::new(ow, oh, fps, br).expect("MF H264 init failed");
         println!(
             "Negotiated encoder: {ow}x{oh} @ {} FPS pacing (MFT VUI {} FPS, requested {fps} FPS, bitrate {br})",
@@ -922,6 +1054,11 @@ async fn run_webrtc_server(ctrl_port: u16, udp_port: u16) -> Result<(), Box<dyn 
         force_idr: AtomicBool::new(true),
         reconfig_needed: AtomicBool::new(true),
         monitors: RwLock::new(initial_mons),
+        capture_backend: RwLock::new(if cfg!(windows) {
+            "auto(wgc->dxgi)".to_string()
+        } else {
+            "sck".to_string()
+        }),
     });
 
     spawn_media_worker(ctx.clone(), tokio::runtime::Handle::current());

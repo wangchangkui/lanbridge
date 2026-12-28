@@ -254,15 +254,25 @@ class Database:
                     srv_port = DEFAULT_SERVER_PORT
             except (TypeError, ValueError):
                 srv_port = DEFAULT_SERVER_PORT
+            raw_backend = (raw.get("capture_backend") or "auto").strip().lower()
+            cap_backend = raw_backend if raw_backend in ("auto", "wgc", "dxgi") else "auto"
             return {
                 "auto_sync_to_windows": raw.get("auto_sync_to_windows", "1") == "1",
                 "watcher_enabled": raw.get("watcher_enabled", "1") == "1",
                 "screenshot_hotkey_enabled": raw.get("screenshot_hotkey_enabled", "1") == "1",
                 "remote_control_enabled": raw.get("remote_control_enabled", "1") == "1",
                 "remote_pin_required": bool(pin_val),
+                "capture_backend": cap_backend,
                 "save_dir": save_dir,
                 "server_port": srv_port,
             }
+
+    def set_capture_backend(self, mode: str) -> str:
+        norm = (mode or "auto").strip().lower()
+        if norm not in ("auto", "wgc", "dxgi"):
+            norm = "auto"
+        self.set_kv("capture_backend", norm)
+        return norm
 
     def set_setting(self, key: str, value: bool) -> Dict[str, Any]:
         with self._lock, self._connect() as conn:

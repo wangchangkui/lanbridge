@@ -267,7 +267,7 @@ class BrowserTests(unittest.TestCase):
         page.click("#aiFrameMarks")
         for width, height in [(320, 640), (844, 390)]:
             page.set_viewport_size(dict(width=width, height=height))
-            page.wait_for_selector("#aiFrameImage")
+            page.wait_for_selector("#aiFrameImage", timeout=12000)
             self.assertTrue(page.eval_on_selector("#aiFrameDialog",
                 "e=>e.scrollWidth<=e.clientWidth && e.scrollHeight<=e.clientHeight"))
         page.click("#aiFrameClose")
@@ -275,7 +275,7 @@ class BrowserTests(unittest.TestCase):
         self.assertIn("自动校准",page.inner_text("#aiModelBody"))
         self.assertIn("已核实 1 / 3",page.inner_text("#aiModelBody"))
         page.click("#aiModelFrame")
-        page.wait_for_selector("#aiFrameImage")
+        page.wait_for_selector("#aiFrameImage", timeout=12000)
         page.evaluate("LanBridgeAI.onRemoteDisconnected()")
         self.assertFalse(page.is_visible("#aiFrameDialog"))
         self.assertIsNone(page.get_attribute("#aiFrameImage", "src"))

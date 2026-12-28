@@ -14,7 +14,7 @@
 
 只在被连接的电脑上安装 LanBridge。**传文件、同步剪贴板和手动远控都不需要配置 AI。**
 
-> **[v1.12.3](https://github.com/wangchangkui/lanbridge/releases/tag/v1.12.3) 修复 macOS 按下 `Control+1` 时的 `SIGABRT` 崩溃**。改用无回调原生计数轮询 + 线程安全 UI 队列调度，彻底消除 Carbon/Tkinter 栈重入导致的 `PyEval_RestoreThread` 异常。升级后请刷新手机网页并重启电脑端。
+> **[v1.12.4](https://github.com/wangchangkui/lanbridge/releases/tag/v1.12.4) 新增 Windows WGC（DWM 合成采集）双后端**。默认 WGC 优先、异常自动回退 DXGI，设置页支持一键切换 `自动 / WGC / DXGI`，大幅提升 DX12 全屏游戏与双显卡笔记本远控稳定性。升级后请刷新手机网页并重启电脑端。
 
 [安装与连接](#安装与连接) · [手机 AI 操控](#手机-ai-操控) · [常用功能](#常用功能) · [数据与权限](#数据与权限) · [常见问题](#常见问题) · [开发与部署](#开发与部署)
 
@@ -190,7 +190,7 @@ python launcher.py
 
 - 无界面启动使用 `python launcher.py --cli --port 8787`。
 - 运行测试使用 `python -m unittest discover -s tests -v`。网页集成测试使用独立的本地浏览器实例。
-- 构建当前平台安装包，先运行 `python -m pip install -r requirements-build.txt`，再执行 `python scripts/build_release.py --version v1.12.3`。Windows 和 macOS 原生远控组件还需要对应平台的构建工具链。
+- 构建当前平台安装包，先运行 `python -m pip install -r requirements-build.txt`，再执行 `python scripts/build_release.py --version v1.12.4`。Windows 和 macOS 原生远控组件还需要对应平台的构建工具链。
 - 推送 `v*` 标签会触发 [GitHub Actions](./.github/workflows/release.yml) 的多平台构建、测试和发布流程。产物包括五个安装包和 `SHA256SUMS.txt`。
 
 </details>

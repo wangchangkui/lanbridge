@@ -2084,10 +2084,13 @@ class RustRtcSidecar:
         ctrl_port: int = 18789,
         udp_port: int = 18788,
         injector: Optional[HostInputInjector] = None,
+        get_capture_backend_fn: Optional[Callable[[], str]] = None,
     ):
         self.ctrl_port = ctrl_port
         self.udp_port = udp_port
         self._injector = injector
+        self._get_capture_backend_fn = get_capture_backend_fn
+        self._running_backend: str = ""
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
         self._mac_rtc_lib: Any = None
@@ -2256,28 +2259,45 @@ class RustRtcSidecar:
                 time.sleep(0.05)
             return self._health_ok()
 
+    def _desired_backend(self) -> str:
+        raw = "auto"
+        if self._get_capture_backend_fn is not None:
+            try:
+                raw = str(self._get_capture_backend_fn() or "auto")
+            except Exception:
+                raw = "auto"
+        norm = raw.strip().lower()
+        return norm if norm in ("auto", "wgc", "dxgi") else "auto"
+
     def ensure_started(self) -> bool:
         if sys.platform == "darwin":
             return self._ensure_started_macos_inproc()
         bin_path = self.find_binary()
         if not bin_path:
             return False
-        if self._health_ok():
+        desired = self._desired_backend()
+        if self._health_ok() and self._running_backend == desired:
             return True
 
         with self._lock:
-            if self._health_ok():
+            if self._health_ok() and self._running_backend == desired:
                 return True
             if self._proc is not None and self._proc.poll() is None:
                 try:
                     self._proc.terminate()
+                    self._proc.wait(timeout=1.5)
                 except Exception:
-                    pass
+                    try:
+                        self._proc.kill()
+                    except Exception:
+                        pass
                 self._proc = None
+                self._running_backend = ""
 
             env = os.environ.copy()
             env["LANBRIDGE_RTC_CTRL_PORT"] = str(self.ctrl_port)
             env["LANBRIDGE_RTC_UDP_PORT"] = str(self.udp_port)
+            env["LANBRIDGE_CAPTURE_BACKEND"] = desired
             try:
                 self._proc = subprocess.Popen(
                     [bin_path],
@@ -2293,11 +2313,15 @@ class RustRtcSidecar:
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
                 if self._health_ok():
+                    self._running_backend = desired
                     return True
                 if self._proc.poll() is not None:
                     break
                 time.sleep(0.06)
-            return self._health_ok()
+            ok = self._health_ok()
+            if ok:
+                self._running_backend = desired
+            return ok
 
     def negotiate_offer(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if not self.ensure_started():
@@ -2355,7 +2379,20 @@ class RemoteDesktopManager:
         self._active_sessions = 0
         self._sessions_lock = threading.Lock()
         self.injector = HostInputInjector(write_clipboard_fn=write_clipboard_fn)
-        self.sidecar = RustRtcSidecar(injector=self.injector)
+        self.sidecar = RustRtcSidecar(
+            injector=self.injector,
+            get_capture_backend_fn=lambda: self.db.get_settings().get("capture_backend", "auto"),
+        )
+
+    def apply_capture_backend(self, mode: str) -> str:
+        saved = self.db.set_capture_backend(mode)
+        # Restart sidecar only if currently running; otherwise next remote session picks it up.
+        if sys.platform == "win32" and self.sidecar._health_ok():
+            try:
+                self.sidecar.stop()
+            except Exception:
+                pass
+        return saved
 
     @property
     def active_count(self) -> int:
@@ -2384,6 +2421,7 @@ class RemoteDesktopManager:
             "platform": sys.platform,
             "webrtc_available": rtc_ok,
             "engine": engine_name,
+            "capture_backend": settings.get("capture_backend", "auto"),
             "screen_permission": macos_has_screen_capture_access(),
             "input_permission": macos_has_accessibility_access(),
             "monitors": monitors,

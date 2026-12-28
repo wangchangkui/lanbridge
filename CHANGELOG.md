@@ -2,6 +2,13 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v1.12.4] - 2026-12-28
+
+### Windows WGC（DWM 合成采集）双后端支持
+- **新增 WGC（Windows Graphics Capture）后端**：基于 `windows` 原生 WinRT `CreateFreeThreaded` 无锁帧池与 D3D11 VideoProcessor GPU 转换；默认去黄色隐私边框（`SetIsBorderRequired(false)`）、原生采集真实系统光标、原生支持跨显卡笔记本 / HDR / 帧生成及 DX12 全屏游戏切屏，消除 `DXGI_ERROR_ACCESS_LOST` 导致的画面卡顿。
+- **自动回退与设置开关**：默认采用 `自动` 模式（WGC 优先，不支持或连续异常自动回退 DXGI）；桌面端「设置」新增 `采集引擎` 分段开关（`自动 / WGC / DXGI`），并同步支持 `LANBRIDGE_CAPTURE_BACKEND` 环境变量覆盖与 `/health` 状态上报。
+- **CI 稳定性**：放宽 `test_playwright_bridge.py` 中 `#aiFrameImage` 可见性等待超时（4s → 12s），避免 `macos-15-intel` 偶发抖动。
+
 ## [v1.12.3] - 2026-12-28
 
 ### 修复 macOS 按下 `Control+1` 崩溃（`PyEval_RestoreThread` / `SIGABRT`）
