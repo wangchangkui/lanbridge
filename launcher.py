@@ -805,17 +805,23 @@ class LanBridgeLauncherApp:
 
     def _fit_window_height(self, center: bool = False):
         self.root.update_idletasks()
-        req_h = self.root.winfo_reqheight()
+        active_frame = self.settings_frame if self._current_view == "settings" else self.main_frame
+        req_h = max(int(self.root.winfo_reqheight()), int(active_frame.winfo_reqheight()))
+        if self._is_mac:
+            req_h += 14
+        sh = int(self.root.winfo_screenheight() or 900)
+        max_h = max(320, sh - 76)
+        if req_h > max_h:
+            req_h = max_h
         w = self.WIN_WIDTH
         if center:
             sw = self.root.winfo_screenwidth()
-            sh = self.root.winfo_screenheight()
             x = max(0, (sw - w) // 2)
             y = max(0, (sh - req_h) // 2 - 24)
             self.root.geometry(f"{w}x{req_h}+{x}+{y}")
         else:
             x = self.root.winfo_x()
-            y = self.root.winfo_y()
+            y = max(0, min(self.root.winfo_y(), max(0, sh - req_h - 32)))
             self.root.geometry(f"{w}x{req_h}+{x}+{y}")
 
     def _bring_to_front(self):
@@ -843,6 +849,8 @@ class LanBridgeLauncherApp:
             self.settings_frame.pack_forget()
             self.main_frame.pack(fill="both", expand=True)
         self._fit_window_height(center=center)
+        if self._is_mac:
+            self.root.after(40, lambda: self._fit_window_height(center=False))
 
     # ==================== Studio Minimalist UI ====================
 
@@ -1617,7 +1625,7 @@ class LanBridgeLauncherApp:
             padx=16,
             pady=10,
         )
-        ver_card.pack(fill="x", pady=(12, 0))
+        ver_card.pack(fill="x", pady=(12, 8))
 
         tk.Label(
             ver_card,

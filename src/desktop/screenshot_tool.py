@@ -511,6 +511,74 @@ class GlobalHotkeyManager:
             self._registered = False
 
 
+class _ChipBtn(tk.Label if tk is not None else object):
+    """Cross-platform flat toolbar button built on tk.Label (fixes white Aqua NSButton on macOS)."""
+
+    def __init__(
+        self,
+        parent,
+        text: str,
+        font,
+        command: Optional[Callable[[], None]] = None,
+        bg: str = "#0F172A",
+        fg: str = "#E2E8F0",
+        hover_bg: str = "#1E293B",
+        hover_fg: str = "#FFFFFF",
+        padx: int = 8,
+        pady: int = 5,
+    ):
+        super().__init__(
+            parent,
+            text=text,
+            font=font,
+            bg=bg,
+            fg=fg,
+            padx=padx,
+            pady=pady,
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+        )
+        self._cmd = command
+        self._bg = bg
+        self._fg = fg
+        self._hover_bg = hover_bg
+        self._hover_fg = hover_fg
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonRelease-1>", self._on_release)
+
+    def set_style(
+        self,
+        bg: str,
+        fg: str,
+        hover_bg: Optional[str] = None,
+        hover_fg: Optional[str] = None,
+    ):
+        self._bg = bg
+        self._fg = fg
+        if hover_bg is not None:
+            self._hover_bg = hover_bg
+        if hover_fg is not None:
+            self._hover_fg = hover_fg
+        super().configure(bg=bg, fg=fg)
+
+    def _on_enter(self, _event=None):
+        super().configure(bg=self._hover_bg, fg=self._hover_fg)
+
+    def _on_leave(self, _event=None):
+        super().configure(bg=self._bg, fg=self._fg)
+
+    def _on_release(self, event):
+        if self._cmd is None:
+            return
+        try:
+            if 0 <= event.x <= self.winfo_width() and 0 <= event.y <= self.winfo_height():
+                self._cmd()
+        except Exception:
+            self._cmd()
+
+
 class ScreenshotOverlay:
     """
     Full-screen multi-monitor screenshot & annotation studio:
@@ -538,16 +606,26 @@ class ScreenshotOverlay:
         self._long_session: Optional[LongScreenshotSession] = None
 
         # 1. Capture screen & window snap targets BEFORE showing overlay
+        if sys.platform == "darwin":
+            self._ui_font, self._mono_font = "PingFang SC", "Menlo"
+        elif sys.platform == "win32":
+            self._ui_font, self._mono_font = "Microsoft YaHei UI", "Consolas"
+        else:
+            self._ui_font, self._mono_font = "Sans", "Monospace"
+
         self.vx, self.vy, self.vw, self.vh = get_virtual_screen_rect(self.parent)
         self.snap_windows = enumerate_snappable_windows(self.vx, self.vy, self.vw, self.vh)
+        self._has_window_snap = any(w.get("title") != "全屏" for w in self.snap_windows)
         if sys.platform == "darwin":
-            self.raw_screen = ImageGrab.grab().convert("RGBA")
+            self.raw_screen = ImageGrab.grab().convert("RGB")
         else:
-            self.raw_screen = ImageGrab.grab(all_screens=True).convert("RGBA")
+            self.raw_screen = ImageGrab.grab(all_screens=True).convert("RGB")
         if self.raw_screen.size != (self.vw, self.vh):
             resample = Image.Resampling.LANCZOS if sys.platform == "darwin" else Image.Resampling.BILINEAR
             self.raw_screen = self.raw_screen.resize((self.vw, self.vh), resample)
-        self.dark_screen = ImageEnhance.Brightness(self.raw_screen.convert("RGB")).enhance(0.42)
+        self.dark_screen = ImageEnhance.Brightness(self.raw_screen).enhance(0.42)
+        self._drag_render_after_id: Optional[str] = None
+        self._pending_drag_args: Optional[Tuple[bool, Optional[Tuple[int, int]]]] = None
 
         # Selection state: "hover" -> "selecting" -> "ready"
         self.phase = "hover"
@@ -682,7 +760,7 @@ class ScreenshotOverlay:
             padx=6,
             pady=5,
         )
-        self.tool_btns: Dict[str, tk.Button] = {}
+        self.tool_btns: Dict[str, _ChipBtn] = {}
 
         tool_defs = [
             ("rect", "□ 矩形"),
@@ -694,19 +772,16 @@ class ScreenshotOverlay:
             ("text", "T 文字"),
         ]
         for tid, label in tool_defs:
-            b = tk.Button(
+            b = _ChipBtn(
                 self.toolbar,
                 text=label,
-                font=("Microsoft YaHei UI", 9, "bold"),
+                font=(self._ui_font, 10 if sys.platform == "darwin" else 9, "bold"),
                 bg="#0F172A",
                 fg="#E2E8F0",
-                activebackground="#1E293B",
-                activeforeground="#FFFFFF",
-                relief="flat",
-                bd=0,
+                hover_bg="#1E293B",
+                hover_fg="#FFFFFF",
                 padx=8,
                 pady=5,
-                cursor="hand2",
                 command=lambda t=tid: self.select_tool(t),
             )
             b.pack(side="left", padx=2)
@@ -731,19 +806,16 @@ class ScreenshotOverlay:
         self._make_action_btn(self.toolbar, "另存为", self.save_as_file)
         self._make_action_btn(self.toolbar, "✕ 取消", self.cancel, fg="#FCA5A5")
 
-        finish_btn = tk.Button(
+        finish_btn = _ChipBtn(
             self.toolbar,
             text="✓ 完成",
-            font=("Microsoft YaHei UI", 9, "bold"),
+            font=(self._ui_font, 10 if sys.platform == "darwin" else 9, "bold"),
             bg="#2563EB",
             fg="#FFFFFF",
-            activebackground="#1D4ED8",
-            activeforeground="#FFFFFF",
-            relief="flat",
-            bd=0,
+            hover_bg="#1D4ED8",
+            hover_fg="#FFFFFF",
             padx=12,
             pady=5,
-            cursor="hand2",
             command=self.finish,
         )
         finish_btn.pack(side="left", padx=(4, 2))
@@ -760,21 +832,18 @@ class ScreenshotOverlay:
 
         # Fill mode group (shown for rect / ellipse)
         self.fill_frame = tk.Frame(self.propbar, bg="#1E293B")
-        self.fill_btns: Dict[str, tk.Button] = {}
+        self.fill_btns: Dict[str, _ChipBtn] = {}
         for fmode, flabel in [("none", "无填充"), ("translucent", "半透填充"), ("solid", "实心填充")]:
-            fb = tk.Button(
+            fb = _ChipBtn(
                 self.fill_frame,
                 text=flabel,
-                font=("Microsoft YaHei UI", 8, "bold"),
+                font=(self._ui_font, 9 if sys.platform == "darwin" else 8, "bold"),
                 bg="#1E293B",
                 fg="#CBD5E1",
-                activebackground="#334155",
-                activeforeground="#FFFFFF",
-                relief="flat",
-                bd=0,
+                hover_bg="#334155",
+                hover_fg="#FFFFFF",
                 padx=7,
                 pady=3,
-                cursor="hand2",
                 command=lambda m=fmode: self.set_fill_mode(m),
             )
             fb.pack(side="left", padx=1)
@@ -782,21 +851,18 @@ class ScreenshotOverlay:
 
         # Size presets group
         self.size_frame = tk.Frame(self.propbar, bg="#1E293B")
-        self.size_btns: Dict[int, tk.Button] = {}
+        self.size_btns: Dict[int, _ChipBtn] = {}
         for slabel, sval in SIZE_PRESETS:
-            sb = tk.Button(
+            sb = _ChipBtn(
                 self.size_frame,
                 text=slabel,
-                font=("Microsoft YaHei UI", 8, "bold"),
+                font=(self._ui_font, 9 if sys.platform == "darwin" else 8, "bold"),
                 bg="#1E293B",
                 fg="#CBD5E1",
-                activebackground="#334155",
-                activeforeground="#FFFFFF",
-                relief="flat",
-                bd=0,
+                hover_bg="#334155",
+                hover_fg="#FFFFFF",
                 padx=6,
                 pady=3,
-                cursor="hand2",
                 command=lambda v=sval: self.set_stroke_size(v),
             )
             sb.pack(side="left", padx=1)
@@ -805,7 +871,7 @@ class ScreenshotOverlay:
         self.size_val_label = tk.Label(
             self.size_frame,
             text="4px",
-            font=("Consolas", 9, "bold"),
+            font=(self._mono_font, 9, "bold"),
             bg="#1E293B",
             fg="#94A3B8",
             padx=4,
@@ -829,17 +895,16 @@ class ScreenshotOverlay:
             sw.bind("<Button-1>", lambda _e, c=hex_c: self.set_stroke_color(c))
             self.color_btns[hex_c] = sw
 
-        custom_c_btn = tk.Button(
+        custom_c_btn = _ChipBtn(
             self.color_frame,
             text="彩",
-            font=("Microsoft YaHei UI", 8, "bold"),
+            font=(self._ui_font, 9 if sys.platform == "darwin" else 8, "bold"),
             bg="#334155",
             fg="#F8FAFC",
-            relief="flat",
-            bd=0,
+            hover_bg="#475569",
+            hover_fg="#FFFFFF",
             padx=5,
             pady=2,
-            cursor="hand2",
             command=self._pick_custom_color,
         )
         custom_c_btn.pack(side="left", padx=(4, 0))
@@ -852,39 +917,33 @@ class ScreenshotOverlay:
     def _add_tb_divider(self, parent: tk.Frame):
         tk.Frame(parent, width=1, height=20, bg="#334155").pack(side="left", padx=5, pady=3)
 
-    def _make_action_btn(self, parent: tk.Frame, text: str, cmd: Callable, fg: str = "#E2E8F0") -> tk.Button:
-        b = tk.Button(
+    def _make_action_btn(self, parent: tk.Frame, text: str, cmd: Callable, fg: str = "#E2E8F0") -> _ChipBtn:
+        b = _ChipBtn(
             parent,
             text=text,
-            font=("Microsoft YaHei UI", 9),
+            font=(self._ui_font, 10 if sys.platform == "darwin" else 9),
             bg="#0F172A",
             fg=fg,
-            activebackground="#1E293B",
-            activeforeground="#FFFFFF",
-            relief="flat",
-            bd=0,
+            hover_bg="#1E293B",
+            hover_fg="#FFFFFF",
             padx=7,
             pady=5,
-            cursor="hand2",
             command=cmd,
         )
         b.pack(side="left", padx=1)
         return b
 
-    def _make_feature_btn(self, parent: tk.Frame, text: str, cmd: Callable) -> tk.Button:
-        b = tk.Button(
+    def _make_feature_btn(self, parent: tk.Frame, text: str, cmd: Callable) -> _ChipBtn:
+        b = _ChipBtn(
             parent,
             text=text,
-            font=("Microsoft YaHei UI", 9, "bold"),
+            font=(self._ui_font, 10 if sys.platform == "darwin" else 9, "bold"),
             bg="#1E293B",
             fg="#93C5FD",
-            activebackground="#334155",
-            activeforeground="#FFFFFF",
-            relief="flat",
-            bd=0,
+            hover_bg="#334155",
+            hover_fg="#FFFFFF",
             padx=9,
             pady=5,
-            cursor="hand2",
             command=cmd,
         )
         b.pack(side="left", padx=2)
@@ -928,22 +987,22 @@ class ScreenshotOverlay:
     def _refresh_toolbar_styles(self):
         for tid, btn in self.tool_btns.items():
             if tid == self.current_tool:
-                btn.configure(bg="#2563EB", fg="#FFFFFF")
+                btn.set_style("#2563EB", "#FFFFFF", "#1D4ED8", "#FFFFFF")
             else:
-                btn.configure(bg="#0F172A", fg="#E2E8F0")
+                btn.set_style("#0F172A", "#E2E8F0", "#1E293B", "#FFFFFF")
 
     def _refresh_propbar_styles(self):
         for fmode, fb in self.fill_btns.items():
             if fmode == self.fill_mode:
-                fb.configure(bg="#2563EB", fg="#FFFFFF")
+                fb.set_style("#2563EB", "#FFFFFF", "#1D4ED8", "#FFFFFF")
             else:
-                fb.configure(bg="#0F172A", fg="#CBD5E1")
+                fb.set_style("#1E293B", "#CBD5E1", "#334155", "#FFFFFF")
 
         for sval, sb in self.size_btns.items():
             if sval == self.stroke_size:
-                sb.configure(bg="#2563EB", fg="#FFFFFF")
+                sb.set_style("#2563EB", "#FFFFFF", "#1D4ED8", "#FFFFFF")
             else:
-                sb.configure(bg="#0F172A", fg="#CBD5E1")
+                sb.set_style("#1E293B", "#CBD5E1", "#334155", "#FFFFFF")
         self.size_val_label.configure(text=f"{self.stroke_size}px")
 
         for hex_c, sw in self.color_btns.items():
@@ -1021,11 +1080,75 @@ class ScreenshotOverlay:
                 return (x1, y1, x2, y2), w["title"]
         return (0, 0, self.vw, self.vh), "全屏"
 
+    def _draw_idle_hint(self):
+        self.canvas.delete("sel_hint")
+        txt = "按住拖拽框选截图区域  ·  Esc 取消"
+        cx = self.vw // 2
+        cy = 34
+        tid = self.canvas.create_text(
+            cx,
+            cy,
+            text=txt,
+            fill="#F8FAFC",
+            font=(self._ui_font, 11 if sys.platform == "darwin" else 10, "bold"),
+            tags="sel_hint",
+        )
+        bbox = self.canvas.bbox(tid)
+        if bbox:
+            bg_id = self.canvas.create_rectangle(
+                bbox[0] - 14,
+                bbox[1] - 7,
+                bbox[2] + 14,
+                bbox[3] + 7,
+                fill="#0F172A",
+                outline="#334155",
+                width=1,
+                tags="sel_hint",
+            )
+            self.canvas.tag_lower(bg_id, tid)
+
+    def _schedule_drag_render(self, is_hover: bool = False, cursor_pt: Optional[Tuple[int, int]] = None):
+        """Coalesce rapid 120Hz trackpad/mouse events to ~60 FPS so macOS dragging stays smooth."""
+        self._pending_drag_args = (is_hover, cursor_pt)
+        if self._drag_render_after_id is not None:
+            return
+        try:
+            self._drag_render_after_id = self.win.after(16, self._flush_drag_render)
+        except Exception:
+            self._flush_drag_render()
+
+    def _flush_drag_render(self):
+        self._drag_render_after_id = None
+        args = self._pending_drag_args
+        self._pending_drag_args = None
+        if args is None or not self.win.winfo_exists():
+            return
+        self._render_selection_box(is_hover=args[0], cursor_pt=args[1])
+
+    def _cancel_pending_render(self):
+        aid = self._drag_render_after_id
+        self._drag_render_after_id = None
+        self._pending_drag_args = None
+        if aid is not None:
+            try:
+                self.win.after_cancel(aid)
+            except Exception:
+                pass
+
     def _update_hover_snap(self, cx: int, cy: int):
+        # On platforms without per-window snap (macOS/Linux), keep the whole screen crisply dimmed
+        # instead of highlighting the entire monitor bright white!
+        if not self._has_window_snap:
+            self.sel = None
+            self.hover_win_title = ""
+            self.canvas.delete("sel_chrome")
+            self.canvas.delete("magnifier")
+            self._draw_idle_hint()
+            return
         rect, title = self._find_snap_window(cx, cy)
         self.sel = rect
         self.hover_win_title = title
-        self._render_selection_box(is_hover=True, cursor_pt=(cx, cy))
+        self._schedule_drag_render(is_hover=True, cursor_pt=(cx, cy))
 
     def _hit_test_handle(self, cx: int, cy: int) -> Optional[str]:
         if not self.sel:
@@ -1056,6 +1179,7 @@ class ScreenshotOverlay:
     def _render_selection_box(self, is_hover: bool = False, cursor_pt: Optional[Tuple[int, int]] = None):
         self.canvas.delete("sel_chrome")
         self.canvas.delete("magnifier")
+        self.canvas.delete("sel_hint")
         if not self.sel:
             return
 
@@ -1094,7 +1218,7 @@ class ScreenshotOverlay:
             by + 11,
             text=label_txt,
             fill="#F8FAFC",
-            font=("Microsoft YaHei UI", 9, "bold"),
+            font=(self._ui_font, 10 if sys.platform == "darwin" else 9, "bold"),
             anchor="w",
             tags="sel_chrome",
         )
@@ -1155,14 +1279,16 @@ class ScreenshotOverlay:
 
         px_clamped = max(0, min(self.vw - 1, cx))
         py_clamped = max(0, min(self.vh - 1, cy))
-        r, g, b, _ = self.raw_screen.getpixel((px_clamped, py_clamped))
+        px_val = self.raw_screen.getpixel((px_clamped, py_clamped))
+        r, g, b = px_val[0], px_val[1], px_val[2]
         hex_str = f"#{r:02X}{g:02X}{b:02X}  ({px_clamped}, {py_clamped})"
         self.canvas.create_text(
             lx + box_w // 2, ly + box_w + 13,
-            text=hex_str, fill="#E2E8F0", font=("Consolas", 8, "bold"), tags="magnifier"
+            text=hex_str, fill="#E2E8F0", font=(self._mono_font, 8, "bold"), tags="magnifier"
         )
 
     def _lock_selection(self):
+        self._cancel_pending_render()
         if not self.sel:
             return
         x1, y1, x2, y2 = self.sel
@@ -1260,7 +1386,7 @@ class ScreenshotOverlay:
             x1, x2 = sorted((px, cx))
             y1, y2 = sorted((py, cy))
             self.sel = (x1, y1, max(x1 + 1, x2), max(y1 + 1, y2))
-            self._render_selection_box(is_hover=False, cursor_pt=(cx, cy))
+            self._schedule_drag_render(is_hover=False, cursor_pt=(cx, cy))
             return
 
         if self._drag_mode == "move" and self._orig_sel:
@@ -1270,7 +1396,7 @@ class ScreenshotOverlay:
             ny1 = max(0, min(self.vh - h, oy1 + (cy - py)))
             self.sel = (nx1, ny1, nx1 + w, ny1 + h)
             self._base_crop = None
-            self._render_selection_box(is_hover=False)
+            self._schedule_drag_render(is_hover=False)
             return
 
         if self._drag_mode and self._drag_mode.startswith("resize:") and self._orig_sel:
@@ -1288,7 +1414,7 @@ class ScreenshotOverlay:
             ry1, ry2 = sorted((y1, y2))
             self.sel = (rx1, ry1, max(rx1 + 6, rx2), max(ry1 + 6, ry2))
             self._base_crop = None
-            self._render_selection_box(is_hover=False)
+            self._schedule_drag_render(is_hover=False)
             return
 
         if self._drag_mode == "draw" and self._active_draft is not None:
@@ -1801,6 +1927,7 @@ class ScreenshotOverlay:
         self._close_window()
 
     def _close_window(self):
+        self._cancel_pending_render()
         try:
             if self.win.winfo_exists():
                 self.win.destroy()

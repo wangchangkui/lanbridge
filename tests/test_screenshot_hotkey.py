@@ -115,6 +115,23 @@ class ScreenshotHotkeyMacOSTests(unittest.TestCase):
             rect = screenshot_tool.get_virtual_screen_rect(fake_parent)
         self.assertEqual(rect, (0, 0, 1512, 982))
 
+    def test_screenshot_overlay_uses_chip_btn_and_no_fullscreen_white_hover(self):
+        # macOS/Linux fallback snap list has only "全屏"; must keep screen dimmed instead of bright full-screen box.
+        overlay = object.__new__(screenshot_tool.ScreenshotOverlay)
+        overlay._has_window_snap = False
+        overlay.sel = (0, 0, 100, 100)
+        overlay.hover_win_title = "全屏"
+        overlay.canvas = MagicMock()
+        overlay.vw = 1512
+        overlay.vh = 982
+        overlay._ui_font = "PingFang SC"
+        overlay.canvas.bbox.return_value = (100, 20, 300, 40)
+        overlay._update_hover_snap(200, 200)
+        self.assertIsNone(overlay.sel)
+        self.assertEqual(overlay.hover_win_title, "")
+        self.assertTrue(overlay.canvas.create_text.called)
+        self.assertTrue(hasattr(screenshot_tool, "_ChipBtn"))
+
 
 if __name__ == "__main__":
     unittest.main()
