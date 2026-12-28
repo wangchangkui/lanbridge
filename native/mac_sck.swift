@@ -799,10 +799,8 @@ public func lb_mac_request_accessibility() -> Int32 {
 }
 
 // ============================================================================
-// 3. Global Hotkey (Carbon RegisterEventHotKey: Control+1, zero TCC needed)
+// 3. Global Hotkey (Carbon RegisterEventHotKey: Control+1, zero TCC & zero re-entrancy)
 // ============================================================================
-
-private typealias LanBridgeHotKeyCallback = @convention(c) () -> Void
 
 private let kLanBridgeHotKeySignature: OSType = 0x4C42_534E // 'LBSN'
 private let kLanBridgeHotKeyID: UInt32 = 1
@@ -813,15 +811,12 @@ private final class LanBridgeMacHotKeyManager {
     private let lock = NSLock()
     private var hotKeyRef: EventHotKeyRef?
     private var handlerRef: EventHandlerRef?
-    private var callback: LanBridgeHotKeyCallback?
+    private var pendingTriggers: Int32 = 0
 
-    func register(cb: LanBridgeHotKeyCallback) -> Int32 {
+    func register() -> Int32 {
         var result: OSStatus = noErr
         let work = {
             self.unregisterOnMain()
-            self.lock.lock()
-            self.callback = cb
-            self.lock.unlock()
 
             var eventType = EventTypeSpec(
                 eventClass: OSType(kEventClassKeyboard),
@@ -837,9 +832,6 @@ private final class LanBridgeMacHotKeyManager {
                 &newHandler
             )
             if installStatus != noErr {
-                self.lock.lock()
-                self.callback = nil
-                self.lock.unlock()
                 result = installStatus
                 return
             }
@@ -861,9 +853,6 @@ private final class LanBridgeMacHotKeyManager {
                 if let h = newHandler {
                     RemoveEventHandler(h)
                 }
-                self.lock.lock()
-                self.callback = nil
-                self.lock.unlock()
                 result = regStatus
                 return
             }
@@ -902,15 +891,24 @@ private final class LanBridgeMacHotKeyManager {
             handlerRef = nil
         }
         lock.lock()
-        callback = nil
+        pendingTriggers = 0
         lock.unlock()
     }
 
-    fileprivate func fire() {
+    fileprivate func recordTrigger() {
         lock.lock()
-        let cb = callback
+        if pendingTriggers < 16 {
+            pendingTriggers += 1
+        }
         lock.unlock()
-        cb?()
+    }
+
+    func consumeTriggers() -> Int32 {
+        lock.lock()
+        let count = pendingTriggers
+        pendingTriggers = 0
+        lock.unlock()
+        return count
     }
 }
 
@@ -936,16 +934,22 @@ private func macHotKeyEventHandler(
         && hotKeyID.signature == kLanBridgeHotKeySignature
         && hotKeyID.id == kLanBridgeHotKeyID
     {
+        // Only bump a native counter — never re-enter Python/Tcl from Carbon event dispatch.
         let mgr = Unmanaged<LanBridgeMacHotKeyManager>.fromOpaque(ptr).takeUnretainedValue()
-        mgr.fire()
+        mgr.recordTrigger()
         return noErr
     }
     return OSStatus(eventNotHandledErr)
 }
 
-@_cdecl("lb_mac_hotkey_register")
-public func lb_mac_hotkey_register(_ cb: @convention(c) () -> Void) -> Int32 {
-    return LanBridgeMacHotKeyManager.shared.register(cb: cb)
+@_cdecl("lb_mac_hotkey_register_poll")
+public func lb_mac_hotkey_register_poll() -> Int32 {
+    return LanBridgeMacHotKeyManager.shared.register()
+}
+
+@_cdecl("lb_mac_hotkey_consume")
+public func lb_mac_hotkey_consume() -> Int32 {
+    return LanBridgeMacHotKeyManager.shared.consumeTriggers()
 }
 
 @_cdecl("lb_mac_hotkey_unregister")

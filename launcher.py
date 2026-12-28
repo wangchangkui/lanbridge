@@ -2073,6 +2073,11 @@ class LanBridgeLauncherApp:
     def _poll_tailscale_queue(self):
         if self._closing:
             return
+        if self._is_mac and self.hotkey_mgr is not None:
+            try:
+                self.hotkey_mgr.poll()
+            except Exception:
+                pass
         try:
             while True:
                 cb = self._ui_cb_queue.get_nowait()
@@ -3873,10 +3878,7 @@ class LanBridgeLauncherApp:
 
     def schedule_screenshot(self):
         if not self._closing:
-            try:
-                self.root.after(0, self._open_screenshot_overlay)
-            except Exception:
-                pass
+            self._ui_cb_queue.put(self._open_screenshot_overlay)
 
     def _open_screenshot_overlay(self):
         if self._closing or self._active_screenshot is not None:
@@ -3985,17 +3987,11 @@ class LanBridgeLauncherApp:
 
     def schedule_show(self):
         if not self._closing:
-            try:
-                self.root.after(0, self._bring_to_front)
-            except Exception:
-                pass
+            self._ui_cb_queue.put(self._bring_to_front)
 
     def schedule_exit(self):
         if not self._closing:
-            try:
-                self.root.after(0, self.quit_app)
-            except Exception:
-                pass
+            self._ui_cb_queue.put(self.quit_app)
 
     def restart_as_admin(self):
         if self._closing or self._svc_transitioning or windows_admin():

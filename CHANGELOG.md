@@ -2,6 +2,12 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v1.12.3] - 2026-12-28
+
+### 修复 macOS 按下 `Control+1` 崩溃（`PyEval_RestoreThread` / `SIGABRT`）
+- **彻底移除 Carbon 回调重入 Python/Tkinter**：`native/mac_sck.swift` 中的 `macHotKeyEventHandler` 不再直接回调 Python `CFUNCTYPE`（此前在 `Tcl_DoOneEvent` 事件分发栈中重入 Python 触发 CPython 3.13 `PyEval_RestoreThread` 致命崩溃），改为仅在原生侧原子累加触发计数，由主线程 UI 轮询循环安全消费。
+- **跨线程/热键调度全量走 `_ui_cb_queue`**：`schedule_screenshot`、`schedule_show`、`schedule_exit` 均改为投递至线程安全的 Python 队列，在干净的主线程上下文执行，杜绝后台线程或事件钩子直接调用 `root.after()` 破坏 `_tkinter` GIL 状态。
+
 ## [v1.12.2] - 2026-12-28
 
 ### macOS 全局截图快捷键修复

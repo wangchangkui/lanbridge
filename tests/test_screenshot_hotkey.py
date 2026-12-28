@@ -32,20 +32,25 @@ class ScreenshotHotkeyMacOSTests(unittest.TestCase):
             screenshot_tool._is_macos_control_one_event(18, 0x00040000 | 0x00020000, fake_q)
         )
 
-    def test_macos_carbon_register_fire_and_stop(self):
+    def test_macos_carbon_poll_register_consume_and_stop(self):
         fired = []
-        captured_cb = {}
+        pending = [0]
         unreg_called = []
 
-        def _reg(cb):
-            captured_cb["cb"] = cb
+        def _reg():
             return 0
+
+        def _consume():
+            val = pending[0]
+            pending[0] = 0
+            return val
 
         def _unreg():
             unreg_called.append(True)
 
         fake_lib = types.SimpleNamespace(
-            lb_mac_hotkey_register=_reg,
+            lb_mac_hotkey_register_poll=_reg,
+            lb_mac_hotkey_consume=_consume,
             lb_mac_hotkey_unregister=_unreg,
         )
         fake_rc = types.SimpleNamespace(load_macos_sck_dylib=lambda: fake_lib)
@@ -57,17 +62,24 @@ class ScreenshotHotkeyMacOSTests(unittest.TestCase):
             self.assertTrue(ok)
             self.assertTrue(mgr.is_registered)
             self.assertEqual(mgr.backend, "mac-carbon")
-            captured_cb["cb"]()
+            self.assertEqual(mgr.poll(), 0)
+            self.assertEqual(fired, [])
+            pending[0] = 1
+            self.assertEqual(mgr.poll(), 1)
             self.assertEqual(fired, [True])
+            self.assertEqual(mgr.poll(), 0)
             mgr.stop()
             self.assertFalse(mgr.is_registered)
             self.assertEqual(unreg_called, [True])
 
     def test_macos_falls_back_when_carbon_fails_and_no_quartz(self):
-        def _fail(_cb):
+        def _fail():
             return -9878
 
-        fake_lib = types.SimpleNamespace(lb_mac_hotkey_register=_fail)
+        fake_lib = types.SimpleNamespace(
+            lb_mac_hotkey_register_poll=_fail,
+            lb_mac_hotkey_consume=lambda: 0,
+        )
         fake_rc = types.SimpleNamespace(load_macos_sck_dylib=lambda: fake_lib)
         mgr = screenshot_tool.GlobalHotkeyManager(on_trigger=lambda: None)
         with patch.object(sys, "platform", "darwin"), patch.dict(

@@ -109,7 +109,6 @@ def get_virtual_screen_rect(parent: Optional[Any] = None) -> Tuple[int, int, int
 
 
 _MAC_VK_ANSI_1 = 18
-_MAC_HOTKEY_CB = ctypes.CFUNCTYPE(None)
 
 
 def _is_macos_control_one_event(keycode: int, flags: int, quartz_mod) -> bool:
@@ -242,9 +241,8 @@ class GlobalHotkeyManager:
         self._ready = threading.Event()
         self._backend: str = ""
         self._last_error: str = ""
-        # macOS Carbon state
+        # macOS Carbon polling state (no C->Python callbacks inside Carbon event dispatch)
         self._mac_sck_lib = None
-        self._mac_carbon_cb = None
         # macOS Quartz fallback state
         self._mac_runloop = None
         self._mac_tap = None
@@ -311,32 +309,51 @@ class GlobalHotkeyManager:
             return True
         return self._start_macos_quartz()
 
+    def poll(self) -> int:
+        """
+        Poll pending triggers for macOS Carbon hotkey on the clean main UI thread.
+        Returns the number of hotkey presses consumed.
+        """
+        if not self._enabled or self._backend != "mac-carbon":
+            return 0
+        lib = self._mac_sck_lib
+        if lib is None or not hasattr(lib, "lb_mac_hotkey_consume"):
+            return 0
+        try:
+            count = int(lib.lb_mac_hotkey_consume())
+        except Exception:
+            return 0
+        if count > 0:
+            self.on_trigger()
+        return count
+
     def _start_macos_carbon(self) -> bool:
         try:
             from remote_control import load_macos_sck_dylib
 
             lib = load_macos_sck_dylib()
-            if lib is None or not hasattr(lib, "lb_mac_hotkey_register"):
+            if (
+                lib is None
+                or not hasattr(lib, "lb_mac_hotkey_register_poll")
+                or not hasattr(lib, "lb_mac_hotkey_consume")
+            ):
                 self._last_error = "未加载原生 macOS 热键组件"
                 return False
 
-            if getattr(lib.lb_mac_hotkey_register, "argtypes", None) is None:
-                lib.lb_mac_hotkey_register.argtypes = [_MAC_HOTKEY_CB]
-                lib.lb_mac_hotkey_register.restype = ctypes.c_int32
+            if getattr(lib.lb_mac_hotkey_register_poll, "argtypes", None) is None:
+                lib.lb_mac_hotkey_register_poll.argtypes = []
+                lib.lb_mac_hotkey_register_poll.restype = ctypes.c_int32
+            if getattr(lib.lb_mac_hotkey_consume, "argtypes", None) is None:
+                lib.lb_mac_hotkey_consume.argtypes = []
+                lib.lb_mac_hotkey_consume.restype = ctypes.c_int32
             if hasattr(lib, "lb_mac_hotkey_unregister"):
                 lib.lb_mac_hotkey_unregister.argtypes = []
                 lib.lb_mac_hotkey_unregister.restype = None
 
-            def _on_mac_hotkey():
-                if self._enabled:
-                    self.on_trigger()
-
-            c_cb = _MAC_HOTKEY_CB(_on_mac_hotkey)
             self._enabled = True
-            status = int(lib.lb_mac_hotkey_register(c_cb))
+            status = int(lib.lb_mac_hotkey_register_poll())
             if status == 0:
                 self._mac_sck_lib = lib
-                self._mac_carbon_cb = c_cb
                 self._backend = "mac-carbon"
                 self._registered = True
                 self._last_error = ""
@@ -357,7 +374,6 @@ class GlobalHotkeyManager:
             except Exception:
                 pass
         self._mac_sck_lib = None
-        self._mac_carbon_cb = None
         self._registered = False
         self._backend = ""
 
