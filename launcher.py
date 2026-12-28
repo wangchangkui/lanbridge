@@ -796,6 +796,9 @@ class LanBridgeLauncherApp:
                 self.root.createcommand("::tk::mac::Quit", self.schedule_exit)
             except Exception:
                 pass
+            cur_s = self.db.get_settings() if self.db else {"screenshot_hotkey_enabled": True}
+            if cur_s.get("screenshot_hotkey_enabled", True):
+                self.hotkey_mgr.start()
         else:
             self.tray = None
             self.root.protocol("WM_DELETE_WINDOW", self.quit_app)
@@ -1546,14 +1549,20 @@ class LanBridgeLauncherApp:
             show_divider=True,
         )
 
-        if self._is_win:
+        if self._is_win or self._is_mac:
             self.screenshot_hk_var = tk.BooleanVar(
                 value=bool(current_settings.get("screenshot_hotkey_enabled", True))
             )
+            hk_label = "启用 Control+1 快捷截图" if self._is_mac else "启用 Ctrl+1 快捷截图"
+            hk_sub = (
+                "支持区域标注、长截图与剪贴板同步"
+                if self._is_mac
+                else "支持窗口吸附、长截图、OCR 识别与图形马赛克标注"
+            )
             self._add_toggle_row(
                 toggles_card,
-                title="启用 Ctrl+1 快捷截图",
-                subtitle="支持窗口吸附、长截图、OCR 识别与图形马赛克标注",
+                title=hk_label,
+                subtitle=hk_sub,
                 variable=self.screenshot_hk_var,
                 command=self.toggle_screenshot_hotkey,
                 show_divider=True,
@@ -2866,7 +2875,7 @@ class LanBridgeLauncherApp:
         if self._is_win:
             self.foot_note_var.set("Ctrl+1 快捷截图  ·  关闭窗口自动驻留右下角托盘")
         elif self._is_mac:
-            self.foot_note_var.set("关闭窗口后台继续运行  ·  点击 Dock 图标重新唤出")
+            self.foot_note_var.set("Control+1 快捷截图  ·  关闭窗口后台继续运行")
         else:
             self.foot_note_var.set("命令行无界面运行可添加 --cli 参数")
 
@@ -3846,10 +3855,19 @@ class LanBridgeLauncherApp:
             ok = self.hotkey_mgr.start()
             if not ok and messagebox is not None:
                 self.screenshot_hk_var.set(False)
-                messagebox.showwarning(
-                    "快捷键被占用",
-                    "Ctrl+1 全局快捷键当前已被其他软件占用，请先关闭冲突热键后重试。",
-                )
+                if self._is_mac:
+                    detail = (
+                        "Control+1 全局快捷键注册失败，可能已被系统「调度中心 → 切换到桌面 1」或其他软件占用。"
+                        "请在「系统设置 → 键盘 → 键盘快捷键 → 调度中心」关闭冲突项（或授予辅助功能权限）后重试。"
+                    )
+                    if getattr(self.hotkey_mgr, "last_error", ""):
+                        detail += f"\n\n详情：{self.hotkey_mgr.last_error}"
+                    messagebox.showwarning("快捷键不可用", detail)
+                else:
+                    messagebox.showwarning(
+                        "快捷键被占用",
+                        "Ctrl+1 全局快捷键当前已被其他软件占用，请先关闭冲突热键后重试。",
+                    )
         else:
             self.hotkey_mgr.stop()
 
@@ -3925,7 +3943,8 @@ class LanBridgeLauncherApp:
 
             is_long = ht > int(w * 1.8) and ht > 1000
             caption = f"长截图 {w}×{ht}" if is_long else f"标注截图 {w}×{ht}"
-            src_lbl = "Windows 长截图" if is_long else "Windows 截图"
+            os_name = "macOS" if self._is_mac else ("Windows" if self._is_win else "Linux")
+            src_lbl = f"{os_name} 长截图" if is_long else f"{os_name} 截图"
 
             item = self.db.add_clipboard_item(
                 content_type="image",

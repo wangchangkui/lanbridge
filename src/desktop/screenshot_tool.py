@@ -87,8 +87,8 @@ def hex_to_rgba(hex_color: str, alpha: int = 255) -> Tuple[int, int, int, int]:
     return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16), alpha)
 
 
-def get_virtual_screen_rect() -> Tuple[int, int, int, int]:
-    """Return (vx, vy, vw, vh) covering all connected monitors on Windows."""
+def get_virtual_screen_rect(parent: Optional[Any] = None) -> Tuple[int, int, int, int]:
+    """Return (vx, vy, vw, vh) in GUI logical coordinates covering the target display area."""
     if sys.platform == "win32" and user32 is not None:
         vx = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
         vy = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
@@ -96,8 +96,46 @@ def get_virtual_screen_rect() -> Tuple[int, int, int, int]:
         vh = int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
         if vw > 0 and vh > 0:
             return vx, vy, vw, vh
+    if sys.platform == "darwin" and parent is not None:
+        try:
+            sw = int(parent.winfo_screenwidth())
+            sh = int(parent.winfo_screenheight())
+            if sw > 0 and sh > 0:
+                return 0, 0, sw, sh
+        except Exception:
+            pass
     img = ImageGrab.grab()
     return 0, 0, img.width, img.height
+
+
+_MAC_VK_ANSI_1 = 18
+_MAC_HOTKEY_CB = ctypes.CFUNCTYPE(None)
+
+
+def _is_macos_control_one_event(keycode: int, flags: int, quartz_mod) -> bool:
+    """Return True when a Quartz keyDown event is exact Control+1 (no Cmd/Opt/Shift)."""
+    if int(keycode) != _MAC_VK_ANSI_1:
+        return False
+    ctrl_mask = int(getattr(quartz_mod, "kCGEventFlagMaskControl", 0x00040000))
+    cmd_mask = int(getattr(quartz_mod, "kCGEventFlagMaskCommand", 0x00100000))
+    opt_mask = int(getattr(quartz_mod, "kCGEventFlagMaskAlternate", 0x00080000))
+    shift_mask = int(getattr(quartz_mod, "kCGEventFlagMaskShift", 0x00020000))
+    relevant = ctrl_mask | cmd_mask | opt_mask | shift_mask
+    return (int(flags) & relevant) == ctrl_mask
+
+
+def _activate_macos_app():
+    """Bring LanBridge forward on macOS so a background hotkey overlay receives mouse/keys."""
+    if sys.platform != "darwin":
+        return
+    try:
+        from AppKit import NSApplication
+
+        app = NSApplication.sharedApplication()
+        if app is not None:
+            app.activateIgnoringOtherApps_(True)
+    except Exception:
+        pass
 
 
 def enumerate_snappable_windows(vx: int, vy: int, vw: int, vh: int) -> List[Dict[str, Any]]:
@@ -188,8 +226,11 @@ def _load_cjk_font(px_size: int) -> ImageFont.FreeTypeFont:
 
 class GlobalHotkeyManager:
     """
-    System-wide Windows hotkey listener for Ctrl+1 using Win32 RegisterHotKey.
-    Runs in its own daemon thread with zero CPU usage while idle.
+    System-wide hotkey listener for Ctrl+1 (Windows) / Control+1 (macOS):
+      - Windows: Win32 RegisterHotKey on a dedicated daemon thread.
+      - macOS:   Carbon RegisterEventHotKey via bundled liblanbridge_sck.dylib (zero TCC needed),
+                 with automatic fallback to Quartz CGEventTapCreate when running without the dylib
+                 or when Carbon registration returns an error.
     """
 
     def __init__(self, on_trigger: Callable[[], None]):
@@ -199,12 +240,32 @@ class GlobalHotkeyManager:
         self._enabled = False
         self._registered = False
         self._ready = threading.Event()
+        self._backend: str = ""
+        self._last_error: str = ""
+        # macOS Carbon state
+        self._mac_sck_lib = None
+        self._mac_carbon_cb = None
+        # macOS Quartz fallback state
+        self._mac_runloop = None
+        self._mac_tap = None
+        self._mac_tap_cb = None
 
     @property
     def is_registered(self) -> bool:
         return self._registered
 
+    @property
+    def backend(self) -> str:
+        return self._backend
+
+    @property
+    def last_error(self) -> str:
+        return self._last_error
+
     def start(self) -> bool:
+        self._last_error = ""
+        if sys.platform == "darwin":
+            return self._start_macos()
         if sys.platform != "win32" or user32 is None:
             return False
         if self._thread and self._thread.is_alive():
@@ -216,10 +277,18 @@ class GlobalHotkeyManager:
         )
         self._thread.start()
         self._ready.wait(timeout=2.0)
+        if self._registered:
+            self._backend = "win32"
         return self._registered
 
     def stop(self):
         self._enabled = False
+        if self._backend == "mac-carbon":
+            self._stop_macos_carbon()
+            return
+        if self._backend == "mac-quartz":
+            self._stop_macos_quartz()
+            return
         tid = self._thread_id
         if tid and user32 is not None:
             try:
@@ -231,6 +300,169 @@ class GlobalHotkeyManager:
         self._thread = None
         self._thread_id = 0
         self._registered = False
+        self._backend = ""
+
+    # ---------------- macOS: Carbon primary + Quartz CGEventTap fallback ----------------
+
+    def _start_macos(self) -> bool:
+        if self._registered:
+            return True
+        if self._start_macos_carbon():
+            return True
+        return self._start_macos_quartz()
+
+    def _start_macos_carbon(self) -> bool:
+        try:
+            from remote_control import load_macos_sck_dylib
+
+            lib = load_macos_sck_dylib()
+            if lib is None or not hasattr(lib, "lb_mac_hotkey_register"):
+                self._last_error = "未加载原生 macOS 热键组件"
+                return False
+
+            if getattr(lib.lb_mac_hotkey_register, "argtypes", None) is None:
+                lib.lb_mac_hotkey_register.argtypes = [_MAC_HOTKEY_CB]
+                lib.lb_mac_hotkey_register.restype = ctypes.c_int32
+            if hasattr(lib, "lb_mac_hotkey_unregister"):
+                lib.lb_mac_hotkey_unregister.argtypes = []
+                lib.lb_mac_hotkey_unregister.restype = None
+
+            def _on_mac_hotkey():
+                if self._enabled:
+                    self.on_trigger()
+
+            c_cb = _MAC_HOTKEY_CB(_on_mac_hotkey)
+            self._enabled = True
+            status = int(lib.lb_mac_hotkey_register(c_cb))
+            if status == 0:
+                self._mac_sck_lib = lib
+                self._mac_carbon_cb = c_cb
+                self._backend = "mac-carbon"
+                self._registered = True
+                self._last_error = ""
+                return True
+            self._enabled = False
+            self._last_error = f"Carbon 热键注册失败 (OSStatus={status})"
+            return False
+        except Exception as exc:
+            self._enabled = False
+            self._last_error = f"Carbon 热键初始化异常: {exc}"
+            return False
+
+    def _stop_macos_carbon(self):
+        lib = self._mac_sck_lib
+        if lib is not None and hasattr(lib, "lb_mac_hotkey_unregister"):
+            try:
+                lib.lb_mac_hotkey_unregister()
+            except Exception:
+                pass
+        self._mac_sck_lib = None
+        self._mac_carbon_cb = None
+        self._registered = False
+        self._backend = ""
+
+    def _start_macos_quartz(self) -> bool:
+        try:
+            import Quartz  # type: ignore
+        except Exception as exc:
+            if not self._last_error:
+                self._last_error = f"缺少 Quartz 支持: {exc}"
+            return False
+        if self._thread and self._thread.is_alive():
+            return self._registered
+        self._enabled = True
+        self._ready.clear()
+        self._thread = threading.Thread(
+            target=self._loop_macos_quartz,
+            args=(Quartz,),
+            name="LanBridgeMacQuartzHotkey",
+            daemon=True,
+        )
+        self._thread.start()
+        self._ready.wait(timeout=2.0)
+        if self._registered:
+            self._backend = "mac-quartz"
+        return self._registered
+
+    def _loop_macos_quartz(self, Quartz):
+        def _tap_cb(_proxy, event_type, event, _refcon):
+            try:
+                if event_type in (
+                    Quartz.kCGEventTapDisabledByTimeout,
+                    Quartz.kCGEventTapDisabledByUserInput,
+                ):
+                    if self._mac_tap is not None and self._enabled:
+                        Quartz.CGEventTapEnable(self._mac_tap, True)
+                    return event
+                if event_type == Quartz.kCGEventKeyDown and self._enabled:
+                    keycode = Quartz.CGEventGetIntegerValueField(
+                        event, Quartz.kCGKeyboardEventKeycode
+                    )
+                    flags = Quartz.CGEventGetFlags(event)
+                    if _is_macos_control_one_event(keycode, flags, Quartz):
+                        autorepeat = Quartz.CGEventGetIntegerValueField(
+                            event, Quartz.kCGKeyboardEventAutorepeat
+                        )
+                        if not autorepeat:
+                            self.on_trigger()
+                        return None
+            except Exception:
+                pass
+            return event
+
+        mask = Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown)
+        tap = Quartz.CGEventTapCreate(
+            Quartz.kCGSessionEventTap,
+            Quartz.kCGHeadInsertEventTap,
+            Quartz.kCGEventTapOptionDefault,
+            mask,
+            _tap_cb,
+            None,
+        )
+        if tap is None:
+            self._enabled = False
+            self._registered = False
+            self._last_error = "Quartz 事件监听创建失败（需授予辅助功能 / 输入监控权限）"
+            self._ready.set()
+            return
+
+        source = Quartz.CFMachPortCreateRunLoopSource(None, tap, 0)
+        rl = Quartz.CFRunLoopGetCurrent()
+        self._mac_tap = tap
+        self._mac_tap_cb = _tap_cb
+        self._mac_runloop = rl
+        Quartz.CFRunLoopAddSource(rl, source, Quartz.kCFRunLoopCommonModes)
+        Quartz.CGEventTapEnable(tap, True)
+        self._registered = True
+        self._last_error = ""
+        self._ready.set()
+        try:
+            Quartz.CFRunLoopRun()
+        finally:
+            try:
+                Quartz.CGEventTapEnable(tap, False)
+            except Exception:
+                pass
+            self._mac_tap = None
+            self._mac_tap_cb = None
+            self._mac_runloop = None
+            self._registered = False
+            self._backend = ""
+
+    def _stop_macos_quartz(self):
+        rl = self._mac_runloop
+        if rl is not None:
+            try:
+                import Quartz  # type: ignore
+
+                Quartz.CFRunLoopStop(rl)
+            except Exception:
+                pass
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        self._thread = None
+        self._registered = False
+        self._backend = ""
 
     def _loop(self):
         self._thread_id = int(kernel32.GetCurrentThreadId())
@@ -290,11 +522,15 @@ class ScreenshotOverlay:
         self._long_session: Optional[LongScreenshotSession] = None
 
         # 1. Capture screen & window snap targets BEFORE showing overlay
-        self.vx, self.vy, self.vw, self.vh = get_virtual_screen_rect()
+        self.vx, self.vy, self.vw, self.vh = get_virtual_screen_rect(self.parent)
         self.snap_windows = enumerate_snappable_windows(self.vx, self.vy, self.vw, self.vh)
-        self.raw_screen = ImageGrab.grab(all_screens=True).convert("RGBA")
+        if sys.platform == "darwin":
+            self.raw_screen = ImageGrab.grab().convert("RGBA")
+        else:
+            self.raw_screen = ImageGrab.grab(all_screens=True).convert("RGBA")
         if self.raw_screen.size != (self.vw, self.vh):
-            self.raw_screen = self.raw_screen.resize((self.vw, self.vh), Image.Resampling.BILINEAR)
+            resample = Image.Resampling.LANCZOS if sys.platform == "darwin" else Image.Resampling.BILINEAR
+            self.raw_screen = self.raw_screen.resize((self.vw, self.vh), resample)
         self.dark_screen = ImageEnhance.Brightness(self.raw_screen.convert("RGB")).enhance(0.42)
 
         # Selection state: "hover" -> "selecting" -> "ready"
@@ -380,6 +616,8 @@ class ScreenshotOverlay:
         self.canvas.bind("<ButtonRelease-1>", self._on_left_up)
         self.canvas.bind("<Double-Button-1>", self._on_double_click)
         self.canvas.bind("<ButtonPress-3>", self._on_right_click)
+        if sys.platform == "darwin":
+            self.canvas.bind("<ButtonPress-2>", self._on_right_click)
         self.win.bind("<MouseWheel>", self._on_mouse_wheel)
 
         self.win.bind("<Escape>", lambda _e: self.cancel())
@@ -390,7 +628,16 @@ class ScreenshotOverlay:
         self.win.bind("<Control-Y>", lambda _e: self.redo())
         self.win.bind("<Control-s>", lambda _e: self.save_as_file())
         self.win.bind("<Control-S>", lambda _e: self.save_as_file())
+        if sys.platform == "darwin":
+            self.win.bind("<Command-z>", lambda _e: self.undo())
+            self.win.bind("<Command-Z>", lambda _e: self.redo())
+            self.win.bind("<Command-y>", lambda _e: self.redo())
+            self.win.bind("<Command-Y>", lambda _e: self.redo())
+            self.win.bind("<Command-s>", lambda _e: self.save_as_file())
+            self.win.bind("<Command-S>", lambda _e: self.save_as_file())
+            _activate_macos_app()
 
+        self.win.lift()
         self.win.focus_force()
         self._initial_hover_snap()
 

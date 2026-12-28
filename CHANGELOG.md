@@ -2,6 +2,13 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v1.12.2] - 2026-12-28
+
+### macOS 全局截图快捷键修复
+- **macOS `Control+1` 全局热键支持**：在 `native/mac_sck.swift` 中接入 Carbon `RegisterEventHotKey`（免辅助功能/输入监控权限，支持安全输入场景），并在 `GlobalHotkeyManager` 中增加 Quartz `CGEventTapCreate` 自动回退（兼容源码运行或 Carbon 异常场景）。
+- **设置项与启动联动**：修复 macOS 启动时未调用 `hotkey_mgr.start()` 及设置页隐藏快捷键开关的问题；若被系统「调度中心 → 切换到桌面 1」占用，会提示具体排查路径。
+- **Retina 截图覆盖层适配**：按逻辑像素尺寸创建截图遮罩（修复 Retina 屏 2× 放大错位），后台触发时自动将应用切至前台接收鼠键事件，并补齐 macOS `Command+Z/Y/S` 与右键取消快捷键。
+
 ## [v1.12.1] - 2026-12-26
 
 ### 工程结构重构与维护

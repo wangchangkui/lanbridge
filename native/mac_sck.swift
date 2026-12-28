@@ -1,4 +1,5 @@
 import ApplicationServices
+import Carbon
 import CoreGraphics
 import CoreMedia
 import CoreVideo
@@ -795,4 +796,159 @@ public func lb_mac_request_accessibility() -> Int32 {
     let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
     let opts = [key: true] as CFDictionary
     return AXIsProcessTrustedWithOptions(opts) ? 1 : 0
+}
+
+// ============================================================================
+// 3. Global Hotkey (Carbon RegisterEventHotKey: Control+1, zero TCC needed)
+// ============================================================================
+
+private typealias LanBridgeHotKeyCallback = @convention(c) () -> Void
+
+private let kLanBridgeHotKeySignature: OSType = 0x4C42_534E // 'LBSN'
+private let kLanBridgeHotKeyID: UInt32 = 1
+
+private final class LanBridgeMacHotKeyManager {
+    static let shared = LanBridgeMacHotKeyManager()
+
+    private let lock = NSLock()
+    private var hotKeyRef: EventHotKeyRef?
+    private var handlerRef: EventHandlerRef?
+    private var callback: LanBridgeHotKeyCallback?
+
+    func register(cb: LanBridgeHotKeyCallback) -> Int32 {
+        var result: OSStatus = noErr
+        let work = {
+            self.unregisterOnMain()
+            self.lock.lock()
+            self.callback = cb
+            self.lock.unlock()
+
+            var eventType = EventTypeSpec(
+                eventClass: OSType(kEventClassKeyboard),
+                eventKind: UInt32(kEventHotKeyPressed)
+            )
+            var newHandler: EventHandlerRef?
+            let installStatus = InstallEventHandler(
+                GetApplicationEventTarget(),
+                macHotKeyEventHandler,
+                1,
+                &eventType,
+                Unmanaged.passUnretained(self).toOpaque(),
+                &newHandler
+            )
+            if installStatus != noErr {
+                self.lock.lock()
+                self.callback = nil
+                self.lock.unlock()
+                result = installStatus
+                return
+            }
+
+            let hotKeyID = EventHotKeyID(
+                signature: kLanBridgeHotKeySignature,
+                id: kLanBridgeHotKeyID
+            )
+            var newHotKey: EventHotKeyRef?
+            let regStatus = RegisterEventHotKey(
+                UInt32(kVK_ANSI_1),
+                UInt32(controlKey),
+                hotKeyID,
+                GetApplicationEventTarget(),
+                0,
+                &newHotKey
+            )
+            if regStatus != noErr {
+                if let h = newHandler {
+                    RemoveEventHandler(h)
+                }
+                self.lock.lock()
+                self.callback = nil
+                self.lock.unlock()
+                result = regStatus
+                return
+            }
+
+            self.handlerRef = newHandler
+            self.hotKeyRef = newHotKey
+            result = noErr
+        }
+
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.sync(execute: work)
+        }
+        return Int32(result)
+    }
+
+    func unregister() {
+        let work = {
+            self.unregisterOnMain()
+        }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.sync(execute: work)
+        }
+    }
+
+    private func unregisterOnMain() {
+        if let hk = hotKeyRef {
+            UnregisterEventHotKey(hk)
+            hotKeyRef = nil
+        }
+        if let h = handlerRef {
+            RemoveEventHandler(h)
+            handlerRef = nil
+        }
+        lock.lock()
+        callback = nil
+        lock.unlock()
+    }
+
+    fileprivate func fire() {
+        lock.lock()
+        let cb = callback
+        lock.unlock()
+        cb?()
+    }
+}
+
+private func macHotKeyEventHandler(
+    _ nextHandler: EventHandlerCallRef?,
+    _ theEvent: EventRef?,
+    _ userData: UnsafeMutableRawPointer?
+) -> OSStatus {
+    guard let event = theEvent, let ptr = userData else {
+        return OSStatus(eventNotHandledErr)
+    }
+    var hotKeyID = EventHotKeyID()
+    let status = GetEventParameter(
+        event,
+        EventParamName(kEventParamDirectObject),
+        EventParamType(typeEventHotKeyID),
+        nil,
+        MemoryLayout<EventHotKeyID>.size,
+        nil,
+        &hotKeyID
+    )
+    if status == noErr
+        && hotKeyID.signature == kLanBridgeHotKeySignature
+        && hotKeyID.id == kLanBridgeHotKeyID
+    {
+        let mgr = Unmanaged<LanBridgeMacHotKeyManager>.fromOpaque(ptr).takeUnretainedValue()
+        mgr.fire()
+        return noErr
+    }
+    return OSStatus(eventNotHandledErr)
+}
+
+@_cdecl("lb_mac_hotkey_register")
+public func lb_mac_hotkey_register(_ cb: @convention(c) () -> Void) -> Int32 {
+    return LanBridgeMacHotKeyManager.shared.register(cb: cb)
+}
+
+@_cdecl("lb_mac_hotkey_unregister")
+public func lb_mac_hotkey_unregister() {
+    LanBridgeMacHotKeyManager.shared.unregister()
 }

@@ -1,0 +1,108 @@
+import sys
+import types
+import unittest
+from unittest.mock import MagicMock, patch
+
+import _paths  # noqa: F401
+import screenshot_tool
+
+
+class ScreenshotHotkeyMacOSTests(unittest.TestCase):
+    def test_is_macos_control_one_event_exact_modifiers(self):
+        fake_q = types.SimpleNamespace(
+            kCGEventFlagMaskControl=0x00040000,
+            kCGEventFlagMaskCommand=0x00100000,
+            kCGEventFlagMaskAlternate=0x00080000,
+            kCGEventFlagMaskShift=0x00020000,
+        )
+        # Exact Control+1
+        self.assertTrue(screenshot_tool._is_macos_control_one_event(18, 0x00040000, fake_q))
+        # Wrong key
+        self.assertFalse(screenshot_tool._is_macos_control_one_event(19, 0x00040000, fake_q))
+        # Missing Control
+        self.assertFalse(screenshot_tool._is_macos_control_one_event(18, 0, fake_q))
+        # Extra Command / Option / Shift
+        self.assertFalse(
+            screenshot_tool._is_macos_control_one_event(18, 0x00040000 | 0x00100000, fake_q)
+        )
+        self.assertFalse(
+            screenshot_tool._is_macos_control_one_event(18, 0x00040000 | 0x00080000, fake_q)
+        )
+        self.assertFalse(
+            screenshot_tool._is_macos_control_one_event(18, 0x00040000 | 0x00020000, fake_q)
+        )
+
+    def test_macos_carbon_register_fire_and_stop(self):
+        fired = []
+        captured_cb = {}
+        unreg_called = []
+
+        def _reg(cb):
+            captured_cb["cb"] = cb
+            return 0
+
+        def _unreg():
+            unreg_called.append(True)
+
+        fake_lib = types.SimpleNamespace(
+            lb_mac_hotkey_register=_reg,
+            lb_mac_hotkey_unregister=_unreg,
+        )
+        fake_rc = types.SimpleNamespace(load_macos_sck_dylib=lambda: fake_lib)
+        mgr = screenshot_tool.GlobalHotkeyManager(on_trigger=lambda: fired.append(True))
+        with patch.object(sys, "platform", "darwin"), patch.dict(
+            sys.modules, {"remote_control": fake_rc}
+        ):
+            ok = mgr.start()
+            self.assertTrue(ok)
+            self.assertTrue(mgr.is_registered)
+            self.assertEqual(mgr.backend, "mac-carbon")
+            captured_cb["cb"]()
+            self.assertEqual(fired, [True])
+            mgr.stop()
+            self.assertFalse(mgr.is_registered)
+            self.assertEqual(unreg_called, [True])
+
+    def test_macos_falls_back_when_carbon_fails_and_no_quartz(self):
+        def _fail(_cb):
+            return -9878
+
+        fake_lib = types.SimpleNamespace(lb_mac_hotkey_register=_fail)
+        fake_rc = types.SimpleNamespace(load_macos_sck_dylib=lambda: fake_lib)
+        mgr = screenshot_tool.GlobalHotkeyManager(on_trigger=lambda: None)
+        with patch.object(sys, "platform", "darwin"), patch.dict(
+            sys.modules, {"remote_control": fake_rc, "Quartz": None}
+        ):
+            ok = mgr.start()
+            self.assertFalse(ok)
+            self.assertFalse(mgr.is_registered)
+            self.assertIn("-9878", mgr.last_error)
+
+    def test_macos_quartz_fallback_starts_when_carbon_unavailable(self):
+        fake_rc = types.SimpleNamespace(load_macos_sck_dylib=lambda: None)
+        fake_quartz = MagicMock()
+        fake_quartz.kCGEventKeyDown = 10
+        fake_quartz.CGEventMaskBit.return_value = 1 << 10
+        fake_quartz.CGEventTapCreate.return_value = None  # Simulates missing permission cleanly
+
+        mgr = screenshot_tool.GlobalHotkeyManager(on_trigger=lambda: None)
+        with patch.object(sys, "platform", "darwin"), patch.dict(
+            sys.modules, {"remote_control": fake_rc, "Quartz": fake_quartz}
+        ):
+            ok = mgr.start()
+            self.assertFalse(ok)
+            self.assertIn("Quartz", mgr.last_error)
+            self.assertTrue(fake_quartz.CGEventTapCreate.called)
+
+    def test_get_virtual_screen_rect_uses_logical_points_on_macos(self):
+        fake_parent = types.SimpleNamespace(
+            winfo_screenwidth=lambda: 1512,
+            winfo_screenheight=lambda: 982,
+        )
+        with patch.object(sys, "platform", "darwin"):
+            rect = screenshot_tool.get_virtual_screen_rect(fake_parent)
+        self.assertEqual(rect, (0, 0, 1512, 982))
+
+
+if __name__ == "__main__":
+    unittest.main()

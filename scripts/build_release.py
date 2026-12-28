@@ -266,6 +266,8 @@ def build_macos(version: str, release_dir: str, dist_dir: str, build_dir: str):
                 "-framework",
                 "ApplicationServices",
                 "-framework",
+                "Carbon",
+                "-framework",
                 "Foundation",
                 sck_swift,
                 "-o",
@@ -526,7 +528,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Build standalone Windows / macOS (.dmg) / Linux release for LanBridge"
     )
-    parser.add_argument("--version", default="v1.12.1", help="Release version tag, e.g. v1.12.1")
+    parser.add_argument("--version", default="v1.12.2", help="Release version tag, e.g. v1.12.2")
     args = parser.parse_args()
     version = args.version.strip()
     _stamp_version_file(version)
