@@ -805,14 +805,16 @@ class LanBridgeLauncherApp:
 
     def _fit_window_height(self, center: bool = False):
         self.root.update_idletasks()
-        active_frame = self.settings_frame if self._current_view == "settings" else self.main_frame
-        req_h = max(int(self.root.winfo_reqheight()), int(active_frame.winfo_reqheight()))
-        if self._is_mac:
-            req_h += 14
         sh = int(self.root.winfo_screenheight() or 900)
-        max_h = max(320, sh - 76)
-        if req_h > max_h:
-            req_h = max_h
+        if self._current_view == "settings":
+            req_h = min(560 if self._is_win else 576, max(440, sh - 120))
+        else:
+            req_h = int(self.main_frame.winfo_reqheight() or self.root.winfo_reqheight())
+            if self._is_mac:
+                req_h += 10
+            max_h = max(320, sh - 90)
+            if req_h > max_h:
+                req_h = max_h
         w = self.WIN_WIDTH
         if center:
             sw = self.root.winfo_screenwidth()
@@ -821,8 +823,57 @@ class LanBridgeLauncherApp:
             self.root.geometry(f"{w}x{req_h}+{x}+{y}")
         else:
             x = self.root.winfo_x()
-            y = max(0, min(self.root.winfo_y(), max(0, sh - req_h - 32)))
+            y = max(0, min(self.root.winfo_y(), max(0, sh - req_h - 40)))
             self.root.geometry(f"{w}x{req_h}+{x}+{y}")
+        if self._current_view == "settings" and hasattr(self, "_sync_settings_scrollregion"):
+            self._sync_settings_scrollregion()
+
+    def _on_settings_mousewheel(self, event):
+        if self._current_view != "settings" or not hasattr(self, "_settings_canvas"):
+            return
+        canvas = self._settings_canvas
+        try:
+            bbox = canvas.bbox("all")
+            if not bbox or (bbox[3] - bbox[1]) <= canvas.winfo_height():
+                return
+            if getattr(event, "num", None) == 4:
+                delta = -1
+            elif getattr(event, "num", None) == 5:
+                delta = 1
+            elif self._is_mac:
+                d = int(event.delta)
+                if d == 0:
+                    return
+                delta = -1 if d > 0 else 1
+            else:
+                delta = -int(event.delta / 120) if abs(event.delta) >= 120 else (-1 if event.delta > 0 else 1)
+            canvas.yview_scroll(delta, "units")
+        except Exception:
+            pass
+
+    def _sync_settings_scrollregion(self):
+        if not hasattr(self, "_settings_canvas"):
+            return
+        canvas = self._settings_canvas
+        try:
+            canvas.update_idletasks()
+            cw = max(1, canvas.winfo_width())
+            if hasattr(self, "_settings_inner_win_id"):
+                canvas.itemconfigure(self._settings_inner_win_id, width=cw)
+            bbox = canvas.bbox("all")
+            if bbox:
+                canvas.configure(scrollregion=(0, 0, cw, bbox[3]))
+                need_scroll = bbox[3] > canvas.winfo_height() + 2
+                if hasattr(self, "_settings_scrollbar"):
+                    if need_scroll:
+                        if not self._settings_scrollbar.winfo_ismapped():
+                            self._settings_scrollbar.pack(side="right", fill="y", padx=(2, 0))
+                    else:
+                        if self._settings_scrollbar.winfo_ismapped():
+                            self._settings_scrollbar.pack_forget()
+                        canvas.yview_moveto(0)
+        except Exception:
+            pass
 
     def _bring_to_front(self):
         self.root.deiconify()
@@ -845,11 +896,24 @@ class LanBridgeLauncherApp:
         if view_name == "settings":
             self.main_frame.pack_forget()
             self.settings_frame.pack(fill="both", expand=True)
+            if hasattr(self, "_settings_canvas"):
+                self._settings_canvas.yview_moveto(0)
+            self.root.bind_all("<MouseWheel>", self._on_settings_mousewheel)
+            self.root.bind_all("<Button-4>", self._on_settings_mousewheel)
+            self.root.bind_all("<Button-5>", self._on_settings_mousewheel)
         else:
             self.settings_frame.pack_forget()
             self.main_frame.pack(fill="both", expand=True)
+            try:
+                self.root.unbind_all("<MouseWheel>")
+                self.root.unbind_all("<Button-4>")
+                self.root.unbind_all("<Button-5>")
+            except Exception:
+                pass
         self._fit_window_height(center=center)
-        if self._is_mac:
+        if view_name == "settings":
+            self.root.after(40, self._sync_settings_scrollregion)
+        elif self._is_mac:
             self.root.after(40, lambda: self._fit_window_height(center=False))
 
     # ==================== Studio Minimalist UI ====================
@@ -1180,55 +1244,114 @@ class LanBridgeLauncherApp:
             fg="#94A3B8",
         ).pack()
 
-        # -------------------- VIEW 2: SETTINGS VIEW --------------------
-        self.settings_frame = tk.Frame(self.root, bg="#F4F6F9", padx=22, pady=18)
+        # -------------------- VIEW 2: SETTINGS VIEW (Sticky Header + Scrollable Body + Sticky Footer) --------------------
+        self.settings_frame = tk.Frame(self.root, bg="#F4F6F9")
 
-        st_header = tk.Frame(self.settings_frame, bg="#F4F6F9")
-        st_header.pack(fill="x", pady=(0, 14))
+        # Sticky Top Header
+        st_header_wrap = tk.Frame(self.settings_frame, bg="#F4F6F9", padx=20, pady=12)
+        st_header_wrap.pack(fill="x", side="top")
 
         back_btn = FlatButton(
-            st_header,
+            st_header_wrap,
             text="← 返回",
             font=(ui_font, fs(9), "bold"),
             bg="#E4EAF2",
             fg="#1E293B",
             hover_bg="#DBEAFE",
             hover_fg="#1D4ED8",
-            padx=12,
-            pady=5 if self._is_mac else 4,
+            padx=11,
+            pady=4,
             command=lambda: self._show_view("main"),
         )
         back_btn.pack(side="left")
 
         tk.Label(
-            st_header,
+            st_header_wrap,
             text="偏好设置",
             font=(ui_font, fs(12), "bold"),
             bg="#F4F6F9",
             fg="#0F172A",
         ).pack(side="left", padx=(12, 0))
 
-        # Settings Section 1: Receive Directory Picker
-        folder_card = tk.Frame(
+        tk.Label(
+            st_header_wrap,
+            text="上下滑动查看更多",
+            font=(ui_font, fs(8)),
+            bg="#F4F6F9",
+            fg="#94A3B8",
+        ).pack(side="right")
+
+        tk.Frame(self.settings_frame, height=1, bg="#E2E8F0").pack(fill="x", side="top")
+
+        # Sticky Bottom Version & Update Footer (ALWAYS visible without scrolling)
+        ver_bar_divider = tk.Frame(self.settings_frame, height=1, bg="#E2E8F0")
+        ver_bar_divider.pack(fill="x", side="bottom")
+        ver_card = tk.Frame(
             self.settings_frame,
+            bg="#FFFFFF",
+            padx=20,
+            pady=9,
+        )
+        ver_card.pack(fill="x", side="bottom")
+
+        # Scrollable Middle Body
+        scroll_host = tk.Frame(self.settings_frame, bg="#F4F6F9", padx=18, pady=0)
+        scroll_host.pack(fill="both", expand=True, side="top")
+
+        self._settings_scrollbar = tk.Scrollbar(
+            scroll_host,
+            orient="vertical",
+            width=8,
+            bg="#F4F6F9",
+            troughcolor="#F4F6F9",
+            activebackground="#CBD5E1",
+            relief="flat",
+            bd=0,
+        )
+        self._settings_canvas = tk.Canvas(
+            scroll_host,
+            bg="#F4F6F9",
+            highlightthickness=0,
+            bd=0,
+            yscrollcommand=self._settings_scrollbar.set,
+        )
+        self._settings_scrollbar.configure(command=self._settings_canvas.yview)
+        self._settings_canvas.pack(side="left", fill="both", expand=True)
+
+        settings_body = tk.Frame(self._settings_canvas, bg="#F4F6F9", pady=12)
+        self._settings_inner_win_id = self._settings_canvas.create_window(
+            (0, 0), window=settings_body, anchor="nw"
+        )
+        settings_body.bind(
+            "<Configure>",
+            lambda _e: self._sync_settings_scrollregion(),
+        )
+        self._settings_canvas.bind(
+            "<Configure>",
+            lambda _e: self._sync_settings_scrollregion(),
+        )
+
+        # Settings Group 1: Storage & Network (unified calm card)
+        net_card = tk.Frame(
+            settings_body,
             bg="#FFFFFF",
             highlightbackground="#E2E8F0",
             highlightthickness=1,
-            padx=16,
-            pady=12,
+            padx=14,
+            pady=10,
         )
-        folder_card.pack(fill="x", pady=(0, 12))
+        net_card.pack(fill="x", pady=(0, 10))
 
         tk.Label(
-            folder_card,
+            net_card,
             text="文件接收保存目录",
             font=(ui_font, fs(9), "bold"),
             bg="#FFFFFF",
             fg="#64748B",
             anchor="w",
-        ).pack(fill="x", pady=(0, 8))
+        ).pack(fill="x", pady=(0, 5))
 
-        folder_row = tk.Frame(folder_card, bg="#FFFFFF")
+        folder_row = tk.Frame(net_card, bg="#FFFFFF")
         folder_row.pack(fill="x")
 
         self.save_dir_entry = tk.Entry(
@@ -1238,12 +1361,12 @@ class LanBridgeLauncherApp:
             bg="#EEF2F7",
             fg="#0F172A",
             relief="flat",
-            bd=5,
+            bd=4,
             highlightthickness=0,
             readonlybackground="#EEF2F7",
         )
         self.save_dir_entry.configure(state="readonly")
-        self.save_dir_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.save_dir_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
 
         FlatButton(
             folder_row,
@@ -1253,10 +1376,10 @@ class LanBridgeLauncherApp:
             fg="#2563EB",
             hover_bg="#DBEAFE",
             hover_fg="#1D4ED8",
-            padx=12,
-            pady=5,
+            padx=10,
+            pady=4,
             command=self.choose_save_dir,
-        ).pack(side="left", padx=(0, 6))
+        ).pack(side="left", padx=(0, 5))
 
         FlatButton(
             folder_row,
@@ -1266,24 +1389,15 @@ class LanBridgeLauncherApp:
             fg="#334155",
             hover_bg="#E2E8F0",
             hover_fg="#0F172A",
-            padx=12,
-            pady=5,
+            padx=10,
+            pady=4,
             command=self.open_save_dir,
         ).pack(side="right")
 
-        # Settings Section 1a: Server Listening Port Card (placed right below Save Directory per Issue #1)
-        port_card = tk.Frame(
-            self.settings_frame,
-            bg="#FFFFFF",
-            highlightbackground="#E2E8F0",
-            highlightthickness=1,
-            padx=16,
-            pady=12,
-        )
-        port_card.pack(fill="x", pady=(0, 12))
+        tk.Frame(net_card, height=1, bg="#F1F5F9").pack(fill="x", pady=9)
 
-        port_hdr = tk.Frame(port_card, bg="#FFFFFF")
-        port_hdr.pack(fill="x", pady=(0, 8))
+        port_hdr = tk.Frame(net_card, bg="#FFFFFF")
+        port_hdr.pack(fill="x", pady=(0, 5))
 
         tk.Label(
             port_hdr,
@@ -1295,27 +1409,27 @@ class LanBridgeLauncherApp:
 
         tk.Label(
             port_hdr,
-            text="范围 1024 ~ 65535（默认 8787）",
+            text="1024 ~ 65535（默认 8787）",
             font=(ui_font, fs(8)),
             bg="#FFFFFF",
             fg="#94A3B8",
         ).pack(side="right")
 
-        port_row = tk.Frame(port_card, bg="#FFFFFF")
+        port_row = tk.Frame(net_card, bg="#FFFFFF")
         port_row.pack(fill="x")
 
         self.port_entry = tk.Entry(
             port_row,
             textvariable=self.port_var,
-            font=(mono_font, fs(10), "bold"),
+            font=(mono_font, fs(9), "bold"),
             bg="#EEF2F7",
             fg="#0F172A",
             insertbackground="#2563EB",
             relief="flat",
-            bd=5,
+            bd=4,
             highlightthickness=0,
         )
-        self.port_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.port_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
         self.port_entry.bind("<Return>", lambda _e: self.apply_server_port())
 
         FlatButton(
@@ -1326,10 +1440,10 @@ class LanBridgeLauncherApp:
             fg="#334155",
             hover_bg="#E2E8F0",
             hover_fg="#0F172A",
-            padx=11,
-            pady=5,
+            padx=10,
+            pady=4,
             command=self.reset_default_port,
-        ).pack(side="left", padx=(0, 6))
+        ).pack(side="left", padx=(0, 5))
 
         self.apply_port_btn = FlatButton(
             port_row,
@@ -1339,22 +1453,22 @@ class LanBridgeLauncherApp:
             fg="#2563EB",
             hover_bg="#DBEAFE",
             hover_fg="#1D4ED8",
-            padx=13,
-            pady=5,
+            padx=11,
+            pady=4,
             command=self.apply_server_port,
         )
         self.apply_port_btn.pack(side="right")
 
-        # Settings Section 1b: Unified Web Remote Control Toggle + PIN Card
+        # Settings Group 2: Remote Control & AI Model Card
         remote_card = tk.Frame(
-            self.settings_frame,
+            settings_body,
             bg="#FFFFFF",
             highlightbackground="#E2E8F0",
             highlightthickness=1,
-            padx=16,
-            pady=6,
+            padx=14,
+            pady=4,
         )
-        remote_card.pack(fill="x", pady=(0, 12))
+        remote_card.pack(fill="x", pady=(0, 10))
 
         self.remote_ctrl_var = tk.BooleanVar(
             value=bool(current_settings.get("remote_control_enabled", True))
@@ -1449,17 +1563,7 @@ class LanBridgeLauncherApp:
             fg="#64748B",
         ).pack(side="left", padx=(0, 8))
 
-        self.https_ai_badge = tk.Label(
-            ai_https_row,
-            text="",
-            font=(mono_font, fs(8), "bold"),
-            bg="#EFF6FF",
-            fg="#1D4ED8",
-            padx=6,
-            pady=2,
-        )
-        self.https_ai_badge.pack(side="left")
-
+        # Pack action button RIGHT FIRST so long badge text never pushes it off-screen on macOS!
         self.open_ai_cfg_btn = FlatButton(
             ai_https_row,
             text="配置模型",
@@ -1472,7 +1576,18 @@ class LanBridgeLauncherApp:
             pady=4,
             command=self.open_ai_config_dialog,
         )
-        self.open_ai_cfg_btn.pack(side="right")
+        self.open_ai_cfg_btn.pack(side="right", padx=(8, 0))
+
+        self.https_ai_badge = tk.Label(
+            ai_https_row,
+            text="",
+            font=(mono_font, fs(8), "bold"),
+            bg="#EFF6FF",
+            fg="#1D4ED8",
+            padx=6,
+            pady=2,
+        )
+        self.https_ai_badge.pack(side="left")
 
         if self._is_win:
             elevated = windows_admin()
@@ -1556,16 +1671,16 @@ class LanBridgeLauncherApp:
             )
             self.mac_perm_btn.pack(side="right")
 
-        # Settings Section 2: Clean Grouped Toggle List
+        # Settings Group 3: System & Shortcut Toggles (inside scrollable body)
         toggles_card = tk.Frame(
-            self.settings_frame,
+            settings_body,
             bg="#FFFFFF",
             highlightbackground="#E2E8F0",
             highlightthickness=1,
-            padx=16,
+            padx=14,
             pady=4,
         )
-        toggles_card.pack(fill="x")
+        toggles_card.pack(fill="x", pady=(0, 4))
 
         self.watcher_var = tk.BooleanVar(value=bool(current_settings.get("watcher_enabled", True)))
         self._add_toggle_row(
@@ -1616,17 +1731,7 @@ class LanBridgeLauncherApp:
             show_divider=False,
         )
 
-        # Settings Section 3: Compact Version & One-Click Update Check Bar
-        ver_card = tk.Frame(
-            self.settings_frame,
-            bg="#FFFFFF",
-            highlightbackground="#E2E8F0",
-            highlightthickness=1,
-            padx=16,
-            pady=10,
-        )
-        ver_card.pack(fill="x", pady=(12, 8))
-
+        # Sticky Footer contents (ver_card was already packed at bottom of settings_frame)
         tk.Label(
             ver_card,
             text="软件版本",
@@ -2838,6 +2943,8 @@ class LanBridgeLauncherApp:
                         short_m = short_m[11:]
                     if len(short_m) > 20:
                         short_m = short_m[:19] + "…"
+                    if len(short_m) > 14:
+                        short_m = short_m[:13] + "…"
                     if ready:
                         self.https_ai_badge.configure(
                             text=f" ✓ {short_m} ", bg="#DCFCE7", fg="#15803D"
@@ -3822,10 +3929,11 @@ class LanBridgeLauncherApp:
         _bind_selected_to_form()
         win.bind("<Escape>", lambda _e: win.destroy() if not state["busy"] else None)
         win.update_idletasks()
+        sh = int(self.root.winfo_screenheight() or 900)
         w = max(476 if self._is_mac else 456, win.winfo_reqwidth())
-        req_h = win.winfo_reqheight()
+        req_h = min(int(win.winfo_reqheight()), max(420, sh - 68))
         rx = max(16, self.root.winfo_x() + (self.WIN_WIDTH - w) // 2)
-        ry = max(16, self.root.winfo_y() - 18)
+        ry = max(24, min(self.root.winfo_y() - 18, max(24, sh - req_h - 44)))
         win.geometry(f"{w}x{req_h}+{rx}+{ry}")
 
     def _on_main_pin_action(self):
