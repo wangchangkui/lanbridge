@@ -2,6 +2,14 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v1.12.7] - 2026-12-28
+
+### macOS 截图秒开、无闪烁
+- **去掉 screencapture 子进程**：Pillow 在 macOS 上每次截图都会启动 `screencapture`、写 Retina PNG 到磁盘再解码（约 300~700ms）。现改为进程内 Quartz `CGDisplayCreateImage` 直接读取帧缓冲（失败时自动回退），长截图逐帧采集同样走快速通道。
+- **图像处理提速约 10 倍**：Retina 缩放改为整数倍 `reduce`，暗色遮罩改为查表变换，本地基准从 48ms 降至 4.7ms。
+- **热键响应更快**：macOS `Control+1` 改为独立 15ms 轮询并立即执行，不再等待 60ms 通用队列；启动时后台预热 Quartz，首次截图无导入卡顿。
+- **消除打开时闪烁**：遮罩窗口先以全透明映射并预设最终尺寸，暗色截图绘制完成后再显示并获取焦点，不再先闪黑屏或默认小窗。
+
 ## [v1.12.6] - 2026-12-28
 
 ### 桌面端偏好设置重设计（固定顶栏/底栏 + 平滑滚动）

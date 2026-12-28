@@ -156,7 +156,7 @@ from remote_control import (
     macos_request_screen_capture_access,
     macos_reset_tcc_permissions,
 )
-from screenshot_tool import GlobalHotkeyManager, ScreenshotOverlay
+from screenshot_tool import GlobalHotkeyManager, ScreenshotOverlay, prewarm_screen_capture
 from tray import WindowsSystemTray, ensure_tray_icon_file
 from updater import (
     apply_verified_update_and_relaunch,
@@ -765,6 +765,9 @@ class LanBridgeLauncherApp:
         self._build_ui()
         self._show_view("main", center=True)
         self._start_tailscale_watcher()
+        if self._is_mac:
+            self.root.after(15, self._poll_mac_hotkey)
+            prewarm_screen_capture()
         if self._is_mac and is_frozen():
             self.root.after(650, self._check_macos_tcc_on_startup)
         self.root.after(4500, lambda: self.trigger_update_check(manual=False))
@@ -2213,14 +2216,31 @@ class LanBridgeLauncherApp:
         threading.Thread(target=_worker, name="LanBridgeTailscaleProbe", daemon=True).start()
         self.root.after(400, self._poll_tailscale_queue)
 
+    def _drain_ui_cb_queue(self):
+        try:
+            while True:
+                cb = self._ui_cb_queue.get_nowait()
+                try:
+                    cb()
+                except Exception:
+                    pass
+        except queue.Empty:
+            pass
+
+    def _poll_mac_hotkey(self):
+        """Dedicated ~60Hz Control+1 poll on macOS so the overlay opens within one frame of the key press."""
+        if self._closing:
+            return
+        try:
+            if self.hotkey_mgr is not None and self.hotkey_mgr.poll() > 0:
+                self._drain_ui_cb_queue()
+        except Exception:
+            pass
+        self.root.after(15, self._poll_mac_hotkey)
+
     def _poll_tailscale_queue(self):
         if self._closing:
             return
-        if self._is_mac and self.hotkey_mgr is not None:
-            try:
-                self.hotkey_mgr.poll()
-            except Exception:
-                pass
         try:
             while True:
                 cb = self._ui_cb_queue.get_nowait()

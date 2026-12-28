@@ -19,7 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageGrab, ImageTk
 
-from long_screenshot import LongScreenshotSession
+from long_screenshot import LongScreenshotSession, grab_screen, prewarm_screen_capture  # noqa: F401
 from ocr_tool import OcrResultDialog
 
 if sys.platform == "win32":
@@ -109,6 +109,7 @@ def get_virtual_screen_rect(parent: Optional[Any] = None) -> Tuple[int, int, int
 
 
 _MAC_VK_ANSI_1 = 18
+_DIM_LUT = [int(v * 0.42) for v in range(256)] * 3
 
 
 def _is_macos_control_one_event(keycode: int, flags: int, quartz_mod) -> bool:
@@ -617,13 +618,13 @@ class ScreenshotOverlay:
         self.snap_windows = enumerate_snappable_windows(self.vx, self.vy, self.vw, self.vh)
         self._has_window_snap = any(w.get("title") != "全屏" for w in self.snap_windows)
         if sys.platform == "darwin":
-            self.raw_screen = ImageGrab.grab().convert("RGB")
+            # In-process Quartz frame-buffer read + integer Retina reduce (no screencapture subprocess / PNG).
+            self.raw_screen = grab_screen(target_size=(self.vw, self.vh))
         else:
             self.raw_screen = ImageGrab.grab(all_screens=True).convert("RGB")
-        if self.raw_screen.size != (self.vw, self.vh):
-            resample = Image.Resampling.LANCZOS if sys.platform == "darwin" else Image.Resampling.BILINEAR
-            self.raw_screen = self.raw_screen.resize((self.vw, self.vh), resample)
-        self.dark_screen = ImageEnhance.Brightness(self.raw_screen).enhance(0.42)
+            if self.raw_screen.size != (self.vw, self.vh):
+                self.raw_screen = self.raw_screen.resize((self.vw, self.vh), Image.Resampling.BILINEAR)
+        self.dark_screen = self.raw_screen.point(_DIM_LUT)
         self._drag_render_after_id: Optional[str] = None
         self._pending_drag_args: Optional[Tuple[bool, Optional[Tuple[int, int]]]] = None
 
@@ -657,10 +658,18 @@ class ScreenshotOverlay:
     # ==================== Window & Canvas Setup ====================
 
     def _build_overlay_window(self):
+        is_mac = sys.platform == "darwin"
         self.win = tk.Toplevel(self.parent)
         self.win.withdraw()
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
+        if is_mac:
+            # Keep the overlay fully transparent until the dimmed screenshot is painted, so macOS never
+            # flashes an empty black / default-sized window before the first frame.
+            try:
+                self.win.attributes("-alpha", 0.0)
+            except Exception:
+                pass
         self.win.configure(bg="#000000", cursor="crosshair")
 
         self.canvas = tk.Canvas(
@@ -679,6 +688,9 @@ class ScreenshotOverlay:
         self._crop_img_item = self.canvas.create_image(0, 0, anchor="nw", tags="sel_img")
 
         # Position across entire virtual desktop (including negative multi-monitor coords!)
+        if sys.platform != "win32":
+            # Set final geometry BEFORE mapping so the window never appears at a default size and jumps.
+            self._apply_tk_geometry_fallback()
         self.win.deiconify()
         self.win.update_idletasks()
         if sys.platform == "win32" and win32gui is not None:
@@ -698,7 +710,7 @@ class ScreenshotOverlay:
                 )
             except Exception:
                 self._apply_tk_geometry_fallback()
-        else:
+        elif sys.platform == "win32":
             self._apply_tk_geometry_fallback()
 
         self._build_toolbars()
@@ -729,11 +741,18 @@ class ScreenshotOverlay:
             self.win.bind("<Command-Y>", lambda _e: self.redo())
             self.win.bind("<Command-s>", lambda _e: self.save_as_file())
             self.win.bind("<Command-S>", lambda _e: self.save_as_file())
-            _activate_macos_app()
 
-        self.win.lift()
-        self.win.focus_force()
         self._initial_hover_snap()
+        self.win.lift()
+        if sys.platform == "darwin":
+            # Reveal only after the dimmed frame + hint are laid out, then take key focus.
+            try:
+                self.win.update_idletasks()
+                self.win.attributes("-alpha", 1.0)
+            except Exception:
+                pass
+            _activate_macos_app()
+        self.win.focus_force()
 
     def _apply_tk_geometry_fallback(self):
         x_str = f"+{self.vx}" if self.vx >= 0 else f"+-{abs(self.vx)}"

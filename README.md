@@ -14,7 +14,7 @@
 
 只在被连接的电脑上安装 LanBridge。**传文件、同步剪贴板和手动远控都不需要配置 AI。**
 
-> **[v1.12.6](https://github.com/wangchangkui/lanbridge/releases/tag/v1.12.6) 重设计桌面端偏好设置（固定顶栏/底栏 + 平滑滚动）**，并修复 macOS 下「配置模型」按钮被徽标挤出的问题。升级后请刷新手机网页并重启电脑端。
+> **[v1.12.7](https://github.com/wangchangkui/lanbridge/releases/tag/v1.12.7) macOS 截图秒开、无闪烁**：进程内 Quartz 采集替代 screencapture 子进程，热键 15ms 响应，遮罩绘制完成后再显示。升级后请重启电脑端。
 
 [安装与连接](#安装与连接) · [手机 AI 操控](#手机-ai-操控) · [常用功能](#常用功能) · [数据与权限](#数据与权限) · [常见问题](#常见问题) · [开发与部署](#开发与部署)
 
@@ -190,7 +190,7 @@ python launcher.py
 
 - 无界面启动使用 `python launcher.py --cli --port 8787`。
 - 运行测试使用 `python -m unittest discover -s tests -v`。网页集成测试使用独立的本地浏览器实例。
-- 构建当前平台安装包，先运行 `python -m pip install -r requirements-build.txt`，再执行 `python scripts/build_release.py --version v1.12.6`。Windows 和 macOS 原生远控组件还需要对应平台的构建工具链。
+- 构建当前平台安装包，先运行 `python -m pip install -r requirements-build.txt`，再执行 `python scripts/build_release.py --version v1.12.7`。Windows 和 macOS 原生远控组件还需要对应平台的构建工具链。
 - 推送 `v*` 标签会触发 [GitHub Actions](./.github/workflows/release.yml) 的多平台构建、测试和发布流程。产物包括五个安装包和 `SHA256SUMS.txt`。
 
 </details>

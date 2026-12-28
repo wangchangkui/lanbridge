@@ -51,6 +51,118 @@ def _get_np_cv2() -> Tuple[Any, Any]:
     return _NP_MOD, _CV2_MOD
 
 
+# ==================== Fast in-process screen capture ====================
+# Pillow's ImageGrab on macOS spawns `screencapture`, writes a Retina PNG to disk and decodes it
+# (~300-700 ms). Quartz CGDisplayCreateImage reads the frame buffer in-process in ~15-40 ms.
+
+_K_ALPHA_MASK = 0x1F
+_K_BYTE_ORDER_MASK = 0x7000
+_K_BYTE_ORDER_32_LITTLE = 0x2000
+_ALPHA_FIRST_KINDS = (2, 4, 6)  # PremultipliedFirst, First, NoneSkipFirst
+_ALPHA_LAST_KINDS = (1, 3, 5)  # PremultipliedLast, Last, NoneSkipLast
+
+
+def _quartz_rawmode(bitmap_info: int) -> Optional[str]:
+    """Map a CGBitmapInfo value to the Pillow raw mode for 32-bit RGBA frombuffer()."""
+    alpha = int(bitmap_info) & _K_ALPHA_MASK
+    little = (int(bitmap_info) & _K_BYTE_ORDER_MASK) == _K_BYTE_ORDER_32_LITTLE
+    if alpha in _ALPHA_FIRST_KINDS:
+        return "BGRA" if little else "ARGB"
+    if alpha in _ALPHA_LAST_KINDS:
+        return "ABGR" if little else "RGBA"
+    return None
+
+
+def _macos_quartz_grab(bbox: Optional[Tuple[int, int, int, int]] = None) -> Optional[Image.Image]:
+    if sys.platform != "darwin":
+        return None
+    try:
+        import Quartz  # type: ignore
+    except Exception:
+        return None
+    try:
+        did = Quartz.CGMainDisplayID()
+        if bbox:
+            left, top, right, bottom = bbox
+            cg = Quartz.CGDisplayCreateImageForRect(
+                did, Quartz.CGRectMake(left, top, right - left, bottom - top)
+            )
+        else:
+            cg = Quartz.CGDisplayCreateImage(did)
+        if cg is None:
+            return None
+        w = int(Quartz.CGImageGetWidth(cg))
+        h = int(Quartz.CGImageGetHeight(cg))
+        if w <= 0 or h <= 0:
+            return None
+        if int(Quartz.CGImageGetBitsPerPixel(cg)) != 32 or int(Quartz.CGImageGetBitsPerComponent(cg)) != 8:
+            return None
+        rawmode = _quartz_rawmode(int(Quartz.CGImageGetBitmapInfo(cg)))
+        if rawmode is None:
+            return None
+        bpr = int(Quartz.CGImageGetBytesPerRow(cg))
+        data = Quartz.CGDataProviderCopyData(Quartz.CGImageGetDataProvider(cg))
+        if data is None:
+            return None
+        buf = bytes(data)
+        if len(buf) < bpr * h:
+            return None
+        return Image.frombuffer("RGBA", (w, h), buf, "raw", rawmode, bpr, 1).convert("RGB")
+    except Exception:
+        return None
+
+
+def fast_downscale(img: Image.Image, size: Tuple[int, int]) -> Image.Image:
+    """Downscale Retina captures to logical points cheaply (integer box reduce when possible)."""
+    tw, th = int(size[0]), int(size[1])
+    w, h = img.size
+    if (w, h) == (tw, th) or tw <= 0 or th <= 0:
+        return img
+    if w > tw and h > th and w % tw == 0 and h % th == 0 and (w // tw) == (h // th):
+        return img.reduce(w // tw)
+    if w > tw * 1.5:
+        return img.resize((tw, th), Image.Resampling.BILINEAR, reducing_gap=2.0)
+    return img.resize((tw, th), Image.Resampling.BILINEAR)
+
+
+def grab_screen(
+    bbox: Optional[Tuple[int, int, int, int]] = None,
+    target_size: Optional[Tuple[int, int]] = None,
+) -> Image.Image:
+    """Capture the screen (or a logical-point bbox) as RGB, using the fastest path per platform."""
+    img: Optional[Image.Image] = None
+    if sys.platform == "darwin":
+        img = _macos_quartz_grab(bbox)
+        if img is None:
+            img = ImageGrab.grab(bbox=bbox) if bbox else ImageGrab.grab()
+    else:
+        img = ImageGrab.grab(bbox=bbox, all_screens=True)
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    if target_size:
+        img = fast_downscale(img, target_size)
+    return img
+
+
+def prewarm_screen_capture() -> None:
+    """Import the pyobjc Quartz bridge in the background so the first hotkey press has no import stall."""
+    if sys.platform != "darwin":
+        return
+
+    def _warm():
+        try:
+            import Quartz  # type: ignore  # noqa: F401
+        except Exception:
+            pass
+
+    try:
+        import threading
+
+        threading.Thread(target=_warm, name="LanBridgeQuartzWarm", daemon=True).start()
+    except Exception:
+        pass
+
+
 def _exclude_window_from_capture(tk_win: tk.Misc) -> int:
     """
     Ask Windows 10 (2004+) / Windows 11 DWM compositor to exclude this floating UI window
@@ -694,7 +806,11 @@ class LongScreenshotSession:
             return
 
         try:
-            frame = ImageGrab.grab(bbox=self.screen_bbox, all_screens=True)
+            if sys.platform == "darwin":
+                bx1, by1, bx2, by2 = self.screen_bbox
+                frame = grab_screen(bbox=self.screen_bbox, target_size=(bx2 - bx1, by2 - by1))
+            else:
+                frame = ImageGrab.grab(bbox=self.screen_bbox, all_screens=True)
             added_dy = self.stitcher.push_frame(frame)
         except Exception:
             added_dy = 0
