@@ -2,6 +2,13 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v1.12.9] - 2026-12-29
+
+### macOS 截图不再弹出主窗口
+- **原因**：截图遮罩需要获取键盘焦点，macOS 激活应用时会把 LanBridge 主窗口一起带到前台，看起来就是"先弹出主界面再隐藏"。
+- **修复**：在其他应用中按 `Control+1` 时，屏幕采集完成后、应用激活前先收起主窗口；截图完成或取消后自动隐藏 LanBridge，焦点回到你原来的应用（可直接 `Cmd+V` 粘贴）。下次通过 Dock 或 `Cmd+Tab` 回到 LanBridge 时主窗口自动恢复。
+- 如果截图前你本来就在看 LanBridge 主窗口，则保持原样不隐藏；OCR 结果窗口等后续弹窗也不会被误隐藏。
+
 ## [v1.12.8] - 2026-12-28
 
 ### 修复 macOS 滚动长截图黑屏、无法滚动与按钮样式异常

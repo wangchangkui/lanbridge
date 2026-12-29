@@ -156,7 +156,13 @@ from remote_control import (
     macos_request_screen_capture_access,
     macos_reset_tcc_permissions,
 )
-from screenshot_tool import GlobalHotkeyManager, ScreenshotOverlay, prewarm_screen_capture
+from screenshot_tool import (
+    GlobalHotkeyManager,
+    ScreenshotOverlay,
+    macos_app_is_active,
+    macos_hide_app,
+    prewarm_screen_capture,
+)
 from tray import WindowsSystemTray, ensure_tray_icon_file
 from updater import (
     apply_verified_update_and_relaunch,
@@ -797,6 +803,7 @@ class LanBridgeLauncherApp:
             try:
                 self.root.createcommand("::tk::mac::ReopenApplication", self.schedule_show)
                 self.root.createcommand("::tk::mac::Quit", self.schedule_exit)
+                self.root.createcommand("::tk::mac::OnShow", self._mac_on_app_show)
             except Exception:
                 pass
             cur_s = self.db.get_settings() if self.db else {"screenshot_hotkey_enabled": True}
@@ -4071,6 +4078,10 @@ class LanBridgeLauncherApp:
     def _open_screenshot_overlay(self):
         if self._closing or self._active_screenshot is not None:
             return
+        self._mac_shot_ctx = None
+        if self._is_mac:
+            # Remember whether the user was in another app; we hand focus back there when done.
+            self._mac_shot_ctx = {"was_active": macos_app_is_active(), "hid_root": False}
         try:
             self._active_screenshot = ScreenshotOverlay(
                 parent=self.root,
@@ -4078,14 +4089,64 @@ class LanBridgeLauncherApp:
                 on_close=self._on_screenshot_closed,
                 on_ocr_text=self._on_ocr_text_synced,
                 icon_path=ICON_PATH,
+                on_before_show=self._mac_tuck_main_window if self._is_mac else None,
             )
         except Exception as e:
             self._active_screenshot = None
+            self._mac_shot_ctx = None
             if messagebox is not None:
                 messagebox.showerror("截图启动失败", f"无法打开截图窗口：\n{e}")
 
+    def _mac_tuck_main_window(self):
+        """Withdraw the main window before macOS app activation so it never flashes up during a screenshot."""
+        ctx = getattr(self, "_mac_shot_ctx", None)
+        if not ctx or ctx.get("was_active"):
+            return
+        try:
+            if self.root.winfo_ismapped() and self.root.state() == "normal":
+                self.root.withdraw()
+                ctx["hid_root"] = True
+        except Exception:
+            pass
+
     def _on_screenshot_closed(self):
         self._active_screenshot = None
+        if self._is_mac and getattr(self, "_mac_shot_ctx", None):
+            self.root.after(120, self._finish_mac_screenshot_session)
+
+    def _finish_mac_screenshot_session(self):
+        ctx = getattr(self, "_mac_shot_ctx", None)
+        self._mac_shot_ctx = None
+        if not ctx or self._closing or self._active_screenshot is not None:
+            return
+        follow_up_open = False
+        try:
+            for w in self.root.winfo_children():
+                if isinstance(w, tk.Toplevel) and w.winfo_exists() and w.winfo_ismapped():
+                    follow_up_open = True  # e.g. OCR result dialog
+                    break
+        except Exception:
+            pass
+        if follow_up_open:
+            if ctx.get("hid_root"):
+                try:
+                    self.root.deiconify()
+                    self.root.lower()
+                except Exception:
+                    pass
+            return
+        if not ctx.get("was_active"):
+            # Cmd+H: return focus to the app the user was in. Main window comes back on next unhide.
+            self._mac_restore_root_on_show = bool(ctx.get("hid_root"))
+            macos_hide_app()
+
+    def _mac_on_app_show(self, *_args):
+        if getattr(self, "_mac_restore_root_on_show", False):
+            self._mac_restore_root_on_show = False
+            try:
+                self.root.deiconify()
+            except Exception:
+                pass
 
     def _on_ocr_text_synced(self, text: str) -> bool:
         cleaned = (text or "").strip()
@@ -4175,6 +4236,7 @@ class LanBridgeLauncherApp:
 
     def schedule_show(self):
         if not self._closing:
+            self._mac_restore_root_on_show = False
             self._ui_cb_queue.put(self._bring_to_front)
 
     def schedule_exit(self):

@@ -138,6 +138,33 @@ def _activate_macos_app():
         pass
 
 
+def macos_app_is_active() -> bool:
+    """True when LanBridge is the frontmost macOS app (user was looking at it)."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        from AppKit import NSApplication
+
+        app = NSApplication.sharedApplication()
+        return bool(app is not None and app.isActive())
+    except Exception:
+        return False
+
+
+def macos_hide_app() -> None:
+    """Hide LanBridge (Cmd+H semantics) so focus returns to the app the user was in before the hotkey."""
+    if sys.platform != "darwin":
+        return
+    try:
+        from AppKit import NSApplication
+
+        app = NSApplication.sharedApplication()
+        if app is not None:
+            app.hide_(None)
+    except Exception:
+        pass
+
+
 def enumerate_snappable_windows(vx: int, vy: int, vw: int, vh: int) -> List[Dict[str, Any]]:
     """
     Enumerate visible Windows desktop windows in Z-order (front-to-back) using
@@ -598,12 +625,14 @@ class ScreenshotOverlay:
         on_close: Optional[Callable[[], None]] = None,
         on_ocr_text: Optional[Callable[[str], bool]] = None,
         icon_path: Optional[str] = None,
+        on_before_show: Optional[Callable[[], None]] = None,
     ):
         self.parent = parent
         self.on_complete = on_complete
         self.on_close = on_close
         self.on_ocr_text = on_ocr_text
         self.icon_path = icon_path
+        self.on_before_show = on_before_show
         self._long_session: Optional[LongScreenshotSession] = None
 
         # 1. Capture screen & window snap targets BEFORE showing overlay
@@ -745,6 +774,13 @@ class ScreenshotOverlay:
         self._initial_hover_snap()
         self.win.lift()
         if sys.platform == "darwin":
+            # Screen is already captured: let the host tuck its main window away BEFORE app activation,
+            # otherwise activateIgnoringOtherApps raises the LanBridge main window as well.
+            if self.on_before_show is not None:
+                try:
+                    self.on_before_show()
+                except Exception:
+                    pass
             # Reveal only after the dimmed frame + hint are laid out, then take key focus.
             try:
                 self.win.update_idletasks()
