@@ -754,6 +754,7 @@ class LanBridgeLauncherApp:
         self._mac_screen_ok = macos_has_screen_capture_access() if self._is_mac else True
         self._mac_ax_ok = macos_has_accessibility_access() if self._is_mac else True
         self._mac_perm_ticks = 0
+        self._mac_suppress_reopen_until = 0.0
         self.hotkey_mgr = GlobalHotkeyManager(on_trigger=self.schedule_screenshot)
 
         ico = ensure_tray_icon_file(ICON_PATH)
@@ -885,7 +886,16 @@ class LanBridgeLauncherApp:
         except Exception:
             pass
 
+    def _mac_reopen_suppressed(self) -> bool:
+        if not getattr(self, "_is_mac", False):
+            return False
+        if getattr(self, "_active_screenshot", None) is not None:
+            return True
+        return time.monotonic() < float(getattr(self, "_mac_suppress_reopen_until", 0.0) or 0.0)
+
     def _bring_to_front(self):
+        if self._mac_reopen_suppressed():
+            return
         self.root.deiconify()
         try:
             self.root.state("normal")
@@ -4078,9 +4088,24 @@ class LanBridgeLauncherApp:
     def _open_screenshot_overlay(self):
         if self._closing or self._active_screenshot is not None:
             return
+        if self._is_mac and not macos_has_screen_capture_access():
+            self._mac_screen_ok = False
+            self._refresh_remote_ui_state()
+            if messagebox is not None:
+                go = messagebox.askyesno(
+                    "需要屏幕录制权限",
+                    "当前版本尚未获得 macOS「屏幕与系统音频录制」权限。\n"
+                    "未授权时系统只会截到桌面壁纸，无法截取其他应用窗口。\n\n"
+                    "是否立即重置旧记录并打开系统授权？",
+                    parent=self.root,
+                )
+                if go:
+                    self.reauthorize_macos_permissions()
+            return
         self._mac_shot_ctx = None
         if self._is_mac:
-            # Remember whether the user was in another app; we hand focus back there when done.
+            # Suppress macOS ReopenApplication fired when activating a borderless-only app.
+            self._mac_suppress_reopen_until = time.monotonic() + 3.0
             self._mac_shot_ctx = {"was_active": macos_app_is_active(), "hid_root": False}
         try:
             self._active_screenshot = ScreenshotOverlay(
@@ -4094,6 +4119,7 @@ class LanBridgeLauncherApp:
         except Exception as e:
             self._active_screenshot = None
             self._mac_shot_ctx = None
+            self._mac_suppress_reopen_until = 0.0
             if messagebox is not None:
                 messagebox.showerror("截图启动失败", f"无法打开截图窗口：\n{e}")
 
@@ -4103,7 +4129,7 @@ class LanBridgeLauncherApp:
         if not ctx or ctx.get("was_active"):
             return
         try:
-            if self.root.winfo_ismapped() and self.root.state() == "normal":
+            if self.root.state() != "withdrawn":
                 self.root.withdraw()
                 ctx["hid_root"] = True
         except Exception:
@@ -4111,6 +4137,8 @@ class LanBridgeLauncherApp:
 
     def _on_screenshot_closed(self):
         self._active_screenshot = None
+        if self._is_mac:
+            self._mac_suppress_reopen_until = time.monotonic() + 0.8
         if self._is_mac and getattr(self, "_mac_shot_ctx", None):
             self.root.after(120, self._finish_mac_screenshot_session)
 
@@ -4141,6 +4169,8 @@ class LanBridgeLauncherApp:
             macos_hide_app()
 
     def _mac_on_app_show(self, *_args):
+        if self._mac_reopen_suppressed():
+            return
         if getattr(self, "_mac_restore_root_on_show", False):
             self._mac_restore_root_on_show = False
             try:
@@ -4235,7 +4265,7 @@ class LanBridgeLauncherApp:
             )
 
     def schedule_show(self):
-        if not self._closing:
+        if not self._closing and not self._mac_reopen_suppressed():
             self._mac_restore_root_on_show = False
             self._ui_cb_queue.put(self._bring_to_front)
 

@@ -124,16 +124,39 @@ def _is_macos_control_one_event(keycode: int, flags: int, quartz_mod) -> bool:
     return (int(flags) & relevant) == ctrl_mask
 
 
-def _activate_macos_app():
-    """Bring LanBridge forward on macOS so a background hotkey overlay receives mouse/keys."""
+def _activate_macos_app(overlay_size: Optional[Tuple[int, int]] = None):
+    """Bring ONLY the screenshot overlay forward on macOS without popping the main window."""
     if sys.platform != "darwin":
         return
     try:
         from AppKit import NSApplication
 
         app = NSApplication.sharedApplication()
-        if app is not None:
-            app.activateIgnoringOtherApps_(True)
+        if app is None:
+            return
+        target_win = None
+        if overlay_size is not None:
+            tw, th = overlay_size
+            for w in list(app.windows() or []):
+                try:
+                    fr = w.frame()
+                    if (
+                        int(w.styleMask()) == 0
+                        and abs(fr.size.width - tw) <= 4
+                        and abs(fr.size.height - th) <= 4
+                    ):
+                        target_win = w
+                        break
+                except Exception:
+                    continue
+        if target_win is not None:
+            try:
+                # Elevate overlay above menu bar / full-screen apps (NSScreenSaverWindowLevel = 1000).
+                target_win.setLevel_(1000)
+                target_win.makeKeyAndOrderFront_(None)
+            except Exception:
+                pass
+        app.activateIgnoringOtherApps_(True)
     except Exception:
         pass
 
@@ -716,6 +739,35 @@ class ScreenshotOverlay:
         self.canvas.create_image(0, 0, image=self._dark_photo, anchor="nw", tags="bg_dark")
         self._crop_img_item = self.canvas.create_image(0, 0, anchor="nw", tags="sel_img")
 
+        # Zero-copy drag viewport for macOS: upload the bright screen ONCE and shift coordinates
+        # while dragging instead of calling PIL.crop() + ImageTk.PhotoImage() every 16ms!
+        self._bright_photo: Optional[ImageTk.PhotoImage] = None
+        self._bright_cv: Optional[tk.Canvas] = None
+        self._bright_img_id: Optional[int] = None
+        self._bright_ox = 0
+        self._bright_oy = 0
+        if is_mac:
+            self._bright_photo = ImageTk.PhotoImage(self.raw_screen)
+            self._bright_cv = tk.Canvas(
+                self.canvas,
+                width=1,
+                height=1,
+                highlightthickness=0,
+                bd=0,
+                bg="#000000",
+                cursor="crosshair",
+            )
+            self._bright_img_id = self._bright_cv.create_image(
+                0, 0, image=self._bright_photo, anchor="nw"
+            )
+            self._bright_cv.bind("<Motion>", lambda e: self._on_mouse_move(self._offset_event(e)))
+            self._bright_cv.bind("<ButtonPress-1>", lambda e: self._on_left_down(self._offset_event(e)))
+            self._bright_cv.bind("<B1-Motion>", lambda e: self._on_left_drag(self._offset_event(e)))
+            self._bright_cv.bind("<ButtonRelease-1>", lambda e: self._on_left_up(self._offset_event(e)))
+            self._bright_cv.bind("<Double-Button-1>", lambda e: self._on_double_click(self._offset_event(e)))
+            self._bright_cv.bind("<ButtonPress-3>", lambda e: self._on_right_click(self._offset_event(e)))
+            self._bright_cv.bind("<ButtonPress-2>", lambda e: self._on_right_click(self._offset_event(e)))
+
         # Position across entire virtual desktop (including negative multi-monitor coords!)
         if sys.platform != "win32":
             # Set final geometry BEFORE mapping so the window never appears at a default size and jumps.
@@ -787,7 +839,7 @@ class ScreenshotOverlay:
                 self.win.attributes("-alpha", 1.0)
             except Exception:
                 pass
-            _activate_macos_app()
+            _activate_macos_app((self.vw, self.vh))
         self.win.focus_force()
 
     def _apply_tk_geometry_fallback(self):
@@ -1231,32 +1283,68 @@ class ScreenshotOverlay:
         x1, y1, x2, y2 = self.sel
         return x1 <= cx <= x2 and y1 <= cy <= y2
 
+    def _offset_event(self, event):
+        class _Ev:
+            pass
+        ev = _Ev()
+        ev.x = event.x + self._bright_ox
+        ev.y = event.y + self._bright_oy
+        return ev
+
+    def _hide_bright_viewport(self):
+        bcv = getattr(self, "_bright_cv", None)
+        if bcv is not None:
+            try:
+                bcv.place_forget()
+            except Exception:
+                pass
+
     def _render_selection_box(self, is_hover: bool = False, cursor_pt: Optional[Tuple[int, int]] = None):
         self.canvas.delete("sel_chrome")
         self.canvas.delete("magnifier")
         self.canvas.delete("sel_hint")
         if not self.sel:
+            self._hide_bright_viewport()
             return
 
         x1, y1, x2, y2 = self.sel
         w, h = max(1, x2 - x1), max(1, y2 - y1)
 
-        if is_hover or self.phase == "selecting" or self._base_crop is None:
+        # Fast zero-copy viewport on macOS while dragging/moving/resizing (0 crop, 0 texture upload!).
+        use_fast_viewport = (
+            getattr(self, "_bright_cv", None) is not None
+            and (is_hover or self.phase == "selecting" or self._drag_mode in ("move",) or (self._drag_mode or "").startswith("resize:"))
+        )
+        if use_fast_viewport:
+            self.canvas.itemconfigure(self._crop_img_item, image="")
+            self._bright_ox = x1
+            self._bright_oy = y1
+            self._bright_cv.coords(self._bright_img_id, -x1, -y1)
+            self._bright_cv.place(x=x1, y=y1, width=w, height=h)
+        elif is_hover or self.phase == "selecting" or self._base_crop is None:
+            self._hide_bright_viewport()
             crop = self.raw_screen.crop((x1, y1, x2, y2))
             self._crop_photo = ImageTk.PhotoImage(crop)
+            self.canvas.coords(self._crop_img_item, x1, y1)
+            self.canvas.itemconfigure(self._crop_img_item, image=self._crop_photo)
         else:
+            self._hide_bright_viewport()
             if self._composited_crop is None:
                 self._rebake_annotations()
             self._crop_photo = ImageTk.PhotoImage(self._composited_crop)
-
-        self.canvas.coords(self._crop_img_item, x1, y1)
-        self.canvas.itemconfigure(self._crop_img_item, image=self._crop_photo)
+            self.canvas.coords(self._crop_img_item, x1, y1)
+            self.canvas.itemconfigure(self._crop_img_item, image=self._crop_photo)
 
         border_color = "#3B82F6" if is_hover else "#2563EB"
         border_w = 3 if is_hover else 2
-        self.canvas.create_rectangle(
-            x1, y1, x2, y2, outline=border_color, width=border_w, tags="sel_chrome"
-        )
+        if use_fast_viewport:
+            self.canvas.create_rectangle(
+                x1 - 1, y1 - 1, x2 + 1, y2 + 1, outline=border_color, width=border_w, tags="sel_chrome"
+            )
+        else:
+            self.canvas.create_rectangle(
+                x1, y1, x2, y2, outline=border_color, width=border_w, tags="sel_chrome"
+            )
 
         # Dimension & Window Title Badge
         label_txt = f"{w} × {h}"
@@ -1268,27 +1356,40 @@ class ScreenshotOverlay:
 
         by = y1 - 28 if y1 >= 34 else y1 + 8
         bx = max(6, x1)
-        tid = self.canvas.create_text(
-            bx + 10,
-            by + 11,
-            text=label_txt,
-            fill="#F8FAFC",
-            font=(self._ui_font, 10 if sys.platform == "darwin" else 9, "bold"),
-            anchor="w",
-            tags="sel_chrome",
-        )
-        bbox = self.canvas.bbox(tid)
-        if bbox:
-            bg_id = self.canvas.create_rectangle(
-                bbox[0] - 8,
-                bbox[1] - 4,
-                bbox[2] + 8,
-                bbox[3] + 4,
-                fill="#0F172A",
-                outline="#334155",
+        if use_fast_viewport:
+            # Skip synchronous Cocoa bbox() layout measurement during active drag for maximum FPS.
+            est_w = max(72, len(label_txt) * 8 + 16)
+            self.canvas.create_rectangle(
+                bx, by, bx + est_w, by + 22,
+                fill="#0F172A", outline="#334155", tags="sel_chrome"
+            )
+            self.canvas.create_text(
+                bx + 8, by + 11, text=label_txt, fill="#F8FAFC",
+                font=(self._ui_font, 10 if sys.platform == "darwin" else 9, "bold"),
+                anchor="w", tags="sel_chrome",
+            )
+        else:
+            tid = self.canvas.create_text(
+                bx + 10,
+                by + 11,
+                text=label_txt,
+                fill="#F8FAFC",
+                font=(self._ui_font, 10 if sys.platform == "darwin" else 9, "bold"),
+                anchor="w",
                 tags="sel_chrome",
             )
-            self.canvas.tag_lower(bg_id, tid)
+            bbox = self.canvas.bbox(tid)
+            if bbox:
+                bg_id = self.canvas.create_rectangle(
+                    bbox[0] - 8,
+                    bbox[1] - 4,
+                    bbox[2] + 8,
+                    bbox[3] + 4,
+                    fill="#0F172A",
+                    outline="#334155",
+                    tags="sel_chrome",
+                )
+                self.canvas.tag_lower(bg_id, tid)
 
         # Draw 8 resize handles when selection is locked and no annotations baked yet (or when current_tool is None)
         if self.phase == "ready" and not self.annotations:
@@ -1305,8 +1406,10 @@ class ScreenshotOverlay:
                     tags="sel_chrome",
                 )
 
-        # Magnifier loupe while selecting
-        if cursor_pt and self.phase in ("hover", "selecting"):
+        # Magnifier loupe while selecting (skip on macOS fast viewport move/resize)
+        if cursor_pt and self.phase in ("hover", "selecting") and not (
+            sys.platform == "darwin" and self.phase == "selecting"
+        ):
             self._draw_magnifier(cursor_pt[0], cursor_pt[1])
 
     def _draw_magnifier(self, cx: int, cy: int):
@@ -1344,6 +1447,7 @@ class ScreenshotOverlay:
 
     def _lock_selection(self):
         self._cancel_pending_render()
+        self._hide_bright_viewport()
         if not self.sel:
             return
         x1, y1, x2, y2 = self.sel
@@ -1983,6 +2087,7 @@ class ScreenshotOverlay:
 
     def _close_window(self):
         self._cancel_pending_render()
+        self._hide_bright_viewport()
         try:
             if self.win.winfo_exists():
                 self.win.destroy()

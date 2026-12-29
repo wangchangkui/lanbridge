@@ -2,6 +2,13 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v1.12.10] - 2026-12-29
+
+### macOS 截图防弹出、权限检测与零拷贝拖拽优化
+- **彻底拦截 `ReopenApplication` 弹出主窗口**：在 macOS 截图进行中及结束后 0.8s 内忽略 `schedule_show` / `_bring_to_front` / `OnShow`；主窗口即使处于最小化或跨桌面空间也会先收起；遮罩通过 `NSWindow.makeKeyAndOrderFront_` + `NSScreenSaverWindowLevel` 置顶聚焦。
+- **截图前屏幕录制权限检测**：解决 ad-hoc 覆盖更新后旧授权失效导致「只能截到桌面壁纸」却无提示的问题，未授权时直接引导调用「重置并授权」。
+- **零拷贝拖拽视口提速**：macOS 打开截图时仅上传一次亮色底图纹理，拖动/移动/缩放选区期间不再调用 `PIL.crop()` / `ImageTk.PhotoImage()` / `bbox()`，显著提升拖动流畅度。
+
 ## [v1.12.9] - 2026-12-29
 
 ### macOS 截图不再弹出主窗口
