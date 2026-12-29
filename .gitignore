@@ -12,6 +12,7 @@ dist/
 release/
 bin/
 native/rust-rtc/target/
+rust/target/
 *.spec
 direct-build.log
 
