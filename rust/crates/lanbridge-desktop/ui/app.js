@@ -1,11 +1,33 @@
 (function () {
-  const { invoke } = window.__TAURI__.core;
+  const $ = (id) => document.getElementById(id);
+  const tauriCore = window.__TAURI__ && window.__TAURI__.core;
+  if (!tauriCore || typeof tauriCore.invoke !== "function") {
+    $("statusSub").textContent = "Tauri IPC 未初始化";
+    $("statusPill").textContent = "异常";
+    return;
+  }
+  const { invoke } = tauriCore;
   let data = null;
   let pinVisible = false;
   let selectedBackend = "auto";
   let toastTimer = null;
 
-  const $ = (id) => document.getElementById(id);
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return ok;
+    }
+  }
 
   function toast(msg) {
     $("toastText").textContent = msg;
@@ -82,8 +104,8 @@
   $("btnOpenWeb").onclick = () => data && invoke("open_browser", { url: data.primary_url });
   $("btnCopyUrl").onclick = async () => {
     if (!data) return;
-    await navigator.clipboard.writeText(data.primary_url);
-    toast("已复制地址");
+    const ok = await copyText(data.primary_url);
+    toast(ok ? "已复制地址" : "复制失败");
   };
   $("btnQuickShot").onclick = async () => {
     try {
@@ -99,8 +121,8 @@
   };
   $("btnCopyPin").onclick = async () => {
     if (!data || !data.remote_pin) return;
-    await navigator.clipboard.writeText(data.remote_pin);
-    toast("已复制 PIN");
+    const ok = await copyText(data.remote_pin);
+    toast(ok ? "已复制 PIN" : "复制失败");
   };
   $("btnRegenPin").onclick = async () => {
     const nextPin = await invoke("regenerate_pin");
