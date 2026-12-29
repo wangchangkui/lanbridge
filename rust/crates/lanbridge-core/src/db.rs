@@ -411,6 +411,84 @@ impl Database {
         .to_string()
     }
 
+    pub fn set_remote_pin(&self, new_pin: &str) -> String {
+        let cleaned: String = new_pin.trim().chars().take(24).collect();
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES ('remote_pin', ?1)",
+            params![cleaned],
+        );
+        cleaned
+    }
+
+    pub fn get_or_create_remote_secret(&self) -> Vec<u8> {
+        let conn = self.conn.lock().unwrap();
+        let existing = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'remote_hmac_secret'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let trimmed = existing.trim();
+        if trimmed.len() >= 64 {
+            if let Ok(bytes) = hex::decode(trimmed) {
+                return bytes;
+            }
+        }
+        let mut raw = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut raw);
+        let hex_val = hex::encode(raw);
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES ('remote_hmac_secret', ?1)",
+            params![hex_val],
+        );
+        raw.to_vec()
+    }
+
+    pub fn set_capture_backend(&self, mode: &str) -> String {
+        let norm = match mode.trim().to_ascii_lowercase().as_str() {
+            "wgc" => "wgc",
+            "dxgi" => "dxgi",
+            _ => "auto",
+        };
+        self.set_kv("capture_backend", norm);
+        norm.to_string()
+    }
+
+    pub fn set_server_port(&self, port: u16) -> Result<u16, String> {
+        if port < 1024 {
+            return Err("端口号需在 1024 ~ 65535 之间".to_string());
+        }
+        self.set_kv("server_port", &port.to_string());
+        Ok(port)
+    }
+
+    pub fn get_kv(&self, key: &str, default: &str) -> String {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| default.to_string())
+    }
+
+    pub fn set_kv(&self, key: &str, value: &str) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES (?1, ?2)",
+                params![key, value],
+            );
+        }
+    }
+
     pub fn get_server_port(&self, default: u16) -> u16 {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
@@ -921,6 +999,196 @@ impl Database {
         )?;
         let rows = stmt.query_map([], Self::row_to_schedule)?;
         rows.collect()
+    }
+
+    pub fn get_ai_schedule(&self, schedule_id: &str) -> rusqlite::Result<Option<AiSchedule>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT * FROM ai_scheduled_tasks WHERE id = ?1",
+            params![schedule_id],
+            Self::row_to_schedule,
+        )
+        .optional()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_ai_schedule(
+        &self,
+        schedule_id: &str,
+        title: &str,
+        instruction: &str,
+        raw_prompt: &str,
+        cron_expr: &str,
+        schedule_text: &str,
+        next_run_at: Option<f64>,
+        enabled: bool,
+        monitor_id: i64,
+    ) -> rusqlite::Result<AiSchedule> {
+        let now = now_unix_f64();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO ai_scheduled_tasks
+            (id, title, instruction, raw_prompt, cron_expr, schedule_text, enabled, monitor_id,
+             next_run_at, last_status, last_summary, last_error, run_count, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'idle', '', '', 0, ?10, ?11)
+            "#,
+            params![
+                schedule_id,
+                title,
+                instruction,
+                raw_prompt,
+                cron_expr,
+                schedule_text,
+                if enabled { 1 } else { 0 },
+                monitor_id,
+                next_run_at,
+                now,
+                now
+            ],
+        )?;
+        conn.query_row(
+            "SELECT * FROM ai_scheduled_tasks WHERE id = ?1",
+            params![schedule_id],
+            Self::row_to_schedule,
+        )
+    }
+
+    pub fn update_ai_schedule_fields(
+        &self,
+        schedule_id: &str,
+        title: Option<&str>,
+        instruction: Option<&str>,
+        cron_expr: Option<&str>,
+        schedule_text: Option<&str>,
+        enabled: Option<bool>,
+        next_run_at: Option<Option<f64>>,
+        last_run_at: Option<f64>,
+        last_status: Option<&str>,
+        last_summary: Option<&str>,
+        last_error: Option<&str>,
+        run_count: Option<i64>,
+    ) -> rusqlite::Result<Option<AiSchedule>> {
+        let conn = self.conn.lock().unwrap();
+        let Some(existing) = conn
+            .query_row(
+                "SELECT * FROM ai_scheduled_tasks WHERE id = ?1",
+                params![schedule_id],
+                Self::row_to_schedule,
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let now = now_unix_f64();
+        conn.execute(
+            r#"
+            UPDATE ai_scheduled_tasks SET
+                title = ?1, instruction = ?2, cron_expr = ?3, schedule_text = ?4,
+                enabled = ?5, next_run_at = ?6, last_run_at = ?7,
+                last_status = ?8, last_summary = ?9, last_error = ?10,
+                run_count = ?11, updated_at = ?12
+            WHERE id = ?13
+            "#,
+            params![
+                title.unwrap_or(&existing.title),
+                instruction.unwrap_or(&existing.instruction),
+                cron_expr.unwrap_or(&existing.cron_expr),
+                schedule_text.unwrap_or(&existing.schedule_text),
+                if enabled.unwrap_or(existing.enabled) { 1 } else { 0 },
+                next_run_at.unwrap_or(existing.next_run_at),
+                last_run_at.or(existing.last_run_at),
+                last_status.unwrap_or(&existing.last_status),
+                last_summary.unwrap_or(&existing.last_summary),
+                last_error.unwrap_or(&existing.last_error),
+                run_count.unwrap_or(existing.run_count),
+                now,
+                schedule_id
+            ],
+        )?;
+        conn.query_row(
+            "SELECT * FROM ai_scheduled_tasks WHERE id = ?1",
+            params![schedule_id],
+            Self::row_to_schedule,
+        )
+        .optional()
+    }
+
+    pub fn delete_ai_schedule(&self, schedule_id: &str) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM ai_schedule_runs WHERE schedule_id = ?1",
+            params![schedule_id],
+        )?;
+        let n = conn.execute(
+            "DELETE FROM ai_scheduled_tasks WHERE id = ?1",
+            params![schedule_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn add_ai_schedule_run(
+        &self,
+        schedule_id: &str,
+        task_id: &str,
+        trigger: &str,
+        status: &str,
+        summary: &str,
+        error: &str,
+    ) -> rusqlite::Result<AiScheduleRun> {
+        let now = now_unix_f64();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO ai_schedule_runs
+            (schedule_id, task_id, trigger, status, summary, error, started_at, finished_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)
+            "#,
+            params![schedule_id, task_id, trigger, status, summary, error, now],
+        )?;
+        let id = conn.last_insert_rowid();
+        let _ = conn.execute(
+            r#"
+            DELETE FROM ai_schedule_runs
+            WHERE schedule_id = ?1 AND id NOT IN (
+                SELECT id FROM ai_schedule_runs WHERE schedule_id = ?1
+                ORDER BY started_at DESC, id DESC LIMIT 20
+            )
+            "#,
+            params![schedule_id],
+        );
+        conn.query_row(
+            "SELECT * FROM ai_schedule_runs WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(AiScheduleRun {
+                    id: r.get("id")?,
+                    schedule_id: r.get("schedule_id")?,
+                    task_id: r.get("task_id")?,
+                    trigger: r.get("trigger")?,
+                    status: r.get("status")?,
+                    summary: r.get("summary")?,
+                    error: r.get("error")?,
+                    started_at: r.get("started_at")?,
+                    finished_at: r.get("finished_at")?,
+                })
+            },
+        )
+    }
+
+    pub fn update_ai_schedule_run(
+        &self,
+        run_id: i64,
+        status: &str,
+        summary: &str,
+        error: &str,
+    ) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "UPDATE ai_schedule_runs SET status = ?1, summary = ?2, error = ?3, finished_at = ?4 WHERE id = ?5",
+                params![status, summary, error, now_unix_f64(), run_id],
+            );
+        }
     }
 
     pub fn list_ai_schedule_runs(

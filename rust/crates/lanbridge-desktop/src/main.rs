@@ -1,0 +1,317 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::sync::{Arc, Mutex};
+
+use lanbridge_core::config::{resolve_data_dir, APP_VERSION, DEFAULT_SERVER_PORT};
+use lanbridge_core::net::{get_lan_addresses, get_tailscale_info};
+use lanbridge_core::ServerHandle;
+use rand::Rng;
+use serde_json::{json, Value};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+struct DesktopState {
+    server: Mutex<Option<Arc<ServerHandle>>>,
+}
+
+fn get_handle(state: &State<'_, DesktopState>) -> Result<Arc<ServerHandle>, String> {
+    state
+        .server
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "服务尚未启动".to_string())
+}
+
+fn open_system_url(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+fn run_quick_capture(handle: &Arc<ServerHandle>) -> Result<Value, String> {
+    let item = lanbridge_shot::capture_and_sync(
+        &handle.state.db,
+        &handle.state.bus,
+        &handle.state.clipboard,
+        None,
+    )?;
+    serde_json::to_value(item).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_dashboard(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let handle = get_handle(&state)?;
+    let port = handle.port;
+    let addrs = get_lan_addresses();
+    let primary_url = addrs
+        .first()
+        .map(|a| format!("http://{}:{port}", a.ip))
+        .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
+    let primary_https = match (handle.https_port, addrs.first()) {
+        (Some(hp), Some(a)) => format!("https://{}:{hp}", a.ip),
+        (Some(hp), None) => format!("https://127.0.0.1:{hp}"),
+        _ => String::new(),
+    };
+    let ts = get_tailscale_info(port, false);
+    let settings = handle.state.db.get_settings();
+    let pin = handle.state.db.get_remote_pin();
+    let prof = handle.state.ai.get_active_profile();
+    let ai_cfg = handle.state.ai.get_public_config();
+    Ok(json!({
+        "version": APP_VERSION,
+        "port": port,
+        "https_port": handle.https_port,
+        "primary_url": primary_url,
+        "primary_https_url": primary_https,
+        "urls": addrs,
+        "tailscale": ts,
+        "clipboard_backend": handle.clipboard_backend,
+        "remote_pin": pin,
+        "settings": settings,
+        "ai_active_label": if prof.model.is_empty() { "未配置模型".to_string() } else { prof.model },
+        "ai_config": ai_cfg,
+    }))
+}
+
+#[tauri::command]
+fn refresh_tailscale(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let handle = get_handle(&state)?;
+    serde_json::to_value(get_tailscale_info(handle.port, true)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn update_settings(state: State<'_, DesktopState>, payload: Value) -> Result<Value, String> {
+    let handle = get_handle(&state)?;
+    let db = &handle.state.db;
+    for key in [
+        "auto_sync_to_windows",
+        "watcher_enabled",
+        "screenshot_hotkey_enabled",
+        "remote_control_enabled",
+    ] {
+        if let Some(val) = payload.get(key).and_then(|v| v.as_bool()) {
+            let _ = db.set_setting_bool(key, val);
+        }
+    }
+    if let Some(mode) = payload.get("capture_backend").and_then(|v| v.as_str()) {
+        db.set_capture_backend(mode);
+    }
+    if let Some(dir) = payload.get("save_dir").and_then(|v| v.as_str()) {
+        if !dir.trim().is_empty() {
+            db.set_save_dir(dir).map_err(|e| e.to_string())?;
+        }
+    }
+    if let Some(port) = payload.get("server_port").and_then(|v| v.as_u64()) {
+        if (1024..=65535).contains(&port) {
+            db.set_server_port(port as u16)?;
+        }
+    }
+    let settings = db.get_settings();
+    handle.state.bus.publish("settings_updated", &settings);
+    serde_json::to_value(settings).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn regenerate_pin(state: State<'_, DesktopState>) -> Result<String, String> {
+    let handle = get_handle(&state)?;
+    let new_pin = format!("{}", rand::thread_rng().gen_range(1000..10000));
+    Ok(handle.state.db.set_remote_pin(&new_pin))
+}
+
+#[tauri::command]
+fn save_ai_config(state: State<'_, DesktopState>, payload: Value) -> Result<Value, String> {
+    let handle = get_handle(&state)?;
+    handle.state.ai.update_config(&payload)
+}
+
+#[tauri::command]
+async fn fetch_ai_models(state: State<'_, DesktopState>, payload: Value) -> Result<Vec<String>, String> {
+    let handle = get_handle(&state)?;
+    handle.state.ai.list_provider_models(&payload).await
+}
+
+#[tauri::command]
+async fn test_ai_connection(state: State<'_, DesktopState>, payload: Value) -> Result<Value, String> {
+    let handle = get_handle(&state)?;
+    handle.state.ai.test_profile_connection(&payload).await
+}
+
+#[tauri::command]
+fn trigger_screenshot(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let handle = get_handle(&state)?;
+    run_quick_capture(&handle)
+}
+
+#[tauri::command]
+fn open_browser(url: String) {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        open_system_url(&url);
+    }
+}
+
+#[tauri::command]
+fn open_save_dir(state: State<'_, DesktopState>) -> Result<(), String> {
+    let handle = get_handle(&state)?;
+    let dir = handle.state.db.get_save_dir();
+    let s = dir.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(&s).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(&s).spawn();
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(&s).spawn();
+    }
+    Ok(())
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+fn main() {
+    let data_dir = resolve_data_dir();
+    let preferred_port = std::env::var("LANBRIDGE_PORT")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(DEFAULT_SERVER_PORT);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let handle_opt = rt
+        .block_on(lanbridge_core::start_background_server(
+            data_dir,
+            preferred_port,
+            true,
+            true,
+            true,
+            None,
+        ))
+        .ok()
+        .map(Arc::new);
+
+    let state = DesktopState {
+        server: Mutex::new(handle_opt.clone()),
+    };
+
+    let hk_mods = if cfg!(target_os = "macos") {
+        Modifiers::CONTROL
+    } else {
+        Modifiers::CONTROL
+    };
+    let hk_shortcut = Shortcut::new(Some(hk_mods), Code::Digit1);
+
+    let handle_for_hk = handle_opt.clone();
+    tauri::Builder::default()
+        .manage(state)
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(move |_app, shortcut, event| {
+                    if event.state() == ShortcutState::Pressed && shortcut == &hk_shortcut {
+                        if let Some(ref h) = handle_for_hk {
+                            if h.state.db.get_settings().screenshot_hotkey_enabled {
+                                let _ = run_quick_capture(h);
+                            }
+                        }
+                    }
+                })
+                .build(),
+        )
+        .setup(move |app| {
+            // Register Ctrl+1 (Windows/Linux) / Control+1 (macOS) global screenshot shortcut.
+            let _ = app.global_shortcut().register(hk_shortcut);
+
+            let open_i = MenuItem::with_id(app, "open", "打开主面板", true, None::<&str>)?;
+            let web_i = MenuItem::with_id(app, "web", "在浏览器打开", true, None::<&str>)?;
+            let shot_i = MenuItem::with_id(app, "shot", "快速截图 (Ctrl+1)", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "退出 LanBridge", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open_i, &web_i, &shot_i, &quit_i])?;
+
+            let handle_for_menu = handle_opt.clone();
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("LanBridge")
+                .on_menu_event(move |app, event| match event.id().as_ref() {
+                    "open" => show_main(app),
+                    "web" => {
+                        if let Some(ref h) = handle_for_menu {
+                            open_system_url(&format!("http://127.0.0.1:{}", h.port));
+                        }
+                    }
+                    "shot" => {
+                        if let Some(ref h) = handle_for_menu {
+                            let _ = run_quick_capture(h);
+                        }
+                    }
+                    "quit" => {
+                        if let Some(ref h) = handle_for_menu {
+                            h.stop();
+                        }
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main(tray.app_handle());
+                    }
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _ = tray_builder.build(app)?;
+            Ok(())
+        })
+        .on_window_event(|win, event| {
+            // Closing the window keeps the tray & background LAN server running.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let _ = win.hide();
+                api.prevent_close();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_dashboard,
+            refresh_tailscale,
+            update_settings,
+            regenerate_pin,
+            save_ai_config,
+            fetch_ai_models,
+            test_ai_connection,
+            trigger_screenshot,
+            open_browser,
+            open_save_dir,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error running LanBridge Tauri shell");
+}

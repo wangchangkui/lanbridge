@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/lanbridge-core",
     "crates/lanbridge-server",
+    "crates/lanbridge-shot",
+    "crates/lanbridge-desktop",
 ]
 
 [workspace.package]
@@ -11,7 +13,8 @@ edition = "2021"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-axum = { version = "0.7", features = ["multipart"] }
+axum = { version = "0.7", features = ["multipart", "ws"] }
+axum-server = { version = "0.7", features = ["tls-rustls"] }
 bytes = "1.7"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -19,7 +22,9 @@ tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "io-
 futures-util = "0.3"
 rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"
+hmac = "0.12"
 hex = "0.4"
+base64 = "0.22"
 uuid = { version = "1.10", features = ["v4"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 arboard = "3.4"
@@ -31,7 +36,11 @@ gethostname = "0.5"
 local-ip-address = "0.6"
 rand = "0.8"
 chrono = "0.4"
+time = "0.3"
 fs2 = "0.4"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
 
 [profile.release]
 opt-level = 3

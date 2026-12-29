@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LanBridge</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- Sticky Header -->
+    <header class="topbar">
+      <div class="brand" id="mainHeaderLeft">
+        <span class="brand-mark" aria-hidden="true">LB</span>
+        <div>
+          <div class="brand-name">LanBridge</div>
+          <div class="brand-sub" id="statusSub">正在初始化服务</div>
+        </div>
+      </div>
+      <div class="settings-title" id="settingsHeaderLeft" hidden>
+        <button class="icon-btn" id="btnBack" title="返回主面板">← 返回</button>
+        <span>偏好设置</span>
+      </div>
+      <div class="topbar-right">
+        <span class="status-pill" id="statusPill">运行中</span>
+        <button class="icon-btn" id="btnSettings" title="偏好设置" aria-label="偏好设置">设置</button>
+      </div>
+    </header>
+
+    <!-- Main View -->
+    <main class="body" id="viewMain">
+      <section class="panel primary-panel">
+        <div class="panel-label">局域网访问地址</div>
+        <div class="url-row">
+          <div class="url-value" id="lanUrl">http://127.0.0.1:8787</div>
+          <button class="btn-secondary" id="btnCopyUrl">复制</button>
+        </div>
+        <div class="https-note" id="httpsNote" hidden></div>
+        <div class="action-row">
+          <button class="btn-primary" id="btnOpenWeb">打开工作台</button>
+          <button class="btn-secondary" id="btnQuickShot">快速截图</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="row-between">
+          <div>
+            <div class="row-title">远控连接 PIN</div>
+            <div class="row-desc">手机或平板操作远程桌面与 AI 操控时验证</div>
+          </div>
+          <div class="pin-group">
+            <span class="pin-code" id="pinValue">••••</span>
+            <button class="link-btn" id="btnTogglePin">显示</button>
+            <button class="link-btn" id="btnCopyPin">复制</button>
+            <button class="link-btn" id="btnRegenPin">换一个</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="row-between">
+          <div>
+            <div class="row-title">外网组网（Tailscale）</div>
+            <div class="row-desc" id="tsDesc">检测中</div>
+          </div>
+          <button class="btn-secondary btn-sm" id="btnRefreshTs">刷新</button>
+        </div>
+        <div class="ts-url" id="tsUrl" hidden></div>
+      </section>
+
+      <section class="panel">
+        <div class="row-between">
+          <div>
+            <div class="row-title">接收文件目录</div>
+            <div class="row-desc mono-trunc" id="saveDirPreview">—</div>
+          </div>
+          <button class="btn-secondary btn-sm" id="btnOpenDir">打开目录</button>
+        </div>
+      </section>
+    </main>
+
+    <!-- Scrollable Settings View -->
+    <main class="body" id="viewSettings" hidden>
+      <section class="panel">
+        <div class="section-heading">同步与热键</div>
+        <label class="toggle-row">
+          <span>
+            <span class="row-title">网页内容自动写入本机剪贴板</span>
+            <span class="row-desc">收到手机发送的文本或图片后立即同步</span>
+          </span>
+          <input type="checkbox" id="chkAutoSync" />
+        </label>
+        <label class="toggle-row">
+          <span>
+            <span class="row-title">监听本机剪贴板变化</span>
+            <span class="row-desc">复制文本或截图后自动推送给网页端</span>
+          </span>
+          <input type="checkbox" id="chkWatcher" />
+        </label>
+        <label class="toggle-row">
+          <span>
+            <span class="row-title">全局截图快捷键（Ctrl+1）</span>
+            <span class="row-desc">截取当前屏幕并同步至剪贴板历史</span>
+          </span>
+          <input type="checkbox" id="chkHotkey" />
+        </label>
+        <label class="toggle-row">
+          <span>
+            <span class="row-title">允许远程桌面与 AI 操控</span>
+            <span class="row-desc">关闭后手机端无法建立远控会话</span>
+          </span>
+          <input type="checkbox" id="chkRemote" />
+        </label>
+      </section>
+
+      <section class="panel">
+        <div class="section-heading">屏幕采集后端</div>
+        <div class="seg-group" id="backendSeg">
+          <button data-val="auto">自动</button>
+          <button data-val="wgc">WGC</button>
+          <button data-val="dxgi">DXGI</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="section-heading">存储与端口</div>
+        <div class="field-stack">
+          <label class="field-label" for="inputSaveDir">文件接收目录</label>
+          <input class="input" id="inputSaveDir" type="text" placeholder="下载目录" />
+        </div>
+        <div class="field-inline">
+          <div>
+            <label class="field-label" for="inputPort">服务端口（重启生效）</label>
+            <input class="input input-port" id="inputPort" type="number" min="1024" max="65535" />
+          </div>
+          <button class="btn-primary btn-save-settings" id="btnSaveSettings">保存设置</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="row-between">
+          <div>
+            <div class="row-title">AI 操控模型</div>
+            <div class="row-desc" id="aiModelBadge">未配置模型</div>
+          </div>
+          <button class="btn-secondary btn-sm" id="btnOpenAiModal">配置模型</button>
+        </div>
+      </section>
+    </main>
+
+    <!-- Sticky Footer -->
+    <footer class="footer">
+      <span id="versionLabel">LanBridge v2.0.0-alpha.1</span>
+      <span id="toastText"></span>
+    </footer>
+  </div>
+
+  <!-- Clean AI Config Modal (OpenAI / Anthropic only) -->
+  <div class="modal-backdrop" id="aiModal" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <span>配置 AI 模型</span>
+        <button class="icon-btn" id="btnCloseAi">关闭</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label" for="aiProto">接口协议</label>
+        <select class="input" id="aiProto">
+          <option value="openai_chat">OpenAI Compatible</option>
+          <option value="anthropic">Anthropic</option>
+        </select>
+        <label class="field-label" for="aiBaseUrl">Base URL</label>
+        <input class="input" id="aiBaseUrl" type="text" placeholder="https://api.openai.com/v1" />
+        <label class="field-label" for="aiModel">模型名称</label>
+        <div class="url-row">
+          <input class="input" id="aiModel" type="text" placeholder="gpt-4o-mini" />
+          <button class="btn-secondary btn-sm" id="btnFetchModels">拉取</button>
+        </div>
+        <label class="field-label" for="aiKey">API Key（本地模型可留空）</label>
+        <input class="input" id="aiKey" type="password" placeholder="sk-..." />
+        <div class="modal-feedback" id="aiFeedback"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn-secondary" id="btnTestAi">测试连接</button>
+        <button class="btn-primary" id="btnSaveAi">保存配置</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::Cursor;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Multipart, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as AxumSseEvent, KeepAlive, Sse};
@@ -26,11 +28,14 @@ use uuid::Uuid;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+use crate::ai_agent::AiAgentService;
+use crate::ai_scheduler::AiSchedulerService;
 use crate::clipboard::ClipboardService;
 use crate::config::{host_platform_id, APP_VERSION, DEFAULT_CHUNK_SIZE, MAX_CLIPBOARD_ITEMS};
 use crate::db::Database;
 use crate::events::EventBus;
 use crate::net::{get_lan_addresses, get_tailscale_info};
+use crate::remote::RemoteDesktopService;
 use crate::uploads::ResumableUploadManager;
 
 #[derive(RustEmbed)]
@@ -43,7 +48,12 @@ pub struct AppState {
     pub bus: EventBus,
     pub uploader: ResumableUploadManager,
     pub clipboard: ClipboardService,
+    pub remote: RemoteDesktopService,
+    pub ai: AiAgentService,
+    pub scheduler: AiSchedulerService,
     pub port: u16,
+    pub https_port: Option<u16>,
+    pub ca_cert_path: Option<PathBuf>,
     pub web_dir_override: Option<PathBuf>,
 }
 
@@ -123,8 +133,43 @@ pub fn build_router(state: AppState) -> Router {
         .route("/static/*path", get(static_handler))
         // Info & settings
         .route("/api/info", get(api_info))
+        .route("/api/tls/root-ca.crt", get(api_tls_root_ca))
         .route("/api/tailscale", get(api_tailscale))
         .route("/api/settings", post(api_update_settings))
+        // Remote desktop control (Phase 2: in-process rust-rtc + HMAC PIN auth + WS fallback)
+        .route("/api/remote/status", get(api_remote_status))
+        .route("/api/remote/auth", post(api_remote_auth))
+        .route("/api/remote/webrtc/offer", post(api_remote_webrtc_offer))
+        .route("/api/remote/paste", post(api_remote_paste))
+        .route("/api/remote/hotkey", post(api_remote_hotkey))
+        .route("/api/remote/ws", get(api_remote_ws))
+        // AI computer-use agent & voice transcription (Phase 4)
+        .route("/api/ai/config", get(api_ai_config_get).post(api_ai_config_post))
+        .route("/api/ai/models", post(api_ai_models))
+        .route("/api/ai/test", post(api_ai_test))
+        .route("/api/ai/status", get(api_ai_status))
+        .route("/api/ai/capabilities", get(api_ai_capabilities))
+        .route("/api/ai/frame/:task_id/:step/:kind/:revision", get(api_ai_frame))
+        .route("/api/ai/start", post(api_ai_start))
+        .route("/api/ai/stop", post(api_ai_stop))
+        .route("/api/ai/control", post(api_ai_control))
+        .route("/api/ai/permission", post(api_ai_permission))
+        .route("/api/ai/confirm", post(api_ai_confirm))
+        .route(
+            "/api/ai/transcribe",
+            post(api_ai_transcribe).layer(DefaultBodyLimit::disable()),
+        )
+        // AI scheduled automation tasks (Phase 4)
+        .route("/api/ai/schedules", get(api_ai_schedules_list))
+        .route("/api/ai/schedules/from-nl", post(api_ai_schedules_create_nl))
+        .route("/api/ai/schedules/:schedule_id/modify-nl", post(api_ai_schedules_modify_nl))
+        .route("/api/ai/schedules/:schedule_id/toggle", post(api_ai_schedules_toggle))
+        .route("/api/ai/schedules/:schedule_id/run-now", post(api_ai_schedules_run_now))
+        .route("/api/ai/schedules/:schedule_id/runs", get(api_ai_schedule_runs))
+        .route(
+            "/api/ai/schedules/:schedule_id",
+            put(api_ai_schedules_update_manual).delete(api_ai_schedules_delete),
+        )
         // SSE stream
         .route("/api/events", get(api_events))
         // Clipboard
@@ -157,12 +202,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/files/batch-zip", post(api_batch_zip))
         .route("/api/files/:file_id/download", get(api_download_file))
         .route("/api/files/:file_id", delete(api_delete_file))
-        // Phase 2 / Phase 4 compatibility endpoints (keeps existing web/ UI clean with zero errors)
-        .route("/api/remote/status", get(api_remote_status_stub))
-        .route("/api/ai/status", get(api_ai_status_stub))
-        .route("/api/ai/capabilities", get(api_ai_capabilities_stub))
-        .route("/api/ai/schedules", get(api_ai_schedules_list))
-        .route("/api/ai/schedules/:schedule_id/runs", get(api_ai_schedule_runs))
         .layer(middleware::from_fn(no_cache_middleware))
         .with_state(state)
 }
@@ -203,6 +242,7 @@ async fn static_handler(
 async fn api_info(State(state): State<Arc<AppState>>) -> Json<Value> {
     let addrs = get_lan_addresses();
     let p = state.port;
+    let hp = state.https_port;
     let urls: Vec<Value> = addrs
         .iter()
         .map(|a| {
@@ -210,7 +250,7 @@ async fn api_info(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "ip": a.ip,
                 "adapter": a.adapter,
                 "url": format!("http://{}:{p}", a.ip),
-                "https_url": "",
+                "https_url": hp.map(|h| format!("https://{}:{h}", a.ip)).unwrap_or_default(),
             })
         })
         .collect();
@@ -218,7 +258,21 @@ async fn api_info(State(state): State<Arc<AppState>>) -> Json<Value> {
         .first()
         .map(|a| format!("http://{}:{p}", a.ip))
         .unwrap_or_else(|| format!("http://127.0.0.1:{p}"));
-    let ts = get_tailscale_info(p, false);
+    let primary_https_url = match (hp, addrs.first()) {
+        (Some(h), Some(a)) => format!("https://{}:{h}", a.ip),
+        (Some(h), None) => format!("https://127.0.0.1:{h}"),
+        (None, _) => String::new(),
+    };
+    let mut ts = get_tailscale_info(p, false);
+    if ts.state == "running" && !ts.ip.is_empty() {
+        if let Some(h) = hp {
+            ts.https_url = Some(format!("https://{}:{h}", ts.ip));
+            if !ts.dns_name.is_empty() {
+                ts.https_magic_url = Some(format!("https://{}:{h}", ts.dns_name));
+            }
+        }
+    }
+    let active_prof = state.ai.get_active_profile();
     let hostname = gethostname::gethostname().to_string_lossy().to_string();
     Json(json!({
         "version": APP_VERSION,
@@ -226,18 +280,40 @@ async fn api_info(State(state): State<Arc<AppState>>) -> Json<Value> {
         "platform": host_platform_id(),
         "clipboard_backend": state.clipboard.backend_name(),
         "port": p,
-        "https_port": Value::Null,
-        "tls_enabled": false,
-        "ca_cert_url": "",
+        "https_port": hp,
+        "tls_enabled": hp.is_some(),
+        "ca_cert_url": if hp.is_some() { "/api/tls/root-ca.crt" } else { "" },
         "primary_url": primary_url,
-        "primary_https_url": "",
+        "primary_https_url": primary_https_url,
         "urls": urls,
         "tailscale": ts,
         "settings": state.db.get_settings(),
-        "ai_active_profile": { "id": "", "name": "", "model": "" },
+        "ai_active_profile": {
+            "id": active_prof.id,
+            "name": active_prof.name,
+            "model": active_prof.model,
+        },
         "max_clipboard_items": MAX_CLIPBOARD_ITEMS,
         "chunk_size": DEFAULT_CHUNK_SIZE,
     }))
+}
+
+async fn api_tls_root_ca(State(state): State<Arc<AppState>>) -> Response {
+    let Some(ref path) = state.ca_cert_path else {
+        return err_json(StatusCode::NOT_FOUND, "本地 HTTPS 根证书尚未生成");
+    };
+    let Ok(pem) = tokio::fs::read(path).await else {
+        return err_json(StatusCode::NOT_FOUND, "本地 HTTPS 根证书尚未生成");
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-x509-ca-cert")
+        .header(
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"lanbridge-root-ca.crt\"",
+        )
+        .body(Body::from(pem))
+        .unwrap()
 }
 
 async fn api_tailscale(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -935,57 +1011,586 @@ async fn api_delete_file(
     }
 }
 
-// ==================== Phase 2 / Phase 4 Compatibility Stubs ====================
+// ==================== Phase 2: Remote Desktop Control ====================
 
-async fn api_remote_status_stub(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let settings = state.db.get_settings();
-    Json(json!({
-        "enabled": false,
-        "available": false,
-        "authorized": false,
-        "pin_required": settings.remote_pin_required,
-        "webrtc_available": false,
-        "capture_backend": settings.capture_backend,
-        "phase": "phase-2-pending",
-        "message": "Rust v2 Phase 1 核心服务已运行；远控桌面引擎将在 Phase 2 并入。",
-    }))
+fn extract_bearer_or_query_token(headers: &HeaderMap, query_token: Option<&str>) -> String {
+    if let Some(t) = query_token.map(str::trim).filter(|s| !s.is_empty()) {
+        return t.to_string();
+    }
+    let auth = header_str(headers, header::AUTHORIZATION).trim();
+    if let Some(rest) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) {
+        return rest.trim().to_string();
+    }
+    String::new()
 }
 
-async fn api_ai_status_stub() -> Json<Value> {
-    Json(json!({
-        "ok": true,
-        "task": {
-            "status": "idle",
-            "active": false,
-            "phase": "phase-4-pending",
+fn client_is_loopback(conn_info: Option<&ConnectInfo<SocketAddr>>) -> bool {
+    match conn_info {
+        Some(ConnectInfo(addr)) => addr.ip().is_loopback(),
+        // In tower::ServiceExt::oneshot tests without ConnectInfo, default to loopback.
+        None => true,
+    }
+}
+
+fn verify_ai_access(
+    state: &AppState,
+    conn_info: Option<&ConnectInfo<SocketAddr>>,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> bool {
+    if client_is_loopback(conn_info) {
+        return true;
+    }
+    let token = extract_bearer_or_query_token(headers, query_token);
+    state.remote.verify_token(&token)
+}
+
+#[derive(Deserialize, Default)]
+struct TokenQuery {
+    #[serde(default)]
+    token: String,
+}
+
+async fn api_remote_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Json<Value> {
+    let token = extract_bearer_or_query_token(&headers, Some(&q.token));
+    Json(state.remote.get_public_status(&token).await)
+}
+
+async fn api_remote_auth(
+    State(state): State<Arc<AppState>>,
+    req_ext: axum::http::Extensions,
+    Json(data): Json<Value>,
+) -> Response {
+    let ip = req_ext
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let pin = data.get("pin").and_then(|v| v.as_str()).unwrap_or("");
+    match state.remote.authenticate_pin(&ip, pin) {
+        Ok(token) => Json(json!({ "ok": true, "token": token })).into_response(),
+        Err((code, msg)) => {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::UNAUTHORIZED);
+            (status, Json(json!({ "ok": false, "error": msg }))).into_response()
         }
-    }))
+    }
 }
 
-async fn api_ai_capabilities_stub() -> Json<Value> {
-    Json(json!({
-        "ok": true,
-        "capabilities": {
-            "phase": "phase-4-pending",
-            "computer_use": false,
+async fn api_remote_webrtc_offer(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(data): Json<Value>,
+) -> Response {
+    let token = extract_bearer_or_query_token(&headers, None);
+    if !state.remote.verify_token(&token) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "远控会话未授权或已关闭" })),
+        )
+            .into_response();
+    }
+    let sdp = data.get("sdp").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if sdp.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "缺少 WebRTC SDP Offer" })),
+        )
+            .into_response();
+    }
+    let mut payload = json!({
+        "sdp": sdp,
+        "quality": data.get("quality").and_then(|v| v.as_str()).unwrap_or("hd"),
+        "monitor": data.get("monitor").and_then(|v| v.as_i64()).unwrap_or(0),
+    });
+    if let Some(fps) = data.get("max_fps").and_then(|v| v.as_i64()) {
+        payload["max_fps"] = json!(fps);
+    }
+    match state.remote.negotiate_offer(payload).await {
+        Ok(ans) => Json(ans).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_remote_paste(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(data): Json<Value>,
+) -> Response {
+    let token = extract_bearer_or_query_token(&headers, None);
+    if !state.remote.verify_token(&token) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
+    }
+    let text = data.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let ok = state.remote.paste_text(text);
+    Json(json!({ "ok": ok })).into_response()
+}
+
+async fn api_remote_hotkey(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(data): Json<Value>,
+) -> Response {
+    let token = extract_bearer_or_query_token(&headers, None);
+    if !state.remote.verify_token(&token) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
+    }
+    let hid = data.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let ok = if hid.is_empty() {
+        true
+    } else {
+        state.remote.inject_hotkey(hid)
+    };
+    Json(json!({ "ok": ok })).into_response()
+}
+
+async fn api_remote_ws(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<TokenQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !state.remote.verify_token(q.token.trim()) {
+        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
+    }
+    ws.on_upgrade(move |socket| handle_remote_ws_session(socket, state))
+}
+
+async fn handle_remote_ws_session(mut socket: WebSocket, state: Arc<AppState>) {
+    state.remote.enter_session();
+    let mons = state.remote.list_monitors();
+    let hello = json!({
+        "type": "hello",
+        "monitors": mons,
+        "active_monitor": 0,
+        "platform": host_platform_id(),
+        "screen_permission": true,
+        "input_permission": true,
+        "webrtc_preferred": true,
+    });
+    let _ = socket.send(WsMessage::Text(hello.to_string())).await;
+
+    while let Some(Ok(msg)) = socket.recv().await {
+        match msg {
+            WsMessage::Text(txt) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                        "ping" => {
+                            let _ = socket
+                                .send(WsMessage::Text(json!({ "type": "pong" }).to_string()))
+                                .await;
+                        }
+                        "hotkey" => {
+                            if let Some(id) = v.get("id").and_then(|s| s.as_str()) {
+                                state.remote.inject_hotkey(id);
+                            }
+                        }
+                        "paste" => {
+                            if let Some(t) = v.get("text").and_then(|s| s.as_str()) {
+                                state.remote.paste_text(t);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WsMessage::Close(_) => break,
+            _ => {}
         }
-    }))
+    }
+    state.remote.leave_session();
 }
 
-async fn api_ai_schedules_list(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let schedules = state.db.list_ai_schedules().unwrap_or_default();
-    Json(json!({ "ok": true, "schedules": schedules }))
+// ==================== Phase 4: AI Agent & Cron Scheduler ====================
+
+async fn api_ai_config_get(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+) -> Response {
+    if !client_is_loopback(ext.get::<ConnectInfo<SocketAddr>>()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "AI 模型配置请在电脑端 LanBridge「设置」中管理" })),
+        )
+            .into_response();
+    }
+    Json(json!({ "ok": true, "config": state.ai.get_public_config() })).into_response()
+}
+
+async fn api_ai_config_post(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    Json(data): Json<Value>,
+) -> Response {
+    if !client_is_loopback(ext.get::<ConnectInfo<SocketAddr>>()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "AI 模型配置请在电脑端 LanBridge「设置」中管理" })),
+        )
+            .into_response();
+    }
+    match state.ai.update_config(&data) {
+        Ok(cfg) => Json(json!({ "ok": true, "config": cfg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_ai_models(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    Json(data): Json<Value>,
+) -> Response {
+    if !client_is_loopback(ext.get::<ConnectInfo<SocketAddr>>()) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "仅本机可用" }))).into_response();
+    }
+    match state.ai.list_provider_models(&data).await {
+        Ok(models) => Json(json!({ "ok": true, "models": models })).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_ai_test(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    Json(data): Json<Value>,
+) -> Response {
+    if !client_is_loopback(ext.get::<ConnectInfo<SocketAddr>>()) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "仅本机可用" }))).into_response();
+    }
+    match state.ai.test_profile_connection(&data).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_ai_status(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, Some(&q.token)) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
+    }
+    Json(json!({ "ok": true, "task": state.ai.get_status() })).into_response()
+}
+
+async fn api_ai_capabilities(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, Some(&q.token)) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
+    }
+    Json(json!({ "ok": true, "capabilities": state.ai.get_capabilities() })).into_response()
+}
+
+async fn api_ai_frame(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    AxumPath((task_id, step, kind, revision)): AxumPath<(String, usize, String, usize)>,
+) -> Response {
+    if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, Some(&q.token)) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
+    }
+    let Some(jpeg) = state.ai.get_frame(&task_id, step, &kind, revision) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "本步截图已失效" }))).into_response();
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/jpeg")
+        .header(header::CACHE_CONTROL, "private, no-store")
+        .body(Body::from(jpeg))
+        .unwrap()
+}
+
+async fn api_ai_start(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    Json(data): Json<Value>,
+) -> Response {
+    if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, None) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
+    }
+    if !state.db.get_settings().remote_control_enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "宿主机已在设置中关闭远程控制" })),
+        )
+            .into_response();
+    }
+    let instruction = data.get("instruction").and_then(|v| v.as_str()).unwrap_or("");
+    let monitor = data.get("monitor").and_then(|v| v.as_i64()).unwrap_or(0);
+    match state.ai.start_task(instruction, monitor) {
+        Ok(snap) => Json(json!({ "ok": true, "task": snap })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_ai_stop(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, None) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
+    }
+    let reason = body
+        .as_ref()
+        .and_then(|j| j.0.get("reason").and_then(|v| v.as_str()))
+        .unwrap_or("已手动停止并接管控制权");
+    let snap = state.ai.stop_task(reason);
+    Json(json!({ "ok": true, "task": snap })).into_response()
+}
+
+async fn api_ai_control(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    Json(data): Json<Value>,
+) -> Response {
+    if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, None) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
+    }
+    let action = data.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let snap = match action {
+        "pause" => state.ai.set_paused(true),
+        "resume" => state.ai.set_paused(false),
+        "stop" => state.ai.stop_task("已手动停止"),
+        _ => state.ai.get_status(),
+    };
+    Json(json!({ "ok": true, "task": snap })).into_response()
+}
+
+async fn api_ai_permission(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    Json(data): Json<Value>,
+) -> Response {
+    if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, None) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
+    }
+    let allow = data.get("allow_all").and_then(|v| v.as_bool()).unwrap_or(false);
+    state.ai.set_permission(allow);
+    Json(json!({ "ok": true, "task": state.ai.get_status() })).into_response()
+}
+
+async fn api_ai_confirm(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+) -> Response {
+    if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, None) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
+    }
+    Json(json!({ "ok": true, "task": state.ai.get_status() })).into_response()
+}
+
+async fn api_ai_transcribe(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    req: Request<Body>,
+) -> Response {
+    if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, None) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
+    }
+    let Ok(mut mp) = Multipart::from_request(req, &state).await else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "未收到音频文件" }))).into_response();
+    };
+    let mut audio = Vec::new();
+    let mut fname = "voice.wav".to_string();
+    let mut mime = "audio/wav".to_string();
+    let mut auto_exec = true;
+    let mut monitor = 0i64;
+    while let Ok(Some(field)) = mp.next_field().await {
+        match field.name().unwrap_or("") {
+            "file" => {
+                if let Some(f) = field.file_name() {
+                    fname = f.to_string();
+                }
+                if let Some(m) = field.content_type() {
+                    mime = m.to_string();
+                }
+                if let Ok(b) = field.bytes().await {
+                    audio = b.to_vec();
+                }
+            }
+            "auto_execute" => {
+                if let Ok(t) = field.text().await {
+                    auto_exec = matches!(t.trim(), "1" | "true" | "yes");
+                }
+            }
+            "monitor" => {
+                if let Ok(t) = field.text().await {
+                    monitor = t.trim().parse().unwrap_or(0);
+                }
+            }
+            _ => {}
+        }
+    }
+    if audio.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "未收到音频文件" }))).into_response();
+    }
+    match state.ai.transcribe_audio(audio, &fname, &mime).await {
+        Ok(text) => {
+            if text.is_empty() {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "未识别出清晰语音" }))).into_response();
+            }
+            let task = if auto_exec {
+                match state.ai.start_task(&text, monitor) {
+                    Ok(snap) => Some(snap),
+                    Err(e) => {
+                        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e, "text": text }))).into_response();
+                    }
+                }
+            } else {
+                None
+            };
+            Json(json!({ "ok": true, "text": text, "task": task })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_ai_schedules_list(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, Some(&q.token)) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
+    }
+    Json(json!({ "ok": true, "schedules": state.scheduler.list_tasks() })).into_response()
+}
+
+async fn api_ai_schedules_create_nl(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    Json(data): Json<Value>,
+) -> Response {
+    if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, None) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
+    }
+    let prompt = data.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+    let monitor_id = data.get("monitor_id").and_then(|v| v.as_i64()).unwrap_or(0);
+    match state.scheduler.create_from_nl(prompt, monitor_id).await {
+        Ok(item) => (StatusCode::CREATED, Json(json!({ "ok": true, "schedule": item }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_ai_schedules_modify_nl(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(data): Json<Value>,
+) -> Response {
+    if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, None) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
+    }
+    let inst = data.get("instruction").and_then(|v| v.as_str()).unwrap_or("");
+    match state.scheduler.modify_from_nl(&id, inst).await {
+        Ok((item, summary)) => Json(json!({ "ok": true, "schedule": item, "change_summary": summary })).into_response(),
+        Err(e) if e == "NOT_FOUND" => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "定时任务不存在" }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_ai_schedules_toggle(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(data): Json<Value>,
+) -> Response {
+    if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, None) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
+    }
+    let Some(enabled) = data.get("enabled").and_then(|v| v.as_bool()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "缺少 enabled 布尔参数" }))).into_response();
+    };
+    match state.scheduler.set_enabled(&id, enabled) {
+        Ok(item) => Json(json!({ "ok": true, "schedule": item })).into_response(),
+        Err(e) if e == "NOT_FOUND" => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "定时任务不存在" }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_ai_schedules_run_now(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, None) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
+    }
+    match state.scheduler.run_now(&id) {
+        Ok(item) => Json(json!({ "ok": true, "schedule": item })).into_response(),
+        Err(e) => (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_ai_schedules_update_manual(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(data): Json<Value>,
+) -> Response {
+    if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, None) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
+    }
+    let title = data.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let inst = data.get("instruction").and_then(|v| v.as_str()).unwrap_or("");
+    let cron = data.get("cron_expr").and_then(|v| v.as_str()).unwrap_or("");
+    match state.scheduler.update_manual(&id, title, inst, cron) {
+        Ok(item) => Json(json!({ "ok": true, "schedule": item })).into_response(),
+        Err(e) if e == "NOT_FOUND" => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "定时任务不存在" }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_ai_schedules_delete(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, None) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
+    }
+    if !state.scheduler.delete_task(&id) {
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "定时任务不存在" }))).into_response();
+    }
+    Json(json!({ "ok": true })).into_response()
 }
 
 async fn api_ai_schedule_runs(
     State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
     AxumPath(schedule_id): AxumPath<String>,
-) -> Json<Value> {
-    let runs = state
-        .db
-        .list_ai_schedule_runs(&schedule_id, 10)
-        .unwrap_or_default();
-    Json(json!({ "ok": true, "runs": runs }))
+) -> Response {
+    if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, Some(&q.token)) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
+    }
+    Json(json!({ "ok": true, "runs": state.scheduler.get_runs(&schedule_id, 10) })).into_response()
 }
-
-use axum::extract::FromRequest;

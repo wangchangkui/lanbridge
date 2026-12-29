@@ -334,3 +334,124 @@ async fn direct_resumable_upload_range_download_and_batch_zip() {
         .unwrap();
     assert_eq!(del.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn phase2_remote_auth_tls_and_phase4_ai_cron() {
+    use lanbridge_core::ai_agent::extract_json_object;
+    use lanbridge_core::cron_util::{describe_cron_zh, next_run_after, validate_cron};
+    use lanbridge_core::tls::ensure_tls_certificates;
+
+    let (dir, app) = setup_app();
+
+    // 1. TLS self-signed Local Root CA + SAN leaf cert generation
+    let bundle = ensure_tls_certificates(
+        dir.path(),
+        &["192.168.1.50".to_string()],
+        &["host.local".to_string()],
+    )
+    .unwrap();
+    assert!(bundle.cert_path.is_file());
+    assert!(bundle.key_path.is_file());
+    assert!(bundle.ca_cert_path.is_file());
+
+    // 2. Remote PIN auth + rate limit + HMAC token validation
+    let state = create_state(dir.path().to_path_buf(), 8787, false, None).unwrap();
+    state.db.set_remote_pin("2468");
+    let app2 = build_router(state);
+
+    let bad = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/remote/auth")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "pin": "0000" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+
+    let ok_auth = body_json(
+        app2.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/remote/auth")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "pin": "2468" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(ok_auth["ok"], true);
+    let token = ok_auth["token"].as_str().unwrap();
+
+    let st = body_json(
+        app2.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/remote/status?token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st["authorized"], true);
+    assert_eq!(st["pin_required"], true);
+    assert!(st["monitors"].is_array());
+
+    // 3. AI config key masking & roundtrip
+    let cfg_post = body_json(
+        app2.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/ai/config")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "active_profile_id": "p1",
+                            "profiles": [{
+                                "id": "p1",
+                                "name": "Test OpenAI",
+                                "protocol": "openai_chat",
+                                "base_url": "http://127.0.0.1:8090/v1",
+                                "model": "qwen-vl",
+                                "api_key": "sk-secret12345678"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(cfg_post["ok"], true);
+    assert_eq!(cfg_post["config"]["profiles"][0]["has_key"], true);
+    let masked = cfg_post["config"]["profiles"][0]["api_key_masked"]
+        .as_str()
+        .unwrap();
+    assert!(masked.contains("••••"));
+    assert!(!masked.contains("secret1234"));
+
+    // 4. Cron validation + Chinese description + next run + JSON extraction with <think>
+    let c = validate_cron("*/30 * * * *").unwrap();
+    assert_eq!(c, "*/30 * * * *");
+    assert_eq!(describe_cron_zh("*/30 * * * *"), "每 30 分钟");
+    assert_eq!(describe_cron_zh("0 9 * * 1-5"), "工作日 09:00");
+    assert!(next_run_after("0 * * * *", 1_700_000_000.0).unwrap() > 1_700_000_000.0);
+    let parsed = extract_json_object("<think>hmm</think>\n```json\n{\"action\":\"done\",\"done_summary\":\"ok\"}\n```").unwrap();
+    assert_eq!(parsed["action"], "done");
+    assert_eq!(parsed["done_summary"], "ok");
+
+    // Suppress unused variable warning for `app`
+    let _ = app;
+}
