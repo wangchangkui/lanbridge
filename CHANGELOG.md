@@ -2,6 +2,12 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v1.12.12] - 2026-12-29
+
+### 新增 macOS 原生窗口吸附截图与悬停显示优化
+- **接入 Quartz 窗口枚举**：此前 `enumerate_snappable_windows()` 仅实现了 Windows 分支，macOS 上一直只有全屏兜底。现改为通过 `CGWindowListCopyWindowInfo` 按 Z-order 枚举真实应用窗口，自动过滤自身进程、系统覆盖层（Dock/控制中心/菜单栏/WindowManager/Spotlight 等）、透明/离屏窗口、无标题全屏 Finder 桌面层、细条与重复矩形。
+- **悬停高亮与角标防遮挡**：鼠标在同一窗口内移动跳过重复重绘，停在空白桌面时保持暗色蒙版不闪白；在 `_bright_cv` 上绘制 `2px` 内描边保证贴边/最大化窗口四边可见；`y1 < 34` 时角标画在 `_bright_cv` 内防止被子控件遮挡；角标展示真实 Retina 输出像素尺寸并按中文宽度估算底框。
+
 ## [v1.12.11] - 2026-12-29
 
 ### 修复 macOS Retina 截图发糊问题（保留原生全分辨率）

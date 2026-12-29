@@ -14,7 +14,7 @@
 
 只在被连接的电脑上安装 LanBridge。**传文件、同步剪贴板和手动远控都不需要配置 AI。**
 
-> **[v1.12.11](https://github.com/wangchangkui/lanbridge/releases/tag/v1.12.11) 修复 macOS Retina 截图发糊问题，截图、标注、OCR 与滚动长截图均保留原生全分辨率**。升级后请重启电脑端。
+> **[v1.12.12](https://github.com/wangchangkui/lanbridge/releases/tag/v1.12.12) 新增 macOS 原生窗口吸附截图，优化悬停内描边、防遮挡角标与 Retina 像素尺寸显示**。升级后请重启电脑端。
 
 [安装与连接](#安装与连接) · [手机 AI 操控](#手机-ai-操控) · [常用功能](#常用功能) · [数据与权限](#数据与权限) · [常见问题](#常见问题) · [开发与部署](#开发与部署)
 
@@ -190,7 +190,7 @@ python launcher.py
 
 - 无界面启动使用 `python launcher.py --cli --port 8787`。
 - 运行测试使用 `python -m unittest discover -s tests -v`。网页集成测试使用独立的本地浏览器实例。
-- 构建当前平台安装包，先运行 `python -m pip install -r requirements-build.txt`，再执行 `python scripts/build_release.py --version v1.12.11`。Windows 和 macOS 原生远控组件还需要对应平台的构建工具链。
+- 构建当前平台安装包，先运行 `python -m pip install -r requirements-build.txt`，再执行 `python scripts/build_release.py --version v1.12.12`。Windows 和 macOS 原生远控组件还需要对应平台的构建工具链。
 - 推送 `v*` 标签会触发 [GitHub Actions](./.github/workflows/release.yml) 的多平台构建、测试和发布流程。产物包括五个安装包和 `SHA256SUMS.txt`。
 
 </details>

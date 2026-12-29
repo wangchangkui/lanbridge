@@ -188,12 +188,127 @@ def macos_hide_app() -> None:
         pass
 
 
+_MAC_IGNORED_OWNERS = frozenset({
+    "Window Server",
+    "Wallpaper",
+    "Dock",
+    "Control Center",
+    "SystemUIServer",
+    "Notification Center",
+    "Spotlight",
+    "TextInputMenuAgent",
+    "TextInputSwitcher",
+    "loginwindow",
+    "CoreServicesUIAgent",
+    "WindowManager",
+    "ScreenSaverEngine",
+    "Universal Control",
+    "OSDUIHelper",
+    "talagent",
+})
+_MAC_IGNORED_TITLES = frozenset({
+    "Fullscreen Backdrop",
+    "Menu Bar",
+    "StatusIndicator",
+    "Item-0",
+    "Notification Center",
+    "Dock",
+})
+
+
+def _filter_macos_window_info(
+    win_list: Any,
+    vx: int,
+    vy: int,
+    vw: int,
+    vh: int,
+    own_pid: int,
+) -> List[Dict[str, Any]]:
+    """Filter Quartz CGWindowListCopyWindowInfo entries (front-to-back) into snappable rects."""
+    results: List[Dict[str, Any]] = []
+    seen_rects = set()
+    if not win_list:
+        return results
+
+    for info in win_list:
+        try:
+            pid = int(info.get("kCGWindowOwnerPID", -1))
+            if pid == own_pid:
+                continue
+            if int(info.get("kCGWindowLayer", -1)) != 0:
+                continue
+            if float(info.get("kCGWindowAlpha", 1.0)) <= 0.01:
+                continue
+            is_onscreen = info.get("kCGWindowIsOnscreen", True)
+            if is_onscreen is not None and not bool(is_onscreen):
+                continue
+
+            owner = str(info.get("kCGWindowOwnerName") or "").strip()
+            if owner in _MAC_IGNORED_OWNERS:
+                continue
+            raw_title = str(info.get("kCGWindowName") or "").strip()
+            if raw_title in _MAC_IGNORED_TITLES:
+                continue
+
+            bounds = info.get("kCGWindowBounds")
+            if not bounds:
+                continue
+            bx = float(bounds.get("X", 0.0))
+            by = float(bounds.get("Y", 0.0))
+            bw = float(bounds.get("Width", 0.0))
+            bh = float(bounds.get("Height", 0.0))
+            if bw < 40 or bh < 40:
+                continue
+
+            cx1 = max(0, min(vw, int(round(bx - vx))))
+            cy1 = max(0, min(vh, int(round(by - vy))))
+            cx2 = max(0, min(vw, int(round(bx + bw - vx))))
+            cy2 = max(0, min(vh, int(round(by + bh - vy))))
+            cw, ch = cx2 - cx1, cy2 - cy1
+            if cw < 40 or ch < 40:
+                continue
+
+            # Guard against Finder exposing a full-screen untitled desktop surface at layer 0
+            if owner == "Finder" and not raw_title and cw >= vw - 4 and ch >= vh - 4:
+                continue
+
+            rect = (cx1, cy1, cx2, cy2)
+            if rect in seen_rects:
+                continue
+            seen_rects.add(rect)
+
+            if owner and raw_title and raw_title != owner:
+                title = f"{owner} · {raw_title}"
+            else:
+                title = raw_title or owner or "窗口"
+            results.append({"rect": rect, "title": title})
+        except Exception:
+            continue
+    return results
+
+
+def _enumerate_macos_windows(vx: int, vy: int, vw: int, vh: int) -> List[Dict[str, Any]]:
+    try:
+        import Quartz  # type: ignore
+
+        opts = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
+        win_list = Quartz.CGWindowListCopyWindowInfo(opts, Quartz.kCGNullWindowID)
+        results = _filter_macos_window_info(win_list, vx, vy, vw, vh, os.getpid())
+    except Exception:
+        results = []
+    results.append({"rect": (0, 0, vw, vh), "title": "全屏"})
+    return results
+
+
 def enumerate_snappable_windows(vx: int, vy: int, vw: int, vh: int) -> List[Dict[str, Any]]:
     """
-    Enumerate visible Windows desktop windows in Z-order (front-to-back) using
-    DWM extended frame bounds so invisible Windows 10/11 drop-shadow borders are excluded.
+    Enumerate visible desktop windows in Z-order (front-to-back):
+      - Windows: Win32 EnumWindows + DWM extended frame bounds (excludes drop-shadow borders).
+      - macOS:   Quartz CGWindowListCopyWindowInfo (layer 0, onscreen, ignores system overlays).
     Coordinates returned are converted to overlay canvas space (0..vw, 0..vh).
     """
+    if sys.platform == "darwin":
+        return _enumerate_macos_windows(vx, vy, vw, vh)
     if sys.platform != "win32" or win32gui is None or dwmapi is None:
         return [{"rect": (0, 0, vw, vh), "title": "全屏"}]
 
@@ -1200,7 +1315,11 @@ class ScreenshotOverlay:
 
     def _draw_idle_hint(self):
         self.canvas.delete("sel_hint")
-        txt = "按住拖拽框选截图区域  ·  Esc 取消"
+        txt = (
+            "移到窗口自动吸附  ·  按住拖拽框选  ·  Esc 取消"
+            if getattr(self, "_has_window_snap", False)
+            else "按住拖拽框选截图区域  ·  Esc 取消"
+        )
         cx = self.vw // 2
         cy = 34
         tid = self.canvas.create_text(
@@ -1254,7 +1373,7 @@ class ScreenshotOverlay:
                 pass
 
     def _update_hover_snap(self, cx: int, cy: int):
-        # On platforms without per-window snap (macOS/Linux), keep the whole screen crisply dimmed
+        # On platforms without per-window snap (or Linux), keep the whole screen crisply dimmed
         # instead of highlighting the entire monitor bright white!
         if not self._has_window_snap:
             self.sel = None
@@ -1264,6 +1383,18 @@ class ScreenshotOverlay:
             self._draw_idle_hint()
             return
         rect, title = self._find_snap_window(cx, cy)
+        # On macOS, hovering over empty desktop stays dimmed instead of flashing the entire screen bright white.
+        if sys.platform == "darwin" and title == "全屏":
+            if self.sel is not None or self.hover_win_title:
+                self.sel = None
+                self.hover_win_title = ""
+                self._hide_bright_viewport()
+                self.canvas.delete("sel_chrome")
+                self.canvas.delete("magnifier")
+                self._draw_idle_hint()
+            return
+        if rect == self.sel and title == self.hover_win_title:
+            return
         self.sel = rect
         self.hover_win_title = title
         self._schedule_drag_render(is_hover=True, cursor_pt=(cx, cy))
@@ -1306,6 +1437,7 @@ class ScreenshotOverlay:
         bcv = getattr(self, "_bright_cv", None)
         if bcv is not None:
             try:
+                bcv.delete("bright_chrome")
                 bcv.place_forget()
             except Exception:
                 pass
@@ -1352,6 +1484,12 @@ class ScreenshotOverlay:
         border_color = "#3B82F6" if is_hover else "#2563EB"
         border_w = 3 if is_hover else 2
         if use_fast_viewport:
+            # Draw inner crisp border on _bright_cv so edge-touching/maximized windows show all 4 sides cleanly.
+            self._bright_cv.delete("bright_chrome")
+            self._bright_cv.create_rectangle(
+                1, 1, max(2, w - 2), max(2, h - 2),
+                outline=border_color, width=2, tags="bright_chrome",
+            )
             self.canvas.create_rectangle(
                 x1 - 1, y1 - 1, x2 + 1, y2 + 1, outline=border_color, width=border_w, tags="sel_chrome"
             )
@@ -1360,35 +1498,50 @@ class ScreenshotOverlay:
                 x1, y1, x2, y2, outline=border_color, width=border_w, tags="sel_chrome"
             )
 
-        # Dimension & Window Title Badge
-        label_txt = f"{w} × {h}"
+        # Dimension & Window Title Badge (show true output pixels on Retina displays)
+        sx = float(getattr(self, "_scale_x", 1.0))
+        sy = float(getattr(self, "_scale_y", 1.0))
+        disp_w = int(round(w * sx))
+        disp_h = int(round(h * sy))
+        label_txt = f"{disp_w} × {disp_h}"
         if is_hover and self.hover_win_title:
             short_t = self.hover_win_title[:24]
-            label_txt = f"{short_t}  ·  {w} × {h}"
+            label_txt = f"{short_t}  ·  {disp_w} × {disp_h}"
         elif self.phase == "ready" and not self.annotations and self.current_tool is None:
-            label_txt = f"{w} × {h}  (双击或按 Enter 完成，选下方工具标注)"
+            label_txt = f"{disp_w} × {disp_h}  (双击或按 Enter 完成，选下方工具标注)"
 
         by = y1 - 28 if y1 >= 34 else y1 + 8
         bx = max(6, x1)
+        badge_font = (self._ui_font, 10 if sys.platform == "darwin" else 9, "bold")
         if use_fast_viewport:
-            # Skip synchronous Cocoa bbox() layout measurement during active drag for maximum FPS.
-            est_w = max(72, len(label_txt) * 8 + 16)
-            self.canvas.create_rectangle(
-                bx, by, bx + est_w, by + 22,
-                fill="#0F172A", outline="#334155", tags="sel_chrome"
-            )
-            self.canvas.create_text(
-                bx + 8, by + 11, text=label_txt, fill="#F8FAFC",
-                font=(self._ui_font, 10 if sys.platform == "darwin" else 9, "bold"),
-                anchor="w", tags="sel_chrome",
-            )
+            # Estimate CJK-aware width so Chinese window titles never overflow the badge box.
+            est_w = max(72, sum(14 if ord(ch) > 127 else 8 for ch in label_txt) + 20)
+            if y1 < 34:
+                # Inside _bright_cv so the child widget never occludes the badge on maximized windows!
+                self._bright_cv.create_rectangle(
+                    8, 8, 8 + est_w, 30,
+                    fill="#0F172A", outline="#334155", tags="bright_chrome",
+                )
+                self._bright_cv.create_text(
+                    16, 19, text=label_txt, fill="#F8FAFC",
+                    font=badge_font, anchor="w", tags="bright_chrome",
+                )
+            else:
+                self.canvas.create_rectangle(
+                    bx, by, bx + est_w, by + 22,
+                    fill="#0F172A", outline="#334155", tags="sel_chrome",
+                )
+                self.canvas.create_text(
+                    bx + 8, by + 11, text=label_txt, fill="#F8FAFC",
+                    font=badge_font, anchor="w", tags="sel_chrome",
+                )
         else:
             tid = self.canvas.create_text(
                 bx + 10,
                 by + 11,
                 text=label_txt,
                 fill="#F8FAFC",
-                font=(self._ui_font, 10 if sys.platform == "darwin" else 9, "bold"),
+                font=badge_font,
                 anchor="w",
                 tags="sel_chrome",
             )
@@ -1420,9 +1573,9 @@ class ScreenshotOverlay:
                     tags="sel_chrome",
                 )
 
-        # Magnifier loupe while selecting (skip on macOS fast viewport move/resize)
+        # Magnifier loupe while selecting (skip on macOS fast viewport where _bright_cv sits on top anyway)
         if cursor_pt and self.phase in ("hover", "selecting") and not (
-            sys.platform == "darwin" and self.phase == "selecting"
+            sys.platform == "darwin" and (self.phase == "selecting" or use_fast_viewport)
         ):
             self._draw_magnifier(cursor_pt[0], cursor_pt[1])
 
