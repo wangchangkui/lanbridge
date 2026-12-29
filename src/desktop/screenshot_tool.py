@@ -19,7 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageGrab, ImageTk
 
-from long_screenshot import LongScreenshotSession, grab_screen, prewarm_screen_capture  # noqa: F401
+from long_screenshot import LongScreenshotSession, fast_downscale, grab_screen, prewarm_screen_capture  # noqa: F401
 from ocr_tool import OcrResultDialog
 
 if sys.platform == "win32":
@@ -670,12 +670,23 @@ class ScreenshotOverlay:
         self.snap_windows = enumerate_snappable_windows(self.vx, self.vy, self.vw, self.vh)
         self._has_window_snap = any(w.get("title") != "全屏" for w in self.snap_windows)
         if sys.platform == "darwin":
-            # In-process Quartz frame-buffer read + integer Retina reduce (no screencapture subprocess / PNG).
-            self.raw_screen = grab_screen(target_size=(self.vw, self.vh))
+            # Keep full native Retina pixels (e.g. 3024x1964) for crisp final/saved/OCR output;
+            # only downscale a separate display copy for the logical-point Tk overlay!
+            self.hires_screen = grab_screen(target_size=None)
+            self._scale_x = self.hires_screen.width / max(1, self.vw)
+            self._scale_y = self.hires_screen.height / max(1, self.vh)
+            self.raw_screen = (
+                fast_downscale(self.hires_screen, (self.vw, self.vh))
+                if self.hires_screen.size != (self.vw, self.vh)
+                else self.hires_screen
+            )
         else:
             self.raw_screen = ImageGrab.grab(all_screens=True).convert("RGB")
             if self.raw_screen.size != (self.vw, self.vh):
                 self.raw_screen = self.raw_screen.resize((self.vw, self.vh), Image.Resampling.BILINEAR)
+            self.hires_screen = self.raw_screen
+            self._scale_x = 1.0
+            self._scale_y = 1.0
         self.dark_screen = self.raw_screen.point(_DIM_LUT)
         self._drag_render_after_id: Optional[str] = None
         self._pending_drag_args: Optional[Tuple[bool, Optional[Tuple[int, int]]]] = None
@@ -1331,7 +1342,10 @@ class ScreenshotOverlay:
             self._hide_bright_viewport()
             if self._composited_crop is None:
                 self._rebake_annotations()
-            self._crop_photo = ImageTk.PhotoImage(self._composited_crop)
+            disp = self._composited_crop
+            if disp.size != (w, h):
+                disp = fast_downscale(disp.convert("RGB"), (w, h))
+            self._crop_photo = ImageTk.PhotoImage(disp)
             self.canvas.coords(self._crop_img_item, x1, y1)
             self.canvas.itemconfigure(self._crop_img_item, image=self._crop_photo)
 
@@ -1445,6 +1459,19 @@ class ScreenshotOverlay:
             text=hex_str, fill="#E2E8F0", font=(self._mono_font, 8, "bold"), tags="magnifier"
         )
 
+    def _crop_hires(self, x1: int, y1: int, x2: int, y2: int) -> Image.Image:
+        """Crop the full native-resolution screen buffer (2x Retina on macOS) for crisp exports."""
+        src = getattr(self, "hires_screen", self.raw_screen)
+        sx = float(getattr(self, "_scale_x", 1.0))
+        sy = float(getattr(self, "_scale_y", 1.0))
+        if abs(sx - 1.0) < 0.01 and abs(sy - 1.0) < 0.01:
+            return src.crop((x1, y1, x2, y2))
+        hx1 = max(0, min(src.width - 1, int(round(x1 * sx))))
+        hy1 = max(0, min(src.height - 1, int(round(y1 * sy))))
+        hx2 = max(hx1 + 1, min(src.width, int(round(x2 * sx))))
+        hy2 = max(hy1 + 1, min(src.height, int(round(y2 * sy))))
+        return src.crop((hx1, hy1, hx2, hy2))
+
     def _lock_selection(self):
         self._cancel_pending_render()
         self._hide_bright_viewport()
@@ -1454,7 +1481,7 @@ class ScreenshotOverlay:
         if (x2 - x1) < 6 or (y2 - y1) < 6:
             return
         self.phase = "ready"
-        self._base_crop = self.raw_screen.crop((x1, y1, x2, y2)).convert("RGBA")
+        self._base_crop = self._crop_hires(x1, y1, x2, y2).convert("RGBA")
         self._composited_crop = self._base_crop.copy()
         self._render_selection_box(is_hover=False)
         self._position_toolbars()
@@ -1833,7 +1860,7 @@ class ScreenshotOverlay:
             self.win.focus_force()
 
     def _rebake_annotations(self):
-        """Composite all annotations onto _base_crop with 2x supersampling for crisp anti-aliased edges."""
+        """Composite all annotations onto _base_crop at full native (Retina) resolution."""
         if self._base_crop is None:
             return
         img = self._base_crop.copy()
@@ -1842,7 +1869,13 @@ class ScreenshotOverlay:
             self._composited_crop = img
             return
 
+        dpi_x = float(getattr(self, "_scale_x", 1.0))
+        dpi_y = float(getattr(self, "_scale_y", 1.0))
+        dpi = (dpi_x + dpi_y) * 0.5
         ss = 2 if (w * h) <= (2600 * 1600) else 1
+        sx = ss * dpi_x
+        sy = ss * dpi_y
+        ms = ss * dpi
         overlay: Optional[Image.Image] = None
         draw: Optional[ImageDraw.ImageDraw] = None
 
@@ -1860,8 +1893,8 @@ class ScreenshotOverlay:
             # Mosaic pixelates the underlying image directly along the brush mask
             if t == "mosaic":
                 flush_vector_overlay()
-                block = max(8, ann["size"] * 3)
-                brush_r = max(10, ann["size"] * 3)
+                block = max(8, int(round(ann["size"] * 3 * dpi)))
+                brush_r = max(10, int(round(ann["size"] * 3 * dpi)))
                 small_w = max(1, w // block)
                 small_h = max(1, h // block)
                 pixelated = img.resize((small_w, small_h), Image.Resampling.BILINEAR).resize(
@@ -1869,7 +1902,7 @@ class ScreenshotOverlay:
                 )
                 mask = Image.new("L", (w, h), 0)
                 mdraw = ImageDraw.Draw(mask)
-                pts = ann["points"]
+                pts = [(p[0] * dpi_x, p[1] * dpi_y) for p in ann["points"]]
                 if len(pts) >= 2:
                     mdraw.line(pts, fill=255, width=brush_r * 2, joint="curve")
                 for px, py in pts:
@@ -1883,14 +1916,14 @@ class ScreenshotOverlay:
                 overlay = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
                 draw = ImageDraw.Draw(overlay)
 
-            sw = max(1, ann["size"] * ss)
+            sw = max(1, int(round(ann["size"] * ms)))
             solid_rgba = hex_to_rgba(ann["color"], 255)
 
             if t in ("rect", "ellipse"):
-                x1 = min(ann["p1"][0], ann["p2"][0]) * ss
-                y1 = min(ann["p1"][1], ann["p2"][1]) * ss
-                x2 = max(ann["p1"][0], ann["p2"][0]) * ss
-                y2 = max(ann["p1"][1], ann["p2"][1]) * ss
+                x1 = min(ann["p1"][0], ann["p2"][0]) * sx
+                y1 = min(ann["p1"][1], ann["p2"][1]) * sy
+                x2 = max(ann["p1"][0], ann["p2"][0]) * sx
+                y2 = max(ann["p1"][1], ann["p2"][1]) * sy
                 if x2 - x1 < 2 or y2 - y1 < 2:
                     continue
                 fm = ann.get("fill_mode", "none")
@@ -1905,7 +1938,7 @@ class ScreenshotOverlay:
                     draw.ellipse([x1, y1, x2, y2], fill=fill_rgba, outline=solid_rgba, width=sw)
 
             elif t == "pencil":
-                pts = [(p[0] * ss, p[1] * ss) for p in ann["points"]]
+                pts = [(p[0] * sx, p[1] * sy) for p in ann["points"]]
                 if len(pts) >= 2:
                     draw.line(pts, fill=solid_rgba, width=sw, joint="curve")
                     r = sw // 2
@@ -1914,13 +1947,13 @@ class ScreenshotOverlay:
                             draw.ellipse([px - r, py - r, px + r, py + r], fill=solid_rgba)
 
             elif t == "arrow":
-                x1, y1 = ann["p1"][0] * ss, ann["p1"][1] * ss
-                x2, y2 = ann["p2"][0] * ss, ann["p2"][1] * ss
+                x1, y1 = ann["p1"][0] * sx, ann["p1"][1] * sy
+                x2, y2 = ann["p2"][0] * sx, ann["p2"][1] * sy
                 dx, dy = x2 - x1, y2 - y1
                 dist = math.hypot(dx, dy)
                 if dist >= 2:
                     angle = math.atan2(dy, dx)
-                    head_len = min(dist * 0.75, max(16 * ss, sw * 4.5))
+                    head_len = min(dist * 0.75, max(16 * ms, sw * 4.5))
                     head_half_w = head_len * 0.46
                     shaft_end_x = x2 - head_len * 0.68 * math.cos(angle)
                     shaft_end_y = y2 - head_len * 0.68 * math.sin(angle)
@@ -1942,9 +1975,9 @@ class ScreenshotOverlay:
                     )
 
             elif t == "step":
-                cx, cy = ann["pt"][0] * ss, ann["pt"][1] * ss
-                radius = max(13, 10 + ann["size"] * 1.6) * ss
-                ring = max(2, int(2 * ss))
+                cx, cy = ann["pt"][0] * sx, ann["pt"][1] * sy
+                radius = max(13, 10 + ann["size"] * 1.6) * ms
+                ring = max(2, int(round(2 * ms)))
                 draw.ellipse(
                     [cx - radius - ring, cy - radius - ring, cx + radius + ring, cy + radius + ring],
                     fill=(255, 255, 255, 235),
@@ -1970,11 +2003,11 @@ class ScreenshotOverlay:
                 )
 
             elif t == "text":
-                tx, ty = ann["pt"][0] * ss, ann["pt"][1] * ss
-                font_px = max(14, 12 + ann["size"] * 2) * ss
+                tx, ty = ann["pt"][0] * sx, ann["pt"][1] * sy
+                font_px = max(14, int(round((12 + ann["size"] * 2) * ms)))
                 font = _load_cjk_font(font_px)
                 halo = (15, 23, 42, 180) if ann["color"].upper() == "#FFFFFF" else (255, 255, 255, 190)
-                offset = max(1, ss)
+                offset = max(1, int(round(ms)))
                 for ox, oy in [(-offset, 0), (offset, 0), (0, -offset), (0, offset)]:
                     draw.text((tx + ox, ty + oy), ann["text"], font=font, fill=halo)
                 draw.text((tx, ty), ann["text"], font=font, fill=solid_rgba)
@@ -2005,7 +2038,7 @@ class ScreenshotOverlay:
         if self._composited_crop is not None:
             return self._composited_crop.convert("RGB")
         x1, y1, x2, y2 = self.sel
-        return self.raw_screen.crop((x1, y1, x2, y2)).convert("RGB")
+        return self._crop_hires(x1, y1, x2, y2).convert("RGB")
 
     def start_long_screenshot(self):
         """Transition from static region selection into interactive scrolling long-screenshot capture."""
@@ -2016,7 +2049,7 @@ class ScreenshotOverlay:
         if (cx2 - cx1) < 32 or (cy2 - cy1) < 40:
             return
 
-        initial_frame = self.raw_screen.crop((cx1, cy1, cx2, cy2)).convert("RGB")
+        initial_frame = self._crop_hires(cx1, cy1, cx2, cy2).convert("RGB")
         screen_bbox = (cx1 + self.vx, cy1 + self.vy, cx2 + self.vx, cy2 + self.vy)
         virtual_rect = (self.vx, self.vy, self.vw, self.vh)
 

@@ -874,8 +874,8 @@ class LongScreenshotSession:
 
         try:
             if sys.platform == "darwin":
-                bx1, by1, bx2, by2 = self.screen_bbox
-                frame = grab_screen(bbox=self.screen_bbox, target_size=(bx2 - bx1, by2 - by1))
+                # Keep full native Retina pixels to match initial_frame from ScreenshotOverlay._crop_hires().
+                frame = grab_screen(bbox=self.screen_bbox, target_size=None)
             else:
                 frame = ImageGrab.grab(bbox=self.screen_bbox, all_screens=True)
             added_dy = self.stitcher.push_frame(frame)

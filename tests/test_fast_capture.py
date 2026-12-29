@@ -113,6 +113,75 @@ class FastCaptureTests(unittest.TestCase):
             sess._cleanup()
             self.assertTrue(all(w.destroyed for w in created))
 
+    def test_macos_long_screenshot_tick_keeps_full_retina_resolution(self):
+        calls = []
+
+        def fake_grab(bbox=None, target_size=None):
+            calls.append((bbox, target_size))
+            return Image.new("RGB", (200, 100), (12, 34, 56))
+
+        sess = object.__new__(long_screenshot.LongScreenshotSession)
+        sess._closed = False
+        sess._poll_escape_key = lambda: False
+        sess.screen_bbox = (10, 20, 110, 70)
+        sess.stitcher = types.SimpleNamespace(push_frame=lambda _f: 0, size=(200, 100))
+        sess._hud_win = types.SimpleNamespace(winfo_exists=lambda: False)
+        sess.parent = types.SimpleNamespace(after=lambda *_a: "after-1")
+        sess._after_id = None
+
+        with patch.object(sys, "platform", "darwin"), patch.object(long_screenshot, "grab_screen", fake_grab):
+            sess._tick_loop()
+
+        self.assertEqual(calls, [((10, 20, 110, 70), None)])
+
+    def test_screenshot_overlay_preserves_full_retina_crop_and_annotations(self):
+        import screenshot_tool
+
+        raw = Image.new("RGB", (200, 100), (10, 10, 10))
+        hires = Image.new("RGB", (400, 200), (20, 30, 40))
+        # Paint a distinct single-pixel marker inside the Retina region corresponding to logical (10,20)-(110,70)
+        hires.putpixel((24, 44), (250, 120, 10))
+
+        ov = object.__new__(screenshot_tool.ScreenshotOverlay)
+        ov.raw_screen = raw
+        ov.hires_screen = hires
+        ov._scale_x = 2.0
+        ov._scale_y = 2.0
+        ov.sel = (10, 20, 110, 70)
+        ov._composited_crop = None
+        ov._commit_pending_text = lambda: None
+
+        # Without annotations: _crop_hires and _get_final_image return native 2x Retina size (200x100)
+        crop = ov._crop_hires(10, 20, 110, 70)
+        self.assertEqual(crop.size, (200, 100))
+        self.assertEqual(crop.getpixel((4, 4)), (250, 120, 10))
+
+        final_plain = ov._get_final_image()
+        self.assertEqual(final_plain.size, (200, 100))
+        self.assertEqual(final_plain.getpixel((4, 4)), (250, 120, 10))
+
+        # With Retina annotations (rect, arrow, mosaic, step, text): keeps 200x100 & draws at 2x coords
+        ov._base_crop = crop.convert("RGBA")
+        ov.annotations = [
+            {"type": "rect", "p1": (10, 10), "p2": (60, 40), "color": "#EF4444", "size": 2, "fill_mode": "none"},
+            {"type": "arrow", "p1": (70, 10), "p2": (95, 35), "color": "#22C55E", "size": 2},
+            {"type": "mosaic", "points": [(5, 40), (30, 45)], "size": 2},
+            {"type": "step", "pt": (80, 35), "num": 1, "color": "#2563EB", "size": 2},
+            {"type": "text", "pt": (15, 25), "text": "Hi", "color": "#FFFFFF", "size": 2},
+        ]
+        ov._rebake_annotations()
+        self.assertEqual(ov._composited_crop.size, (200, 100))
+        # Rect top edge in 2x coordinates sits around y=20, x=20..120 (NOT logical y=10, x=10..60)
+        top_edge_px = ov._composited_crop.getpixel((70, 21))
+        self.assertGreater(top_edge_px[0], 180)
+        self.assertLess(top_edge_px[1], 100)
+        unpainted_logical_px = ov._composited_crop.getpixel((35, 10))
+        self.assertEqual(unpainted_logical_px[:3], (20, 30, 40))
+
+        final_ann = ov._get_final_image()
+        self.assertEqual(final_ann.size, (200, 100))
+        self.assertEqual(final_ann.mode, "RGB")
+
 
 if __name__ == "__main__":
     unittest.main()
