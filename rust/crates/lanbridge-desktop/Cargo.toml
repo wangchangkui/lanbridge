@@ -19,5 +19,9 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 rand.workspace = true
+fs2.workspace = true
 lanbridge-core = { path = "../lanbridge-core" }
 lanbridge-shot = { path = "../lanbridge-shot" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging"] }

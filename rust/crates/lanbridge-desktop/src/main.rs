@@ -95,6 +95,8 @@ async fn get_dashboard(state: State<'_, DesktopState>) -> Result<Value, String> 
     let hotkey_error = state.hotkey_error.lock().unwrap().clone();
     Ok(json!({
         "version": APP_VERSION,
+        "platform": lanbridge_core::config::host_platform_id(),
+        "is_elevated": lanbridge_core::config::is_process_elevated(),
         "port": port,
         "https_port": handle.https_port,
         "primary_url": primary_url,
@@ -276,8 +278,51 @@ fn show_main(app: &AppHandle) {
     }
 }
 
+fn notify_already_running() {
+    let msg = "LanBridge 已在运行中，请先从系统托盘退出旧实例后再启动。";
+    #[cfg(windows)]
+    unsafe {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, MB_ICONINFORMATION, MB_OK,
+        };
+        let title: Vec<u16> = OsStr::new("LanBridge").encode_wide().chain(Some(0)).collect();
+        let body: Vec<u16> = OsStr::new(msg).encode_wide().chain(Some(0)).collect();
+        MessageBoxW(
+            std::ptr::null_mut(),
+            body.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("{msg}");
+    }
+}
+
 fn main() {
+    use fs2::FileExt;
     let data_dir = resolve_data_dir();
+    let _ = std::fs::create_dir_all(&data_dir);
+    let lock_path = data_dir.join("lanbridge.lock");
+    let _instance_lock = match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    {
+        Ok(file) => {
+            if file.try_lock_exclusive().is_err() {
+                notify_already_running();
+                return;
+            }
+            Some(file)
+        }
+        Err(_) => None,
+    };
     let preferred_port = std::env::var("LANBRIDGE_PORT")
         .ok()
         .and_then(|s| s.parse::<u16>().ok())
@@ -344,7 +389,12 @@ fn main() {
 
             let open_i = MenuItem::with_id(app, "open", "打开主面板", true, None::<&str>)?;
             let web_i = MenuItem::with_id(app, "web", "在浏览器打开", true, None::<&str>)?;
-            let shot_i = MenuItem::with_id(app, "shot", "框选截图 (Ctrl+1)", true, None::<&str>)?;
+            let shot_label = if cfg!(target_os = "macos") {
+                "框选截图 (Control+1)"
+            } else {
+                "框选截图 (Ctrl+1)"
+            };
+            let shot_i = MenuItem::with_id(app, "shot", shot_label, true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "退出 LanBridge", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open_i, &web_i, &shot_i, &quit_i])?;
 

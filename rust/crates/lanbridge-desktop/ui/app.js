@@ -101,6 +101,20 @@
     $("lanUrl").textContent = data.primary_url;
     $("portPill").textContent = `HTTP ${data.port}`;
     $("railStatus").textContent = `运行中 · ${data.port}`;
+    if (data.platform === "win32") {
+      $("privBadgeWrap").hidden = false;
+      if (data.is_elevated) {
+        $("privBadgeText").textContent = "管理员运行";
+        $("privBadgeText").className = "pill pill-ok";
+        $("privWarnWrap").hidden = true;
+      } else {
+        $("privBadgeText").textContent = "普通权限";
+        $("privBadgeText").className = "pill pill-neutral";
+        $("privWarnWrap").hidden = false;
+      }
+    } else {
+      $("privBadgeWrap").hidden = true;
+    }
     if (data.primary_https_url) {
       $("httpsPill").hidden = false;
       $("httpsPill").textContent = `HTTPS ${data.https_port}`;

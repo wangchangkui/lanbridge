@@ -2,6 +2,20 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v2.1.0] - 2026-12-30
+
+### 恢复 macOS & Linux 全平台发布 + Windows 权限提示与防卡死保护
+- **macOS 原生适配（`arm64` / `x86_64` `.dmg`）**：
+  - 集成 `liblanbridge_sck.dylib`（ScreenCaptureKit + VideoToolbox H.264 硬件编码）进程内 WebRTC 引擎（`mac-webrtc-videotoolbox-h264`），并内置 `screencapture` WS JPEG 兜底与 CoreGraphics `CGEvent*` 鼠标/键盘/Unicode/滚轮/快捷键注入。
+  - 上报真实「屏幕录制 / 辅助功能」授权状态；接入 `screencapture -i` 交互式截图与原生 `.app` + `.dmg` 打包（含 `Control+1` 托盘文案与自适应图标）。
+- **Linux 适配（`x86_64` / `arm64` `.tar.gz`）**：
+  - 支持 `xrandr` 多屏枚举、`xdotool` 键鼠/文本/快捷键注入、`import` / `scrot` / `grim` WS JPEG 远控推流（`linux-ws-jpeg`）与 `gnome-screenshot` / `scrot` / `xfce4-screenshooter` / `grim+slurp` 交互式截图。
+- **Windows 权限状态徽标、UIPI 光标校验与单实例锁**：
+  - 桌面端顶栏新增运行权限标注（`管理员运行` / `普通权限` + 黄色 `!` 悬浮提示），非管理员模式下明确提醒 UIPI 可能导致高权限窗口点击失效。
+  - AI 操控点击后校验真实系统光标位移（偏差 > 25px 立即报错并提示管理员权限）；新增画面无变化 5 轮 / 连续点击被拦截 3 次自动中止熔断器，且 `key`/`mouse_move` 不再误清零拦截计数，避免浪费 Token。
+  - 桌面端新增 `lanbridge.lock` 排他单实例锁，防止重复启动造成端口漂移（`8787` / `8789`）与权限状态不一致。
+- **全平台 CI 发布与 R2 镜像**：恢复 Windows / macOS（`arm64` + `x86_64`）/ Linux（`x86_64` + `arm64`）五端构建、端到端服务端冒烟测试、`SHA256SUMS.txt` 校验与 Cloudflare R2 自动镜像。
+
 ## [v2.0.0] - 2026-12-30
 
 ### 全面切换 Rust v2 架构（Windows 首发正式版）

@@ -51,7 +51,16 @@
     <section class="workspace">
       <!-- Top Context Strip -->
       <header class="ws-header">
-        <h1 class="ws-title" id="pageTitle">概览</h1>
+        <div class="ws-title-group">
+          <h1 class="ws-title" id="pageTitle">概览</h1>
+          <span class="priv-badge-wrap" id="privBadgeWrap" hidden>
+            <span class="pill pill-neutral" id="privBadgeText">普通权限</span>
+            <span class="priv-warn-wrap" id="privWarnWrap" tabindex="0" aria-label="权限提示" hidden>
+              <span class="priv-warn-icon" aria-hidden="true">!</span>
+              <span class="priv-tooltip" role="tooltip">当前未以管理员身份运行，操作任务管理器等提权窗口时可能无法正常工作，AI 也可能出现反复点击无响应。若多次操作无反馈将自动结束任务，建议右键「以管理员身份运行」LanBridge 后重试，避免浪费 Token。</span>
+            </span>
+          </span>
+        </div>
         <div class="ws-header-actions">
           <span class="toast-badge" id="toastBadge" role="status" aria-live="polite" hidden></span>
           <button type="button" class="btn-outline btn-sm" id="btnShowQr">

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release version tag (e.g. v2.0.0)"
+        description: "Release version tag (e.g. v2.1.0)"
         required: true
-        default: "v2.0.0"
+        default: "v2.1.0"
 
 permissions:
   contents: write
@@ -123,8 +123,338 @@ jobs:
             release/LanBridge-*-win64.zip
             release/SHA256SUMS-win64.txt
 
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-26
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+
+      - name: Resolve version tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "ver=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Compile ScreenCaptureKit + VideoToolbox dylib (liblanbridge_sck.dylib)
+        shell: bash
+        run: |
+          set -euo pipefail
+          swiftc -O -swift-version 5 -emit-library \
+            -framework ScreenCaptureKit \
+            -framework VideoToolbox \
+            -framework CoreMedia \
+            -framework CoreVideo \
+            -framework CoreGraphics \
+            -framework ApplicationServices \
+            -framework Foundation \
+            -framework Carbon \
+            native/mac_sck.swift \
+            -o liblanbridge_sck.dylib
+          ls -lh liblanbridge_sck.dylib
+
+      - name: Run Rust workspace tests
+        shell: bash
+        working-directory: rust
+        run: cargo test --workspace
+
+      - name: Build macOS release binaries (Desktop + Server)
+        shell: bash
+        working-directory: rust
+        run: cargo build --release -p lanbridge-desktop -p lanbridge-server
+
+      - name: Assemble LanBridge.app, sign, and create DMG
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.ver }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          APP="dist/LanBridge.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources" release dmg-root
+          cp -f rust/target/release/LanBridge "$APP/Contents/MacOS/LanBridge"
+          cp -f rust/target/release/lanbridge-server "$APP/Contents/MacOS/lanbridge-server"
+          chmod +x "$APP/Contents/MacOS/LanBridge" "$APP/Contents/MacOS/lanbridge-server"
+          cp -f liblanbridge_sck.dylib "$APP/Contents/Frameworks/liblanbridge_sck.dylib"
+
+          # Generate .icns from icon.png
+          ICON_SRC="rust/crates/lanbridge-desktop/icons/icon.png"
+          if [ -f "$ICON_SRC" ]; then
+            ICONSET="LanBridge.iconset"
+            mkdir -p "$ICONSET"
+            for sz in 16 32 128 256 512; do
+              sips -z "$sz" "$sz" "$ICON_SRC" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+              sz2=$((sz * 2))
+              sips -z "$sz2" "$sz2" "$ICON_SRC" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
+            done
+            iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/icon.icns" || cp -f "$ICON_SRC" "$APP/Contents/Resources/icon.png"
+            rm -rf "$ICONSET"
+          fi
+
+          cat > "$APP/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDisplayName</key>
+            <string>LanBridge</string>
+            <key>CFBundleName</key>
+            <string>LanBridge</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.lanbridge.app</string>
+            <key>CFBundleExecutable</key>
+            <string>LanBridge</string>
+            <key>CFBundleIconFile</key>
+            <string>icon</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VER}</string>
+            <key>CFBundleVersion</key>
+            <string>${VER}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>13.0</string>
+            <key>LSUIElement</key>
+            <false/>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>NSScreenCaptureUsageDescription</key>
+            <string>LanBridge 需要屏幕录制权限以实现远程桌面画面共享与截图。</string>
+            <key>NSAccessibilityUsageDescription</key>
+            <string>LanBridge 需要辅助功能权限以接收远程控制与 AI 操控的键鼠输入。</string>
+            <key>NSLocalNetworkUsageDescription</key>
+            <string>LanBridge 需要局域网权限以在设备之间同步剪贴板、传输文件与远程控制。</string>
+            <key>NSMicrophoneUsageDescription</key>
+            <string>LanBridge 语音输入功能需要使用麦克风。</string>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - "$APP"
+          cp -R "$APP" dmg-root/LanBridge.app
+          ln -sfn /Applications dmg-root/Applications
+
+          DMG_NAME="LanBridge-${TAG}-macos-${ARCH}.dmg"
+          hdiutil create -volname "LanBridge" -srcfolder dmg-root -ov -format UDZO "release/${DMG_NAME}"
+          HASH="$(shasum -a 256 "release/${DMG_NAME}" | awk '{print $1}')"
+          printf '%s  %s\n' "$HASH" "$DMG_NAME" > "release/SHA256SUMS-macos-${ARCH}.txt"
+          ls -lh "release/${DMG_NAME}"
+
+      - name: Smoke-test packaged lanbridge-server inside LanBridge.app
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          TMP_DATA="$(mktemp -d "${RUNNER_TEMP}/lanbridge-smoke-XXXXXX")"
+          SRV="dist/LanBridge.app/Contents/MacOS/lanbridge-server"
+          "$SRV" --port 18787 --data-dir "$TMP_DATA" --no-watcher >"$TMP_DATA/out.log" 2>"$TMP_DATA/err.log" &
+          PID=$!
+          cleanup() { kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; }
+          trap cleanup EXIT
+
+          READY=0
+          for i in $(seq 1 30); do
+            if INFO="$(curl -fsS --max-time 2 http://127.0.0.1:18787/api/info 2>/dev/null)" && \
+               ST="$(curl -fsS --max-time 2 http://127.0.0.1:18787/api/remote/status 2>/dev/null)"; then
+              echo "INFO=$INFO"
+              echo "STATUS=$ST"
+              OK="$(python3 - "$INFO" "$ST" "$TAG" <<'PY'
+          import json, sys
+          info = json.loads(sys.argv[1])
+          st = json.loads(sys.argv[2])
+          tag = sys.argv[3]
+          ok = (
+              info.get("platform") == "darwin"
+              and info.get("version") == tag
+              and st.get("webrtc_available") is True
+              and st.get("engine") == "mac-webrtc-videotoolbox-h264"
+          )
+          print("1" if ok else "0")
+          PY
+          )"
+              if [ "$OK" = "1" ]; then
+                READY=1
+                break
+              fi
+            fi
+            sleep 1
+          done
+          if [ "$READY" != "1" ]; then
+            echo "macOS smoke test failed! Logs:"
+            cat "$TMP_DATA/out.log" || true
+            cat "$TMP_DATA/err.log" || true
+            exit 1
+          fi
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: |
+            release/LanBridge-*-macos-${{ matrix.arch }}.dmg
+            release/SHA256SUMS-macos-${{ matrix.arch }}.txt
+
+  build-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            libssl-dev \
+            libgtk-3-dev \
+            patchelf \
+            build-essential \
+            pkg-config \
+            libasound2-dev
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+
+      - name: Resolve version tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Run Rust workspace tests
+        shell: bash
+        working-directory: rust
+        run: cargo test --workspace
+
+      - name: Build Linux release binaries (Desktop + Server)
+        shell: bash
+        working-directory: rust
+        run: cargo build --release -p lanbridge-desktop -p lanbridge-server
+
+      - name: Package Linux tar.gz and SHA-256 checksum
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          STAGE="release-stage/LanBridge"
+          mkdir -p "$STAGE" release
+          cp -f rust/target/release/LanBridge "$STAGE/LanBridge"
+          cp -f rust/target/release/lanbridge-server "$STAGE/lanbridge-server"
+          chmod +x "$STAGE/LanBridge" "$STAGE/lanbridge-server"
+          [ -f LICENSE ] && cp -f LICENSE "$STAGE/LICENSE" || true
+          [ -f CHANGELOG.md ] && cp -f CHANGELOG.md "$STAGE/CHANGELOG.md" || true
+
+          TAR_NAME="LanBridge-${TAG}-linux-${ARCH}.tar.gz"
+          tar -C release-stage -czf "release/${TAR_NAME}" LanBridge
+          HASH="$(sha256sum "release/${TAR_NAME}" | awk '{print $1}')"
+          printf '%s  %s\n' "$HASH" "$TAR_NAME" > "release/SHA256SUMS-linux-${ARCH}.txt"
+          ls -lh "release/${TAR_NAME}"
+
+      - name: Smoke-test packaged Linux lanbridge-server
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          TMP_DATA="$(mktemp -d "${RUNNER_TEMP}/lanbridge-smoke-XXXXXX")"
+          SRV="release-stage/LanBridge/lanbridge-server"
+          "$SRV" --port 18787 --data-dir "$TMP_DATA" --no-watcher >"$TMP_DATA/out.log" 2>"$TMP_DATA/err.log" &
+          PID=$!
+          cleanup() { kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; }
+          trap cleanup EXIT
+
+          READY=0
+          for i in $(seq 1 30); do
+            if INFO="$(curl -fsS --max-time 2 http://127.0.0.1:18787/api/info 2>/dev/null)" && \
+               ST="$(curl -fsS --max-time 2 http://127.0.0.1:18787/api/remote/status 2>/dev/null)"; then
+              echo "INFO=$INFO"
+              echo "STATUS=$ST"
+              OK="$(python3 - "$INFO" "$ST" "$TAG" <<'PY'
+          import json, sys
+          info = json.loads(sys.argv[1])
+          st = json.loads(sys.argv[2])
+          tag = sys.argv[3]
+          ok = (
+              info.get("platform") == "linux"
+              and info.get("version") == tag
+              and st.get("engine") == "linux-ws-jpeg"
+          )
+          print("1" if ok else "0")
+          PY
+          )"
+              if [ "$OK" = "1" ]; then
+                READY=1
+                break
+              fi
+            fi
+            sleep 1
+          done
+          if [ "$READY" != "1" ]; then
+            echo "Linux smoke test failed! Logs:"
+            cat "$TMP_DATA/out.log" || true
+            cat "$TMP_DATA/err.log" || true
+            exit 1
+          fi
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: |
+            release/LanBridge-*-linux-${{ matrix.arch }}.tar.gz
+            release/SHA256SUMS-linux-${{ matrix.arch }}.txt
+
   publish-release:
-    needs: [build-windows]
+    needs: [build-windows, build-macos, build-linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -143,24 +473,33 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Download Windows artifact
+      - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
-          name: release-win64
           path: dist-release
+          merge-multiple: true
 
-      - name: Verify checksum and prepare release notes
+      - name: Verify all five packages and prepare release notes
         shell: bash
         env:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
+          set -euo pipefail
           awk -v heading="[$TAG]" '/^## / { selected = ($2 == heading); next } selected' CHANGELOG.md > release-notes.md
           cd dist-release
-          tr -d '\r' < SHA256SUMS-win64.txt > SHA256SUMS.txt
-          file="LanBridge-$TAG-win64.zip"
-          test -s "$file"
-          awk '{print $2}' SHA256SUMS.txt | grep -Fxq "$file"
+          cat SHA256SUMS-*.txt | tr -d '\r' | grep -v '^$' | sort -k2 > SHA256SUMS.txt
+          for file in \
+            "LanBridge-$TAG-win64.zip" \
+            "LanBridge-$TAG-macos-arm64.dmg" \
+            "LanBridge-$TAG-macos-x86_64.dmg" \
+            "LanBridge-$TAG-linux-x86_64.tar.gz" \
+            "LanBridge-$TAG-linux-arm64.tar.gz"; do
+            test -s "$file"
+            awk '{print $2}' SHA256SUMS.txt | grep -Fxq "$file"
+          done
+          test "$(wc -l < SHA256SUMS.txt)" -eq 5
           sha256sum --strict -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -172,4 +511,101 @@ jobs:
           generate_release_notes: true
           files: |
             dist-release/LanBridge-*-win64.zip
+            dist-release/LanBridge-*-macos-*.dmg
+            dist-release/LanBridge-*-linux-*.tar.gz
             dist-release/SHA256SUMS.txt
+
+  mirror-r2:
+    name: Mirror release to Cloudflare R2
+    needs: publish-release
+    if: ${{ needs.publish-release.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Build verified mirror manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail-with-body --retry 4 --retry-all-errors \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" \
+            -o "$RUNNER_TEMP/release.json"
+          python3 - "$RUNNER_TEMP/release.json" "$RUNNER_TEMP/mirror.json" "$TAG" <<'PY'
+          import json, pathlib, re, sys
+          source, target, expected_tag = sys.argv[1:]
+          release = json.loads(pathlib.Path(source).read_text())
+          if release.get("tag_name") != expected_tag or release.get("draft") or release.get("prerelease"):
+              raise SystemExit("release is not a stable published release")
+          names = [
+              "SHA256SUMS.txt",
+              f"LanBridge-{expected_tag}-win64.zip",
+              f"LanBridge-{expected_tag}-macos-arm64.dmg",
+              f"LanBridge-{expected_tag}-macos-x86_64.dmg",
+              f"LanBridge-{expected_tag}-linux-x86_64.tar.gz",
+              f"LanBridge-{expected_tag}-linux-arm64.tar.gz",
+          ]
+          assets = release.get("assets", [])
+          selected = []
+          for name in names:
+              found = [a for a in assets if a.get("name") == name and a.get("state") == "uploaded"]
+              if len(found) != 1:
+                  raise SystemExit(f"missing or duplicated release asset: {name}")
+              asset = found[0]
+              digest = asset.get("digest", "")
+              if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                  raise SystemExit(f"missing SHA-256 digest: {name}")
+              size = asset.get("size")
+              if not isinstance(size, int) or size <= 0:
+                  raise SystemExit(f"invalid asset size: {name}")
+              selected.append({"name": name, "size": size, "digest": digest})
+          if sum(a["size"] for a in selected) > 1_000_000_000:
+              raise SystemExit("release mirror is limited to 1 GB")
+          pathlib.Path(target).write_text(json.dumps({"tag": expected_tag, "assets": selected}))
+          PY
+
+      - name: Upload release files to R2 through Pages
+        env:
+          MIRROR_KEY: ${{ secrets.LANBRIDGE_MIRROR_KEY }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$MIRROR_KEY"
+          endpoint="https://lanbridge.cc.cd/downloads/sync"
+          for attempt in $(seq 1 12); do
+            response="$(curl --fail-with-body --retry 2 --retry-all-errors --silent --show-error \
+              --connect-timeout 15 --max-time 90 \
+              -X POST "$endpoint" \
+              -H "Authorization: Bearer $MIRROR_KEY" \
+              -H "Content-Type: application/json" \
+              --data-binary "@$RUNNER_TEMP/mirror.json")" || {
+                echo "R2 mirror request failed on attempt $attempt" >&2
+                sleep 5
+                continue
+              }
+            echo "$response" | python3 -c 'import json,sys; d=json.load(sys.stdin); print({"ready":d.get("ready"),"tag":d.get("tag"),"copied":d.get("copied"),"count":d.get("count"),"error":d.get("error")})'
+            ready="$(echo "$response" | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("ready", False)).lower())')"
+            if [ "$ready" = true ]; then
+              test "$(curl --fail --silent --show-error --retry 3 "https://lanbridge.cc.cd/downloads/latest.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag"])')" = "$TAG"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "R2 mirror did not become ready" >&2
+          exit 1

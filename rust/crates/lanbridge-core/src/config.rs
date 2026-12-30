@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-pub const APP_VERSION: &str = "v2.0.0";
+pub const APP_VERSION: &str = "v2.1.0";
 pub const DEFAULT_SERVER_PORT: u16 = 8787;
 pub const MAX_CLIPBOARD_ITEMS: usize = 100;
 pub const DEFAULT_CHUNK_SIZE: usize = 4 * 1024 * 1024;
@@ -74,5 +74,37 @@ pub fn host_source_label() -> &'static str {
         "macOS"
     } else {
         "Linux"
+    }
+}
+
+/// Returns true when the current process is running elevated (Windows Administrator token).
+pub fn is_process_elevated() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elev as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        ok != 0 && elev.TokenIsElevated != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }

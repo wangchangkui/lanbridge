@@ -1720,6 +1720,11 @@ impl AiAgentService {
                 if tc.name != "plan" {
                     tracker.record_call(&tc.name, &tc.arguments, call_res.is_error, &call_res.text);
                 }
+                if !call_res.jpeg_images.is_empty() {
+                    if let Some(last_jpeg) = call_res.jpeg_images.last() {
+                        tracker.record_screenshot(last_jpeg);
+                    }
+                }
 
                 {
                     let mut g = self.state.lock().unwrap();
@@ -1752,6 +1757,14 @@ impl AiAgentService {
                         "result",
                         None,
                     );
+                }
+
+                if let Some(abort_msg) =
+                    tracker.check_abort_reason(crate::config::is_process_elevated())
+                {
+                    cu.shutdown().await;
+                    self.fail_task(step, abort_msg, started_at);
+                    return;
                 }
 
                 let img_b64_list: Vec<String> = call_res
@@ -1887,12 +1900,94 @@ struct PlanItem {
     note: String,
 }
 
+const STUCK_NO_CHANGE_LIMIT: usize = 5;
+const STUCK_BLOCKED_CLICK_LIMIT: usize = 3;
+const FRAME_UNCHANGED_MAD_THRESHOLD: f32 = 1.2;
+
+fn frame_thumb(jpeg: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(jpeg).ok()?;
+    let small = img
+        .resize_exact(32, 18, image::imageops::FilterType::Nearest)
+        .to_luma8();
+    Some(small.into_raw())
+}
+
+fn frame_mad(a: &[u8], b: &[u8]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return f32::MAX;
+    }
+    let sum: u64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as u64)
+        .sum();
+    sum as f32 / a.len() as f32
+}
+
+fn is_click_tool_call(name: &str, args: &Value) -> bool {
+    if name == "plan" || name == "memory" {
+        return false;
+    }
+    let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    if act == "run_script" {
+        return args
+            .get("steps")
+            .and_then(|v| v.as_array())
+            .map(|steps| {
+                steps.iter().any(|s| {
+                    let sa = s.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                    matches!(sa, "left_click" | "double_click" | "right_click" | "click_text")
+                })
+            })
+            .unwrap_or(false);
+    }
+    matches!(act, "left_click" | "double_click" | "right_click" | "click_text")
+}
+
+fn is_mutating_tool_call(name: &str, args: &Value) -> bool {
+    if name == "plan" || name == "memory" {
+        return false;
+    }
+    let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    if act == "run_script" {
+        return args
+            .get("steps")
+            .and_then(|v| v.as_array())
+            .map(|steps| {
+                steps.iter().any(|s| {
+                    let sa = s.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                    !matches!(sa, "" | "screenshot" | "sleep" | "ui_tree" | "find" | "list_windows" | "clipboard_get")
+                })
+            })
+            .unwrap_or(false);
+    }
+    matches!(
+        act,
+        "left_click"
+            | "double_click"
+            | "right_click"
+            | "click_text"
+            | "left_click_drag"
+            | "mouse_move"
+            | "mouse_move_relative"
+            | "scroll"
+            | "key"
+            | "type"
+            | "focus_app"
+            | "open"
+    )
+}
+
 #[derive(Debug, Default)]
 struct TaskTracker {
     plan: Vec<PlanItem>,
     failed_attempts: Vec<String>,
     recent_sigs: VecDeque<String>,
     repeat_warning: Option<String>,
+    last_thumb: Option<Vec<u8>>,
+    had_mutation_since_shot: bool,
+    no_change_rounds: usize,
+    blocked_click_streak: usize,
 }
 
 fn call_signature(name: &str, args: &Value) -> String {
@@ -2027,6 +2122,15 @@ impl TaskTracker {
 
     fn record_call(&mut self, name: &str, args: &Value, is_error: bool, result_text: &str) {
         let sig = call_signature(name, args);
+        let mutating = is_mutating_tool_call(name, args);
+        if mutating {
+            self.had_mutation_since_shot = true;
+            if is_error && result_text.contains("真实鼠标未能移动") {
+                self.blocked_click_streak += 1;
+            } else if !is_error && is_click_tool_call(name, args) {
+                self.blocked_click_streak = 0;
+            }
+        }
         if is_error {
             let reason = summarize_text(result_text, 100);
             let entry = format!("{sig} → {reason}");
@@ -2057,6 +2161,50 @@ impl TaskTracker {
         } else {
             self.repeat_warning = None;
         }
+    }
+
+    fn record_screenshot(&mut self, jpeg: &[u8]) {
+        let Some(thumb) = frame_thumb(jpeg) else {
+            return;
+        };
+        self.record_thumb(thumb);
+    }
+
+    fn record_thumb(&mut self, thumb: Vec<u8>) {
+        if self.had_mutation_since_shot {
+            if let Some(ref prev) = self.last_thumb {
+                if frame_mad(prev, &thumb) < FRAME_UNCHANGED_MAD_THRESHOLD {
+                    self.no_change_rounds += 1;
+                } else {
+                    self.no_change_rounds = 0;
+                }
+            }
+            self.had_mutation_since_shot = false;
+        }
+        self.last_thumb = Some(thumb);
+    }
+
+    fn check_abort_reason(&self, is_elevated: bool) -> Option<String> {
+        if self.blocked_click_streak >= STUCK_BLOCKED_CLICK_LIMIT {
+            return Some(format!(
+                "已自动中止任务：连续 {} 次点击被拦截，真实鼠标未能移动到目标位置（目标窗口可能以管理员权限运行）。请右键「以管理员身份运行」LanBridge 后重试，避免浪费 Token。",
+                self.blocked_click_streak
+            ));
+        }
+        if self.no_change_rounds >= STUCK_NO_CHANGE_LIMIT {
+            return Some(if is_elevated {
+                format!(
+                    "已自动中止任务：连续 {} 次点击或操作后画面均无明显变化，为避免继续浪费 Token 已主动结束。请检查目标窗口状态或调整指令后重试。",
+                    self.no_change_rounds
+                )
+            } else {
+                format!(
+                    "已自动中止任务：连续 {} 次点击或操作后画面均无明显变化（当前未以管理员身份运行，操作任务管理器等提权窗口可能被 Windows UIPI 拦截）。请右键「以管理员身份运行」LanBridge 后重试，避免浪费 Token。",
+                    self.no_change_rounds
+                )
+            });
+        }
+        None
     }
 
     fn render_ledger(&self) -> String {
@@ -2645,5 +2793,39 @@ mod tests {
             format_token_summary_line(0, 0, 0, false),
             "本次消耗 Token：接口未返回用量"
         );
+    }
+
+    #[test]
+    fn circuit_breaker_stops_unchanged_and_blocked_clicks() {
+        let mut tr = TaskTracker::default();
+        let flat = vec![120u8; 32 * 18];
+        let mut changed = flat.clone();
+        changed[0..100].fill(240u8);
+
+        tr.record_thumb(flat.clone());
+        for i in 1..=4 {
+            tr.record_call("computer", &json!({ "action": "run_script", "steps": [{ "action": "left_click" }, { "action": "screenshot" }] }), false, "ok");
+            tr.record_thumb(flat.clone());
+            assert!(tr.check_abort_reason(false).is_none(), "should not abort at round {i}");
+        }
+        tr.record_call("computer", &json!({ "action": "left_click", "coordinate": [40, 518] }), false, "ok");
+        tr.record_thumb(flat.clone());
+        let msg = tr.check_abort_reason(false).expect("must abort on 5th unchanged round");
+        assert!(msg.contains("管理员"));
+        assert!(msg.contains("Token"));
+
+        // Screen change resets no_change_rounds
+        tr.record_call("computer", &json!({ "action": "left_click" }), false, "ok");
+        tr.record_thumb(changed);
+        assert!(tr.check_abort_reason(true).is_none());
+
+        // Intervening key/mouse_move actions must NOT reset the blocked-click streak.
+        tr.record_call("computer", &json!({ "action": "left_click" }), true, "真实鼠标未能移动到目标位置");
+        tr.record_call("computer", &json!({ "action": "key", "text": "alt+tab" }), false, "ok");
+        tr.record_call("computer", &json!({ "action": "mouse_move", "coordinate": [10, 10] }), false, "ok");
+        tr.record_call("computer", &json!({ "action": "left_click" }), true, "真实鼠标未能移动到目标位置");
+        tr.record_call("computer", &json!({ "action": "left_click" }), true, "真实鼠标未能移动到目标位置");
+        let uipi_msg = tr.check_abort_reason(false).expect("must abort on blocked click streak");
+        assert!(uipi_msg.contains("管理员"));
     }
 }

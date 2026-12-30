@@ -46,13 +46,37 @@ pub fn get_virtual_bounds() -> VirtualBounds {
             return VirtualBounds { x, y, w, h };
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CGPoint { x: f64, y: f64 }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CGSize { width: f64, height: f64 }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CGRect { origin: CGPoint, size: CGSize }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGMainDisplayID() -> u32;
+            fn CGDisplayBounds(display: u32) -> CGRect;
+        }
+        let b = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        return VirtualBounds {
+            x: b.origin.x.round() as i32,
+            y: b.origin.y.round() as i32,
+            w: b.size.width.round().max(1.0) as u32,
+            h: b.size.height.round().max(1.0) as u32,
+        };
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         VirtualBounds {
             x: 0,
             y: 0,
-            w: 1440,
-            h: 900,
+            w: 1920,
+            h: 1080,
         }
     }
 }
@@ -82,10 +106,54 @@ pub fn capture_region_rgba(x: i32, y: i32, w: u32, h: u32) -> Result<RgbaImage, 
     {
         return win_shot::capture_rect(x, y, w, h);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let tmp = std::env::temp_dir().join(format!("lb_cap_{}.png", Uuid::new_v4().simple()));
+        let rect = format!("{x},{y},{w},{h}");
+        let status = std::process::Command::new("/usr/sbin/screencapture")
+            .args(["-x", "-t", "png", "-R", &rect])
+            .arg(&tmp)
+            .status()
+            .map_err(|e| format!("调用 screencapture 失败: {e}"))?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("screencapture 截图失败，请检查「屏幕录制」权限".to_string());
+        }
+        let bytes = std::fs::read(&tmp).map_err(|e| format!("读取截图失败: {e}"))?;
+        let _ = std::fs::remove_file(&tmp);
+        let img = image::load_from_memory(&bytes).map_err(|e| format!("解码截图失败: {e}"))?;
+        return Ok(img.to_rgba8());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let tmp = std::env::temp_dir().join(format!("lb_cap_{}.png", Uuid::new_v4().simple()));
+        let crop = format!("{w}x{h}+{x}+{y}");
+        let geom = format!("{x},{y} {w}x{h}");
+        let ok = std::process::Command::new("import")
+            .args(["-window", "root", "-crop", &crop])
+            .arg(&tmp)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            || std::process::Command::new("grim")
+                .args(["-g", &geom])
+                .arg(&tmp)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        if !ok {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("未找到可用的 Linux 截图命令（import/grim）".to_string());
+        }
+        let bytes = std::fs::read(&tmp).map_err(|e| format!("读取截图失败: {e}"))?;
+        let _ = std::fs::remove_file(&tmp);
+        let img = image::load_from_memory(&bytes).map_err(|e| format!("解码截图失败: {e}"))?;
+        return Ok(img.to_rgba8());
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = (x, y, w, h);
-        Err("当前平台原生截图覆盖层尚未在 Windows 上编译；请配合 macOS Swift/Quartz 模块构建。".to_string())
+        Err("当前平台暂不支持截图".to_string())
     }
 }
 
@@ -182,7 +250,101 @@ pub fn launch_interactive_capture(
                 Ok(overlay_win::OverlayOutcome::Cancelled) => ShotDoneEvent::Cancelled,
                 Err(e) => ShotDoneEvent::Failed { message: e },
             };
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            let evt = {
+                let tmp = std::env::temp_dir().join(format!("lb_shot_{}.png", Uuid::new_v4().simple()));
+                match std::process::Command::new("/usr/sbin/screencapture")
+                    .args(["-i", "-x", "-t", "png"])
+                    .arg(&tmp)
+                    .status()
+                {
+                    Ok(st) if st.success() && tmp.is_file() => {
+                        let res = std::fs::read(&tmp)
+                            .map_err(|e| format!("读取截图失败: {e}"))
+                            .and_then(|b| {
+                                if b.is_empty() {
+                                    Err("empty".to_string())
+                                } else {
+                                    image::load_from_memory(&b)
+                                        .map(|img| img.to_rgba8())
+                                        .map_err(|e| format!("解码截图失败: {e}"))
+                                }
+                            });
+                        let _ = std::fs::remove_file(&tmp);
+                        match res {
+                            Ok(rgba) => match save_rgba_and_sync(&db, &bus, &clipboard, &rgba) {
+                                Ok(_) => ShotDoneEvent::Copied {
+                                    message: "截图已复制并同步".to_string(),
+                                },
+                                Err(e) => ShotDoneEvent::Failed { message: e },
+                            },
+                            Err(e) if e == "empty" => ShotDoneEvent::Cancelled,
+                            Err(e) => ShotDoneEvent::Failed { message: e },
+                        }
+                    }
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        ShotDoneEvent::Cancelled
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        ShotDoneEvent::Failed {
+                            message: format!("启动系统截图失败: {e}"),
+                        }
+                    }
+                }
+            };
+            #[cfg(target_os = "linux")]
+            let evt = {
+                let tmp = std::env::temp_dir().join(format!("lb_shot_{}.png", Uuid::new_v4().simple()));
+                let tmp_s = tmp.to_string_lossy().to_string();
+                let launched = std::process::Command::new("gnome-screenshot")
+                    .args(["-a", "-f", &tmp_s])
+                    .status()
+                    .or_else(|_| std::process::Command::new("scrot").args(["-s", &tmp_s]).status())
+                    .or_else(|_| {
+                        std::process::Command::new("xfce4-screenshooter")
+                            .args(["-r", "-s", &tmp_s])
+                            .status()
+                    })
+                    .or_else(|_| {
+                        std::process::Command::new("sh")
+                            .args(["-c", "grim -g \"$(slurp)\" \"$1\"", "_", &tmp_s])
+                            .status()
+                    });
+                match launched {
+                    Ok(st) if st.success() && tmp.is_file() => {
+                        let res = std::fs::read(&tmp)
+                            .map_err(|e| format!("读取截图失败: {e}"))
+                            .and_then(|b| {
+                                image::load_from_memory(&b)
+                                    .map(|img| img.to_rgba8())
+                                    .map_err(|e| format!("解码截图失败: {e}"))
+                            });
+                        let _ = std::fs::remove_file(&tmp);
+                        match res {
+                            Ok(rgba) => match save_rgba_and_sync(&db, &bus, &clipboard, &rgba) {
+                                Ok(_) => ShotDoneEvent::Copied {
+                                    message: "截图已复制并同步".to_string(),
+                                },
+                                Err(e) => ShotDoneEvent::Failed { message: e },
+                            },
+                            Err(e) => ShotDoneEvent::Failed { message: e },
+                        }
+                    }
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        ShotDoneEvent::Cancelled
+                    }
+                    Err(_) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        ShotDoneEvent::Failed {
+                            message: "未找到交互截图工具，请安装 gnome-screenshot、scrot 或 grim+slurp".to_string(),
+                        }
+                    }
+                }
+            };
+            #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
             let evt = {
                 let _ = (db, bus, clipboard);
                 ShotDoneEvent::Failed {

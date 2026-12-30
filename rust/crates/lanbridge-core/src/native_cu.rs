@@ -1378,6 +1378,14 @@ impl NativeCuSession {
             t += 75.0;
         }
         self.play_events(events, t).await?;
+        if let Ok((ax, ay)) = self.cursor_pos().await {
+            let drift = (ax - x).hypot(ay - y);
+            if drift > 25.0 {
+                return Err(format!(
+                    "真实鼠标未能移动到目标位置（目标 @{x:.0},{y:.0}，实际 @{ax:.0},{ay:.0}，偏差 {drift:.0}px）。目标窗口可能以管理员权限运行（Windows UIPI 拦截），请右键「以管理员身份运行」LanBridge 后重试。"
+                ));
+            }
+        }
         self.show_overlay(json!({ "cmd": "click", "x": x, "y": y, "button": btn, "count": count })).await;
         Ok(())
     }
