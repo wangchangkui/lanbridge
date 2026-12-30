@@ -1161,29 +1161,246 @@ async fn api_remote_ws(
     ws.on_upgrade(move |socket| handle_remote_ws_session(socket, state))
 }
 
-async fn handle_remote_ws_session(mut socket: WebSocket, state: Arc<AppState>) {
+fn resolve_ws_monitor(mons: &[Value], mid: i64) -> Value {
+    mons.iter()
+        .find(|m| m.get("id").and_then(|v| v.as_i64()) == Some(mid))
+        .cloned()
+        .or_else(|| mons.first().cloned())
+        .unwrap_or_else(|| json!({ "id": 0, "name": "主屏", "x": 0, "y": 0, "w": 1920, "h": 1080, "hz": 60 }))
+}
+
+fn ws_quality_preset(quality: &str) -> (u32, u8, u64) {
+    match quality {
+        "original" => (1920, 80, 30),
+        "smooth" => (1152, 56, 30),
+        _ => (1440, 70, 30),
+    }
+}
+
+async fn handle_remote_ws_session(socket: WebSocket, state: Arc<AppState>) {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering};
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    struct SessionGuard {
+        remote: crate::remote::RemoteDesktopService,
+    }
+    impl Drop for SessionGuard {
+        fn drop(&mut self) {
+            self.remote.leave_session();
+        }
+    }
+
     state.remote.enter_session();
-    let mons = state.remote.list_monitors();
+    let _guard = SessionGuard {
+        remote: state.remote.clone(),
+    };
+
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<WsMessage>(10);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            if ws_tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let init_mons = state.remote.list_monitors();
+    let default_mid = init_mons
+        .first()
+        .and_then(|m| m.get("id").and_then(|v| v.as_i64()))
+        .unwrap_or(0);
+    let init_mon = resolve_ws_monitor(&init_mons, default_mid);
     let hello = json!({
         "type": "hello",
-        "monitors": mons,
-        "active_monitor": 0,
+        "monitors": init_mons,
+        "active_monitor": init_mon.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
+        "screen_w": init_mon.get("w").and_then(|v| v.as_u64()).unwrap_or(1920),
+        "screen_h": init_mon.get("h").and_then(|v| v.as_u64()).unwrap_or(1080),
+        "target_fps": 30,
+        "quality": "hd",
         "platform": host_platform_id(),
         "screen_permission": true,
         "input_permission": true,
         "webrtc_preferred": true,
     });
-    let _ = socket.send(WsMessage::Text(hello.to_string())).await;
+    if out_tx.send(WsMessage::Text(hello.to_string())).await.is_err() {
+        drop(out_tx);
+        let _ = writer_task.await;
+        return;
+    }
 
-    while let Some(Ok(msg)) = socket.recv().await {
+    let monitor_id = Arc::new(AtomicI64::new(default_mid));
+    let quality = Arc::new(Mutex::new("hd".to_string()));
+    let fps_cfg = Arc::new(AtomicU16::new(30));
+    let last_sent_seq = Arc::new(AtomicU16::new(0));
+    let last_acked_seq = Arc::new(AtomicU16::new(0));
+    let force_keyframe = Arc::new(AtomicBool::new(true));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let cached_mons = Arc::new(Mutex::new(init_mons));
+
+    let cap_state = state.clone();
+    let cap_tx = out_tx.clone();
+    let cap_mid = monitor_id.clone();
+    let cap_q = quality.clone();
+    let cap_fps = fps_cfg.clone();
+    let cap_sent = last_sent_seq.clone();
+    let cap_acked = last_acked_seq.clone();
+    let cap_kf = force_keyframe.clone();
+    let cap_stop = stop_flag.clone();
+    let cap_mons = cached_mons.clone();
+
+    let cap_task = tokio::spawn(async move {
+        let mut prev_sig: Option<u64> = None;
+        let mut prev_mid = i64::MIN;
+        let mut prev_q = String::new();
+        let mut last_kf_at = Instant::now() - Duration::from_secs(10);
+        let mut last_push_at = Instant::now() - Duration::from_secs(10);
+        let mut last_mon_scan = Instant::now();
+
+        while !cap_stop.load(Ordering::Relaxed) && !cap_tx.is_closed() {
+            if !cap_state.db.get_settings().remote_control_enabled {
+                let err = json!({ "type": "error", "message": "宿主机已关闭远程控制" });
+                let _ = cap_tx.send(WsMessage::Text(err.to_string())).await;
+                cap_stop.store(true, Ordering::Relaxed);
+                break;
+            }
+
+            if last_mon_scan.elapsed() > Duration::from_secs(4) {
+                let fresh = cap_state.remote.list_monitors();
+                if !fresh.is_empty() {
+                    *cap_mons.lock().unwrap() = fresh;
+                }
+                last_mon_scan = Instant::now();
+            }
+
+            let cur_mid = cap_mid.load(Ordering::Relaxed);
+            let cur_q = cap_q.lock().unwrap().clone();
+            let (max_w, jpeg_q, default_fps) = ws_quality_preset(&cur_q);
+            let target_fps = cap_fps.load(Ordering::Relaxed).clamp(5, 60).min(default_fps.max(30) as u16);
+            let frame_interval = Duration::from_millis((1000u64 / target_fps as u64).max(16));
+            let t_start = Instant::now();
+
+            let sent = cap_sent.load(Ordering::Relaxed);
+            let acked = cap_acked.load(Ordering::Relaxed);
+            let in_flight = sent.wrapping_sub(acked);
+            if in_flight >= 10 && last_push_at.elapsed() < Duration::from_millis(450) {
+                tokio::time::sleep(Duration::from_millis(12)).await;
+                continue;
+            }
+
+            let cfg_changed = cur_mid != prev_mid || cur_q != prev_q;
+            let force = cap_kf.swap(false, Ordering::AcqRel)
+                || cfg_changed
+                || last_kf_at.elapsed() >= Duration::from_secs(3);
+            if cfg_changed {
+                prev_mid = cur_mid;
+                prev_q = cur_q.clone();
+                prev_sig = None;
+            }
+
+            let active_mon = {
+                let guard = cap_mons.lock().unwrap();
+                resolve_ws_monitor(&guard, cur_mid)
+            };
+            let mx = active_mon.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let my = active_mon.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let mw = active_mon.get("w").and_then(|v| v.as_u64()).unwrap_or(1920).max(2) as u32;
+            let mh = active_mon.get("h").and_then(|v| v.as_u64()).unwrap_or(1080).max(2) as u32;
+
+            let remote_clone = cap_state.remote.clone();
+            let cap_res = tokio::task::spawn_blocking(move || {
+                remote_clone.capture_monitor_jpeg(mx, my, mw, mh, max_w, jpeg_q, prev_sig, force)
+            })
+            .await
+            .ok()
+            .flatten();
+
+            if let Some((tw, th, sig, maybe_jpeg)) = cap_res {
+                prev_sig = Some(sig);
+                if let Some(jpeg) = maybe_jpeg {
+                    let seq = sent.wrapping_add(1);
+                    cap_sent.store(seq, Ordering::Relaxed);
+                    // 20-byte big-endian header expected by web/static/js/remote.js
+                    let mut pkt = Vec::with_capacity(20 + jpeg.len());
+                    pkt.push(0x4B); // 'K'
+                    pkt.push(0x01); // full JPEG keyframe
+                    pkt.extend_from_slice(&seq.to_be_bytes());
+                    pkt.extend_from_slice(&(mw.min(65535) as u16).to_be_bytes());
+                    pkt.extend_from_slice(&(mh.min(65535) as u16).to_be_bytes());
+                    pkt.extend_from_slice(&(tw.min(65535) as u16).to_be_bytes());
+                    pkt.extend_from_slice(&(th.min(65535) as u16).to_be_bytes());
+                    pkt.extend_from_slice(&0u16.to_be_bytes()); // rx
+                    pkt.extend_from_slice(&0u16.to_be_bytes()); // ry
+                    pkt.extend_from_slice(&(tw.min(65535) as u16).to_be_bytes()); // rw
+                    pkt.extend_from_slice(&(th.min(65535) as u16).to_be_bytes()); // rh
+                    pkt.extend_from_slice(&jpeg);
+
+                    if cap_tx.try_send(WsMessage::Binary(pkt)).is_ok() {
+                        last_push_at = Instant::now();
+                        last_kf_at = Instant::now();
+                    }
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                continue;
+            }
+
+            let elapsed = t_start.elapsed();
+            if elapsed < frame_interval {
+                tokio::time::sleep(frame_interval - elapsed).await;
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = ws_rx.next().await {
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
         match msg {
             WsMessage::Text(txt) => {
                 if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                    match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                    // remote.js sends `t`; accept `type` as fallback for legacy callers
+                    let mtype = v
+                        .get("t")
+                        .or_else(|| v.get("type"))
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("");
+                    match mtype {
                         "ping" => {
-                            let _ = socket
-                                .send(WsMessage::Text(json!({ "type": "pong" }).to_string()))
-                                .await;
+                            let pong = json!({
+                                "type": "pong",
+                                "ts": v.get("ts").cloned().unwrap_or(json!(0)),
+                            });
+                            if out_tx.try_send(WsMessage::Text(pong.to_string())).is_err() {
+                                break;
+                            }
+                        }
+                        "ack" => {
+                            if let Some(s) = v.get("s").and_then(|x| x.as_u64()) {
+                                last_acked_seq.store((s & 0xFFFF) as u16, Ordering::Relaxed);
+                            }
+                        }
+                        "keyframe" => {
+                            force_keyframe.store(true, Ordering::Release);
+                        }
+                        "mouse" => {
+                            let active_mon = {
+                                let guard = cached_mons.lock().unwrap();
+                                resolve_ws_monitor(&guard, monitor_id.load(Ordering::Relaxed))
+                            };
+                            state.remote.inject_mouse_event(&active_mon, &v);
+                        }
+                        "key" => {
+                            state.remote.inject_key_event(&v);
+                        }
+                        "text" => {
+                            let text = v.get("v").and_then(|s| s.as_str()).unwrap_or("");
+                            let paste = v.get("paste").and_then(|b| b.as_bool()).unwrap_or(false);
+                            state.remote.inject_text_event(text, paste);
                         }
                         "hotkey" => {
                             if let Some(id) = v.get("id").and_then(|s| s.as_str()) {
@@ -1195,15 +1412,59 @@ async fn handle_remote_ws_session(mut socket: WebSocket, state: Arc<AppState>) {
                                 state.remote.paste_text(t);
                             }
                         }
+                        "cfg" => {
+                            let mons = state.remote.list_monitors();
+                            if !mons.is_empty() {
+                                *cached_mons.lock().unwrap() = mons.clone();
+                            }
+                            if let Some(mid) = v.get("monitor").and_then(|x| x.as_i64()) {
+                                monitor_id.store(mid, Ordering::Relaxed);
+                            }
+                            if let Some(q_str) = v.get("quality").and_then(|x| x.as_str()) {
+                                let norm = match q_str {
+                                    "original" | "smooth" | "hd" => q_str,
+                                    _ => "hd",
+                                };
+                                *quality.lock().unwrap() = norm.to_string();
+                            }
+                            if let Some(f) = v.get("fps").and_then(|x| x.as_u64()) {
+                                fps_cfg.store(f.clamp(5, 60) as u16, Ordering::Relaxed);
+                            }
+                            force_keyframe.store(true, Ordering::Release);
+                            let cur_mid = monitor_id.load(Ordering::Relaxed);
+                            let cur_q = quality.lock().unwrap().clone();
+                            let active_mon = resolve_ws_monitor(&mons, cur_mid);
+                            let reply = json!({
+                                "type": "hello",
+                                "monitors": mons,
+                                "active_monitor": active_mon.get("id").and_then(|x| x.as_i64()).unwrap_or(0),
+                                "screen_w": active_mon.get("w").and_then(|x| x.as_u64()).unwrap_or(1920),
+                                "screen_h": active_mon.get("h").and_then(|x| x.as_u64()).unwrap_or(1080),
+                                "target_fps": fps_cfg.load(Ordering::Relaxed),
+                                "quality": cur_q,
+                                "platform": host_platform_id(),
+                                "screen_permission": true,
+                                "input_permission": true,
+                                "webrtc_preferred": true,
+                            });
+                            let _ = out_tx.try_send(WsMessage::Text(reply.to_string()));
+                        }
                         _ => {}
                     }
                 }
+            }
+            WsMessage::Ping(data) => {
+                let _ = out_tx.try_send(WsMessage::Pong(data));
             }
             WsMessage::Close(_) => break,
             _ => {}
         }
     }
-    state.remote.leave_session();
+
+    stop_flag.store(true, Ordering::Relaxed);
+    drop(out_tx);
+    let _ = cap_task.await;
+    let _ = writer_task.await;
 }
 
 // ==================== Phase 4: AI Agent & Cron Scheduler ====================

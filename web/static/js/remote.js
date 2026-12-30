@@ -824,12 +824,6 @@
       pc.onconnectionstatechange = onConnChange;
       pc.oniceconnectionstatechange = onConnChange;
 
-      rState.webrtcConnectTimer = setTimeout(() => {
-        if (rState.pc === pc && !rState.connected && !fellBack) {
-          fallbackToWs("WebRTC UDP 握手超时，已自动切换兼容模式");
-        }
-      }, 4200);
-
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
 
@@ -902,6 +896,17 @@
         renderMonitorButtons();
         syncQualityButtons();
       }
+
+      // Start the ICE/DTLS handshake timer AFTER SDP offer/answer exchange so cold-start
+      // mDNS gathering and the HTTP /offer round-trip don't prematurely trip WS fallback.
+      if (rState.webrtcConnectTimer) {
+        clearTimeout(rState.webrtcConnectTimer);
+      }
+      rState.webrtcConnectTimer = setTimeout(() => {
+        if (rState.pc === pc && !rState.connected && !fellBack) {
+          fallbackToWs("WebRTC UDP 握手超时，已自动切换兼容模式");
+        }
+      }, 8000);
 
       await pc.setRemoteDescription({ type: "answer", sdp: ans.sdp });
     } catch (_) {

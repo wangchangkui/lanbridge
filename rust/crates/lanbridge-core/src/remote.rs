@@ -294,25 +294,160 @@ impl RemoteDesktopService {
     pub fn inject_scroll(&self, dy: i32) -> bool {
         inject_platform_scroll(dy)
     }
+
+    pub fn inject_mouse_event(&self, mon: &Value, msg: &Value) -> bool {
+        inject_platform_mouse_event(mon, msg)
+    }
+
+    pub fn inject_key_event(&self, msg: &Value) -> bool {
+        inject_platform_key_event(msg)
+    }
+
+    pub fn inject_text_event(&self, text: &str, via_paste: bool) -> bool {
+        if text.is_empty() {
+            return true;
+        }
+        if via_paste {
+            return self.paste_text(text);
+        }
+        inject_platform_unicode_text(text)
+    }
+
+    /// Capture a monitor region and optionally encode as JPEG (returns `(stream_w, stream_h, sig, Option<jpeg>)`).
+    /// When `prev_sig == Some(sig)` and `!force_encode`, returns `None` for the JPEG bytes to save CPU/bandwidth.
+    pub fn capture_monitor_jpeg(
+        &self,
+        mon_x: i32,
+        mon_y: i32,
+        mon_w: u32,
+        mon_h: u32,
+        max_width: u32,
+        jpeg_quality: u8,
+        prev_sig: Option<u64>,
+        force_encode: bool,
+    ) -> Option<(u32, u32, u64, Option<Vec<u8>>)> {
+        capture_platform_monitor_jpeg(mon_x, mon_y, mon_w, mon_h, max_width, jpeg_quality, prev_sig, force_encode)
+    }
 }
 
 #[cfg(windows)]
 mod win_os_input {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE,
-        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-        MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-        MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN,
-        VK_SHIFT, VK_TAB, VK_F4,
+    use std::io::Cursor;
+    use image::{ExtendedColorType, ImageEncoder, RgbaImage};
+    use serde_json::Value;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
     };
     use windows_sys::Win32::System::Shutdown::LockWorkStation;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
+        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_BACK,
+        VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11,
+        VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT,
+        VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5,
+        VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE,
+        VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+
+    fn is_extended_vk(vk: u16) -> bool {
+        matches!(
+            vk,
+            VK_PRIOR
+                | VK_NEXT
+                | VK_END
+                | VK_HOME
+                | VK_LEFT
+                | VK_UP
+                | VK_RIGHT
+                | VK_DOWN
+                | VK_INSERT
+                | VK_DELETE
+                | VK_LWIN
+                | VK_RWIN
+        )
+    }
+
+    fn map_key_to_vk(raw: &str) -> Option<u16> {
+        let k = raw.to_ascii_lowercase();
+        let vk = match k.as_str() {
+            "backspace" => VK_BACK,
+            "tab" => VK_TAB,
+            "enter" | "return" => VK_RETURN,
+            "shift" => VK_SHIFT,
+            "control" | "ctrl" => VK_CONTROL,
+            "alt" => VK_MENU,
+            "pause" => VK_PAUSE,
+            "capslock" => VK_CAPITAL,
+            "escape" | "esc" => VK_ESCAPE,
+            " " | "space" => VK_SPACE,
+            "pageup" => VK_PRIOR,
+            "pagedown" => VK_NEXT,
+            "end" => VK_END,
+            "home" => VK_HOME,
+            "arrowleft" | "left" => VK_LEFT,
+            "arrowup" | "up" => VK_UP,
+            "arrowright" | "right" => VK_RIGHT,
+            "arrowdown" | "down" => VK_DOWN,
+            "insert" => VK_INSERT,
+            "delete" | "del" => VK_DELETE,
+            "meta" | "win" | "os" => VK_LWIN,
+            "f1" => VK_F1,
+            "f2" => VK_F2,
+            "f3" => VK_F3,
+            "f4" => VK_F4,
+            "f5" => VK_F5,
+            "f6" => VK_F6,
+            "f7" => VK_F7,
+            "f8" => VK_F8,
+            "f9" => VK_F9,
+            "f10" => VK_F10,
+            "f11" => VK_F11,
+            "f12" => VK_F12,
+            ";" => VK_OEM_1,
+            "=" => VK_OEM_PLUS,
+            "," => VK_OEM_COMMA,
+            "-" => VK_OEM_MINUS,
+            "." => VK_OEM_PERIOD,
+            "/" => VK_OEM_2,
+            "`" => VK_OEM_3,
+            "[" => VK_OEM_4,
+            "\\" => VK_OEM_5,
+            "]" => VK_OEM_6,
+            "'" => VK_OEM_7,
+            _ => {
+                if k.len() == 1 {
+                    let b = k.as_bytes()[0];
+                    if b.is_ascii_digit() {
+                        b as u16
+                    } else if b.is_ascii_lowercase() {
+                        (b - b'a' + b'A') as u16
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+        };
+        Some(vk)
+    }
 
     fn send_keys(seq: &[(u16, bool)]) -> bool {
+        if seq.is_empty() {
+            return true;
+        }
         let mut inputs = Vec::with_capacity(seq.len());
         for &(vk, up) in seq {
             let mut flags = if up { KEYEVENTF_KEYUP } else { 0 };
-            if vk == VK_LWIN {
+            if is_extended_vk(vk) {
                 flags |= KEYEVENTF_EXTENDEDKEY;
             }
             let scan = unsafe { (MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) & 0xFF) as u16 };
@@ -331,6 +466,101 @@ mod win_os_input {
         }
         let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
         sent as usize == inputs.len()
+    }
+
+    pub fn unicode_text(text: &str) -> bool {
+        if text.is_empty() {
+            return true;
+        }
+        let mut inputs = Vec::with_capacity(text.len() * 2);
+        for unit in text.encode_utf16() {
+            if unit == 0x000D {
+                continue;
+            }
+            if unit == 0x000A {
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT { wVk: VK_RETURN, wScan: 0, dwFlags: 0, time: 0, dwExtraInfo: 0 },
+                    },
+                });
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT { wVk: VK_RETURN, wScan: 0, dwFlags: KEYEVENTF_KEYUP, time: 0, dwExtraInfo: 0 },
+                    },
+                });
+            } else {
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT { wVk: 0, wScan: unit, dwFlags: KEYEVENTF_UNICODE, time: 0, dwExtraInfo: 0 },
+                    },
+                });
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT { wVk: 0, wScan: unit, dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time: 0, dwExtraInfo: 0 },
+                    },
+                });
+            }
+        }
+        if inputs.is_empty() {
+            return true;
+        }
+        let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+        sent as usize == inputs.len()
+    }
+
+    pub fn key_event(msg: &Value) -> bool {
+        let action = msg.get("a").and_then(|v| v.as_str()).unwrap_or("tap");
+        let key_raw = msg.get("k").and_then(|v| v.as_str()).unwrap_or("");
+        let mods: Vec<String> = msg
+            .get("mods")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_ascii_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if mods.is_empty() && key_raw.chars().count() == 1 && (action == "tap" || action == "down") {
+            let ch = key_raw.chars().next().unwrap();
+            if !ch.is_control() && ch != ' ' {
+                return unicode_text(key_raw);
+            }
+        }
+
+        let Some(vk) = map_key_to_vk(key_raw) else {
+            return false;
+        };
+
+        let mut mod_vks = Vec::new();
+        for m in &mods {
+            if let Some(mvk) = map_key_to_vk(m) {
+                if mvk != vk && !mod_vks.contains(&mvk) {
+                    mod_vks.push(mvk);
+                }
+            }
+        }
+
+        let mut seq = Vec::new();
+        match action {
+            "down" => seq.push((vk, false)),
+            "up" => seq.push((vk, true)),
+            _ => {
+                for &mvk in &mod_vks {
+                    seq.push((mvk, false));
+                }
+                seq.push((vk, false));
+                seq.push((vk, true));
+                for &mvk in mod_vks.iter().rev() {
+                    seq.push((mvk, true));
+                }
+            }
+        }
+        send_keys(&seq)
     }
 
     pub fn hotkey(id: &str) -> bool {
@@ -353,9 +583,7 @@ mod win_os_input {
         }
     }
 
-    fn abs_mouse(nx: f64, ny: f64, flags: u32, mouse_data: i32) -> INPUT {
-        let ax = (nx.clamp(0.0, 1.0) * 65535.0).round() as i32;
-        let ay = (ny.clamp(0.0, 1.0) * 65535.0).round() as i32;
+    fn abs_mouse_raw(ax: i32, ay: i32, flags: u32, mouse_data: i32) -> INPUT {
         INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -369,6 +597,76 @@ mod win_os_input {
                 },
             },
         }
+    }
+
+    fn abs_mouse(nx: f64, ny: f64, flags: u32, mouse_data: i32) -> INPUT {
+        let ax = (nx.clamp(0.0, 1.0) * 65535.0).round() as i32;
+        let ay = (ny.clamp(0.0, 1.0) * 65535.0).round() as i32;
+        abs_mouse_raw(ax, ay, flags, mouse_data)
+    }
+
+    pub fn mouse_event(mon: &Value, msg: &Value) -> bool {
+        let action = msg.get("a").and_then(|v| v.as_str()).unwrap_or("");
+        let nx = msg.get("x").and_then(|v| v.as_f64()).unwrap_or(0.5).clamp(0.0, 1.0);
+        let ny = msg.get("y").and_then(|v| v.as_f64()).unwrap_or(0.5).clamp(0.0, 1.0);
+        let btn = msg.get("b").and_then(|v| v.as_str()).unwrap_or("left");
+
+        let mon_x = mon.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let mon_y = mon.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let mon_w = mon.get("w").and_then(|v| v.as_u64()).unwrap_or(1920).max(2) as i32;
+        let mon_h = mon.get("h").and_then(|v| v.as_u64()).unwrap_or(1080).max(2) as i32;
+
+        let sx = mon_x + (nx * ((mon_w - 1) as f64)).round() as i32;
+        let sy = mon_y + (ny * ((mon_h - 1) as f64)).round() as i32;
+
+        let (vx, vy, vw, vh) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2),
+            )
+        };
+        let ax = (((sx - vx) as f64) * 65535.0 / ((vw - 1) as f64)).round() as i32;
+        let ay = (((sy - vy) as f64) * 65535.0 / ((vh - 1) as f64)).round() as i32;
+        let base_move = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+
+        let (down_flag, up_flag) = match btn {
+            "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+            "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        };
+
+        let mut inputs = Vec::with_capacity(4);
+        match action {
+            "move" => inputs.push(abs_mouse_raw(ax, ay, base_move, 0)),
+            "down" => inputs.push(abs_mouse_raw(ax, ay, base_move | down_flag, 0)),
+            "up" => inputs.push(abs_mouse_raw(ax, ay, base_move | up_flag, 0)),
+            "click" => {
+                inputs.push(abs_mouse_raw(ax, ay, base_move | down_flag, 0));
+                inputs.push(abs_mouse_raw(ax, ay, base_move | up_flag, 0));
+            }
+            "dblclick" => {
+                inputs.push(abs_mouse_raw(ax, ay, base_move | down_flag, 0));
+                inputs.push(abs_mouse_raw(ax, ay, base_move | up_flag, 0));
+                inputs.push(abs_mouse_raw(ax, ay, base_move | down_flag, 0));
+                inputs.push(abs_mouse_raw(ax, ay, base_move | up_flag, 0));
+            }
+            "wheel" => {
+                let dy = msg.get("dy").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let dx = msg.get("dx").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                inputs.push(abs_mouse_raw(ax, ay, base_move, 0));
+                if dy != 0 {
+                    inputs.push(abs_mouse_raw(0, 0, MOUSEEVENTF_WHEEL, dy));
+                }
+                if dx != 0 {
+                    inputs.push(abs_mouse_raw(0, 0, MOUSEEVENTF_HWHEEL, dx));
+                }
+            }
+            _ => return false,
+        }
+        let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+        sent as usize == inputs.len()
     }
 
     pub fn move_to(nx: f64, ny: f64) -> bool {
@@ -406,6 +704,119 @@ mod win_os_input {
             },
         }];
         unsafe { SendInput(1, inp.as_ptr(), std::mem::size_of::<INPUT>() as i32) == 1 }
+    }
+
+    pub fn capture_monitor_jpeg(
+        mon_x: i32,
+        mon_y: i32,
+        mon_w: u32,
+        mon_h: u32,
+        max_width: u32,
+        jpeg_quality: u8,
+        prev_sig: Option<u64>,
+        force_encode: bool,
+    ) -> Option<(u32, u32, u64, Option<Vec<u8>>)> {
+        let sw = mon_w.max(2) as i32;
+        let sh = mon_h.max(2) as i32;
+        unsafe {
+            let hdc_scr = GetDC(std::ptr::null_mut());
+            if hdc_scr.is_null() {
+                return None;
+            }
+            let hdc_mem = CreateCompatibleDC(hdc_scr);
+            if hdc_mem.is_null() {
+                ReleaseDC(std::ptr::null_mut(), hdc_scr);
+                return None;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: sw,
+                    biHeight: -sh, // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [std::mem::zeroed()],
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let hbm = CreateDIBSection(hdc_scr, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            if hbm.is_null() || bits.is_null() {
+                DeleteDC(hdc_mem);
+                ReleaseDC(std::ptr::null_mut(), hdc_scr);
+                return None;
+            }
+            let old = SelectObject(hdc_mem, hbm);
+            let ok = BitBlt(hdc_mem, 0, 0, sw, sh, hdc_scr, mon_x, mon_y, SRCCOPY);
+            let total = (sw as usize) * (sh as usize) * 4;
+            let mut sig = 0xcbf29ce484222325u64;
+            let mut rgba = Vec::new();
+            if ok != 0 {
+                let src = std::slice::from_raw_parts(bits as *const u8, total);
+                // Sample every ~4KB with FNV-1a for fast duplicate-frame skipping
+                let stride = 4096usize;
+                let mut i = 0usize;
+                while i + 3 < total {
+                    sig ^= src[i] as u64;
+                    sig = sig.wrapping_mul(0x100000001b3);
+                    sig ^= src[i + 1] as u64;
+                    sig = sig.wrapping_mul(0x100000001b3);
+                    sig ^= src[i + 2] as u64;
+                    sig = sig.wrapping_mul(0x100000001b3);
+                    i += stride;
+                }
+                if force_encode || prev_sig != Some(sig) {
+                    rgba.resize(total, 255);
+                    for (dst_px, src_px) in rgba.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                        dst_px[0] = src_px[2];
+                        dst_px[1] = src_px[1];
+                        dst_px[2] = src_px[0];
+                        dst_px[3] = 255;
+                    }
+                }
+            }
+            SelectObject(hdc_mem, old);
+            DeleteObject(hbm);
+            DeleteDC(hdc_mem);
+            ReleaseDC(std::ptr::null_mut(), hdc_scr);
+
+            if ok == 0 {
+                return None;
+            }
+            let (tw, th) = if mon_w > max_width {
+                let scale = (max_width as f64) / (mon_w as f64);
+                (
+                    (((mon_w as f64) * scale).round() as u32 & !1).max(64),
+                    (((mon_h as f64) * scale).round() as u32 & !1).max(64),
+                )
+            } else {
+                ((mon_w & !1).max(64), (mon_h & !1).max(64))
+            };
+            if rgba.is_empty() {
+                return Some((tw, th, sig, None));
+            }
+            let img = RgbaImage::from_raw(mon_w.max(2), mon_h.max(2), rgba)?;
+            let dyn_img = image::DynamicImage::ImageRgba8(img);
+            let out_img = if dyn_img.width() != tw || dyn_img.height() != th {
+                dyn_img.resize_exact(tw, th, image::imageops::FilterType::Nearest)
+            } else {
+                dyn_img
+            };
+            let rgb = out_img.to_rgb8();
+            let mut out = Vec::with_capacity(128 * 1024);
+            let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                Cursor::new(&mut out),
+                jpeg_quality.clamp(35, 95),
+            );
+            enc.write_image(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8)
+                .ok()?;
+            Some((rgb.width(), rgb.height(), sig, Some(out)))
+        }
     }
 }
 
@@ -454,5 +865,71 @@ fn inject_platform_scroll(dy: i32) -> bool {
     {
         let _ = dy;
         false
+    }
+}
+
+fn inject_platform_mouse_event(mon: &Value, msg: &Value) -> bool {
+    #[cfg(windows)]
+    {
+        return win_os_input::mouse_event(mon, msg);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (mon, msg);
+        false
+    }
+}
+
+fn inject_platform_key_event(msg: &Value) -> bool {
+    #[cfg(windows)]
+    {
+        return win_os_input::key_event(msg);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = msg;
+        false
+    }
+}
+
+fn inject_platform_unicode_text(text: &str) -> bool {
+    #[cfg(windows)]
+    {
+        return win_os_input::unicode_text(text);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        false
+    }
+}
+
+fn capture_platform_monitor_jpeg(
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+    max_width: u32,
+    jpeg_quality: u8,
+    prev_sig: Option<u64>,
+    force_encode: bool,
+) -> Option<(u32, u32, u64, Option<Vec<u8>>)> {
+    #[cfg(windows)]
+    {
+        return win_os_input::capture_monitor_jpeg(
+            mon_x,
+            mon_y,
+            mon_w,
+            mon_h,
+            max_width,
+            jpeg_quality,
+            prev_sig,
+            force_encode,
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (mon_x, mon_y, mon_w, mon_h, max_width, jpeg_quality, prev_sig, force_encode);
+        None
     }
 }
