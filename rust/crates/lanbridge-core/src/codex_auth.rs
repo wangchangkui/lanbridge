@@ -377,6 +377,7 @@ pub struct CodexUsage {
 #[derive(Debug, Clone)]
 pub struct CodexResponseResult {
     pub text: String,
+    pub reasoning: String,
     pub tool_calls: Vec<CodexToolCall>,
     pub usage: Option<CodexUsage>,
 }
@@ -384,6 +385,8 @@ pub struct CodexResponseResult {
 pub fn parse_codex_sse(sse: &str) -> Result<CodexResponseResult, String> {
     let mut text_deltas = String::new();
     let mut final_output_text = String::new();
+    let mut reasoning_deltas = String::new();
+    let mut final_reasoning = String::new();
     let mut tool_calls: Vec<CodexToolCall> = Vec::new();
     let mut seen_call_ids = Vec::<String>::new();
     let mut usage: Option<CodexUsage> = None;
@@ -412,6 +415,11 @@ pub fn parse_codex_sse(sse: &str) -> Result<CodexResponseResult, String> {
             "response.output_text.delta" => {
                 if let Some(d) = ev.get("delta").and_then(|v| v.as_str()) {
                     text_deltas.push_str(d);
+                }
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                if let Some(d) = ev.get("delta").and_then(|v| v.as_str()) {
+                    reasoning_deltas.push_str(d);
                 }
             }
             "response.output_item.done" => {
@@ -478,6 +486,18 @@ pub fn parse_codex_sse(sse: &str) -> Result<CodexResponseResult, String> {
                                     }
                                 }
                             }
+                            "reasoning" => {
+                                if let Some(parts) = item.get("summary").and_then(|v| v.as_array()) {
+                                    for p in parts {
+                                        if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                                            if !final_reasoning.is_empty() {
+                                                final_reasoning.push('\n');
+                                            }
+                                            final_reasoning.push_str(t);
+                                        }
+                                    }
+                                }
+                            }
                             "function_call" => {
                                 let call_id = item
                                     .get("call_id")
@@ -508,8 +528,14 @@ pub fn parse_codex_sse(sse: &str) -> Result<CodexResponseResult, String> {
     } else {
         text_deltas
     };
+    let reasoning = if !final_reasoning.trim().is_empty() {
+        final_reasoning
+    } else {
+        reasoning_deltas
+    };
     Ok(CodexResponseResult {
         text,
+        reasoning,
         tool_calls,
         usage,
     })

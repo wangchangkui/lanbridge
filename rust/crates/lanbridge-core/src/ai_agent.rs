@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::ai_guides::{PromptGuide, PromptGuideStore, PromptGuidesSummary};
 use crate::codex_auth::CodexAuthService;
 use crate::db::Database;
 use crate::events::EventBus;
@@ -23,12 +24,15 @@ pub const AI_PERMISSION_DB_KEY: &str = "ai_operation_permission_v1";
 pub const AI_SYSTEM_PROMPT_DB_KEY: &str = "ai_system_prompt_v1";
 const SYSTEM_PROMPT_UNSET_SENTINEL: &str = "__LANBRIDGE_UNSET__";
 const MAX_SYSTEM_PROMPT_CHARS: usize = 4000;
+const MAX_LOADED_GUIDES: usize = 6;
+const MAX_LOADED_GUIDES_CHARS: usize = 12_000;
 pub const DEFAULT_AI_SYSTEM_PROMPT: &str = r#"执行桌面任务时请优先遵循以下高效习惯：
-1. 复用已运行软件，避免重复启动：需要操作某个应用时，先用 `list_windows` 检查是否已在运行；若窗口未显示，优先查看底部任务栏图标以及右下角系统托盘/隐藏图标区（`^`）中是否有对应图标可点击唤醒，不要动辄重新启动。
-2. 善用当前平台快捷键：Windows 优先考虑 `Alt+Tab`（切换窗口）、`Win+D`（显示桌面）、`Win+S`（搜索）、`Ctrl+L` / `Alt+D`（浏览器地址栏）、`Ctrl+T` / `Ctrl+W` / `Ctrl+F`（标签页与页内查找）、`Ctrl+C/V/A`、`Alt+F4`、`Esc`；macOS 对应使用 `Cmd` 组合键。
-3. 先观察再行动，减少盲点：点击或输入前先确认目标窗口已聚焦；文本或控件能定位时优先用 `ui_tree`/`find`/`click_text`，界面加载或游戏/应用启动时耐心等待页面稳定后再判断失败。
-4. 失败立即换思路：同一操作未生效时先核对窗口状态或弹窗遮挡（例如登录框、更新提示、托盘最小化），不要原样重复点击或重复搜索。
-5. 谨慎与可验证：涉及删除、付款、退出未保存文档或修改系统关键设置前先确认意图；完成每一步后核对画面或文本结果，再向用户简洁汇报实际看到的结论。"#;
+1. 先查专属提示词：开始任务或切换到新软件/网页时，若上下文提供了「可用的软件/页面提示词」清单且存在匹配条目，先调用 `guides`（`action: "read"`）读取并记住其要点，再执行操作；清单为空或无匹配项时无需调用。指南仅供先验参考，若与当前界面版本不符，以实际观察为准。
+2. 复用已运行软件，避免重复启动：需要操作某个应用时，先用 `list_windows` 检查是否已在运行；若窗口未显示，优先查看底部任务栏图标以及右下角系统托盘/隐藏图标区（`^`）中是否有对应图标可点击唤醒，不要动辄重新启动。
+3. 善用当前平台快捷键：Windows 优先考虑 `Alt+Tab`（切换窗口）、`Win+D`（显示桌面）、`Win+S`（搜索）、`Ctrl+L` / `Alt+D`（浏览器地址栏）、`Ctrl+T` / `Ctrl+W` / `Ctrl+F`（标签页与页内查找）、`Ctrl+C/V/A`、`Alt+F4`、`Esc`；macOS 对应使用 `Cmd` 组合键。
+4. 先观察再行动，减少盲点：点击或输入前先确认目标窗口已聚焦；文本或控件能定位时优先用 `ui_tree`/`find`/`click_text`，界面加载或游戏/应用启动时耐心等待页面稳定后再判断失败。
+5. 失败立即换思路：同一操作未生效时先核对窗口状态或弹窗遮挡（例如登录框、更新提示、托盘最小化），不要原样重复点击或重复搜索。
+6. 谨慎与可验证：涉及删除、付款、退出未保存文档或修改系统关键设置前先确认意图；完成每一步后核对画面或文本结果，再向用户简洁汇报实际看到的结论。"#;
 pub const ENGINE_NAME: &str = "native-cu";
 
 pub fn compose_initial_task_prompt(custom_prompt: &str, instruction: &str) -> String {
@@ -38,6 +42,22 @@ pub fn compose_initial_task_prompt(custom_prompt: &str, instruction: &str) -> St
     } else {
         format!("【系统提示词】\n{cp}\n\n【任务目标】\n{instruction}")
     }
+}
+
+fn compose_system_prompt(
+    base: &str,
+    guide_index: &str,
+    loaded_guides: &str,
+    ledger: &str,
+) -> String {
+    let mut sections = vec![base];
+    for extra in [guide_index, loaded_guides, ledger] {
+        let trimmed = extra.trim();
+        if !trimmed.is_empty() {
+            sections.push(trimmed);
+        }
+    }
+    sections.join("\n\n")
 }
 /// 0 means unlimited turns: the AI decides when the task is complete (user can stop anytime).
 const MAX_STEPS: usize = 0;
@@ -330,6 +350,7 @@ pub struct AiAgentService {
     db: Database,
     bus: EventBus,
     codex: CodexAuthService,
+    guides: PromptGuideStore,
     http: reqwest::Client,
     state: Arc<Mutex<TaskState>>,
     frames: Arc<Mutex<HashMap<String, Vec<u8>>>>,
@@ -384,6 +405,7 @@ impl AiAgentService {
     pub fn new(db: Database, remote: RemoteDesktopService, bus: EventBus) -> Self {
         let _ = remote;
         let codex = CodexAuthService::new(&db.data_dir);
+        let guides = PromptGuideStore::open(&db.data_dir);
         let allow_all = db.get_kv(AI_PERMISSION_DB_KEY, "ask") == "all";
         let mut init = TaskState::default();
         init.allow_all = allow_all;
@@ -391,6 +413,7 @@ impl AiAgentService {
             db,
             bus,
             codex,
+            guides,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(90))
                 .build()
@@ -404,6 +427,14 @@ impl AiAgentService {
 
     pub fn codex_auth(&self) -> &CodexAuthService {
         &self.codex
+    }
+
+    pub fn guides_summary(&self) -> PromptGuidesSummary {
+        self.guides.summary()
+    }
+
+    pub fn open_guides_dir(&self) -> Result<(), String> {
+        self.guides.open_dir_in_os()
     }
 
     fn load_raw_config(&self) -> RawAiConfig {
@@ -488,6 +519,7 @@ impl AiAgentService {
             "codex_accounts": self.codex.list_accounts(),
             "system_prompt": sys_prompt,
             "default_system_prompt": DEFAULT_AI_SYSTEM_PROMPT,
+            "guides": self.guides.summary(),
         })
     }
 
@@ -1180,7 +1212,13 @@ impl AiAgentService {
             if let Some(s) = state {
                 g.state = s.to_string();
             }
-            if kind == "thought" || kind == "action" || kind == "info" {
+            let has_step_thought = g
+                .logs
+                .iter()
+                .rev()
+                .take_while(|e| e.step == step)
+                .any(|e| e.kind == "thought");
+            if kind == "thought" || kind == "info" || (kind == "action" && !has_step_thought) {
                 g.thought = text.clone();
             }
             let entry = StepEntry {
@@ -1402,6 +1440,7 @@ impl AiAgentService {
             return Ok(LlmTurn {
                 assistant_message: Value::Null,
                 text: res.text,
+                reasoning: res.reasoning,
                 tool_calls,
                 usage: res.usage.map(|u| TokenUsage {
                     input_tokens: u.input_tokens,
@@ -1525,8 +1564,16 @@ impl AiAgentService {
             Some("thinking"),
         );
 
+        let initial_monitor = {
+            let mid = self.state.lock().unwrap().monitor_id;
+            if mid > 0 {
+                Some((mid + 1) as usize)
+            } else {
+                None
+            }
+        };
         let mut cu = tokio::select! {
-            res = NativeCuSession::start(&self.db.data_dir, memory.clone()) => match res {
+            res = NativeCuSession::start_with_monitor(&self.db.data_dir, memory.clone(), initial_monitor) => match res {
                 Ok(c) => c,
                 Err(e) => {
                     self.fail_task(0, e, started_at);
@@ -1546,6 +1593,8 @@ impl AiAgentService {
             openai_tools()
         };
         let base_sys_prompt = system_instructions(&memory);
+        let guide_index = self.guides.render_index();
+        let guide_count = self.guides.list().len();
         let custom_sys_prompt = self.get_system_prompt();
         let initial_user_prompt = compose_initial_task_prompt(&custom_sys_prompt, &instruction);
         let mut tracker = TaskTracker::default();
@@ -1563,9 +1612,17 @@ impl AiAgentService {
         } else {
             "已随首条消息注入系统提示词（仅一次）"
         };
+        let guide_note = if guide_count == 0 {
+            "无软件提示词"
+        } else {
+            "已附软件提示词索引"
+        };
         self.push_log(
             0,
-            format!("原生 helper 已就绪（{prompt_note} · 无轮数上限 · 步骤进度账本 · 防重复提醒）"),
+            format!(
+                "原生 helper 已就绪（{prompt_note} · {guide_note} {} 份 · 无轮数上限 · 步骤进度账本 · 防重复提醒）",
+                guide_count
+            ),
             "info",
             None,
         );
@@ -1585,12 +1642,10 @@ impl AiAgentService {
             }
             self.emit_state();
 
+            let loaded_guides = tracker.render_loaded_guides();
             let ledger = tracker.render_ledger();
-            let sys_prompt = if ledger.is_empty() {
-                base_sys_prompt.clone()
-            } else {
-                format!("{base_sys_prompt}\n\n{ledger}")
-            };
+            let sys_prompt =
+                compose_system_prompt(&base_sys_prompt, &guide_index, &loaded_guides, &ledger);
 
             let turn_t0 = Instant::now();
             let turn = tokio::select! {
@@ -1609,21 +1664,32 @@ impl AiAgentService {
             let action_names: String = turn
                 .tool_calls
                 .iter()
-                .map(|tc| {
-                    tc.arguments
-                        .get("action")
-                        .and_then(|v| v.as_str())
-                        .map(|a| format!("{}.{a}", tc.name))
-                        .unwrap_or_else(|| tc.name.clone())
-                })
+                .map(describe_tool_call_brief)
                 .collect::<Vec<_>>()
                 .join(", ");
+            let raw_thought = if !turn.text.trim().is_empty() {
+                turn.text.trim()
+            } else {
+                turn.reasoning.trim()
+            };
+            let model_thought = if !raw_thought.is_empty() {
+                raw_thought.to_string()
+            } else if !action_names.is_empty() {
+                format!("执行：{action_names}")
+            } else {
+                String::new()
+            };
+            let final_text = if !turn.text.trim().is_empty() {
+                turn.text.trim()
+            } else {
+                turn.reasoning.trim()
+            };
             self.push_model_log(
                 step,
                 turn_ms,
-                &turn.text,
+                &model_thought,
                 if action_names.is_empty() { "完成" } else { &action_names },
-                if turn.tool_calls.is_empty() { &turn.text } else { "" },
+                if turn.tool_calls.is_empty() { final_text } else { "" },
                 "",
                 turn.usage.as_ref(),
             );
@@ -1644,30 +1710,45 @@ impl AiAgentService {
                     }));
                 }
             } else {
-                messages.push(turn.assistant_message);
+                let mut assistant_msg = turn.assistant_message;
+                // Official DeepSeek thinking-with-tools API requires reasoning_content on assistant tool-call turns.
+                if !turn.tool_calls.is_empty()
+                    && !turn.reasoning.is_empty()
+                    && (prof.base_url.to_ascii_lowercase().contains("deepseek.com")
+                        || prof.model.to_ascii_lowercase().contains("reasoner"))
+                {
+                    if let Some(obj) = assistant_msg.as_object_mut() {
+                        obj.entry("reasoning_content".to_string())
+                            .or_insert_with(|| json!(turn.reasoning));
+                    }
+                }
+                messages.push(assistant_msg);
             }
-            if !turn.text.trim().is_empty() {
-                self.push_log(
-                    step,
-                    summarize_text(&turn.text, 240),
-                    if turn.tool_calls.is_empty() {
-                        "completed"
-                    } else {
-                        "thought"
-                    },
-                    None,
-                );
-            }
-
             if turn.tool_calls.is_empty() {
-                let summary = if turn.text.trim().is_empty() {
+                if !final_text.is_empty() {
+                    self.push_log(
+                        step,
+                        summarize_text(final_text, 320),
+                        "completed",
+                        None,
+                    );
+                }
+                let summary = if final_text.is_empty() {
                     "任务已完成".to_string()
                 } else {
-                    turn.text.trim().to_string()
+                    final_text.to_string()
                 };
                 cu.shutdown().await;
                 self.finish_task(step, summary, started_at);
                 return;
+            }
+            if !raw_thought.is_empty() {
+                self.push_log(
+                    step,
+                    summarize_text(raw_thought, 320),
+                    "thought",
+                    None,
+                );
             }
 
             let mut anthropic_results: Vec<Value> = Vec::new();
@@ -1678,12 +1759,7 @@ impl AiAgentService {
                     cu.shutdown().await;
                     return;
                 }
-                let action_label = tc
-                    .arguments
-                    .get("action")
-                    .and_then(|v| v.as_str())
-                    .map(|a| format!("{}.{a}", tc.name))
-                    .unwrap_or_else(|| tc.name.clone());
+                let action_label = describe_tool_call_brief(&tc);
                 self.push_log(
                     step,
                     format!("调用 {action_label}"),
@@ -1707,6 +1783,8 @@ impl AiAgentService {
                     }
                     self.emit_state();
                     out
+                } else if tc.name == "guides" {
+                    tracker.handle_guides_tool(&self.guides, &tc.arguments)
                 } else {
                     tokio::select! {
                         res = cu.execute_tool(&tc.name, &tc.arguments) => res,
@@ -1729,6 +1807,9 @@ impl AiAgentService {
                 {
                     let mut g = self.state.lock().unwrap();
                     g.tool_calls += 1;
+                    if !call_res.jpeg_images.is_empty() {
+                        g.monitor_id = cu.last_monitor_zero_based();
+                    }
                     g.elapsed_ms = started_at.elapsed().as_millis() as u64;
                     g.updated_at = now_f64();
                 }
@@ -1902,6 +1983,7 @@ struct PlanItem {
 
 const STUCK_NO_CHANGE_LIMIT: usize = 5;
 const STUCK_BLOCKED_CLICK_LIMIT: usize = 3;
+const STUCK_ERROR_STREAK_LIMIT: usize = 8;
 const FRAME_UNCHANGED_MAD_THRESHOLD: f32 = 1.2;
 
 fn frame_thumb(jpeg: &[u8]) -> Option<Vec<u8>> {
@@ -1925,7 +2007,7 @@ fn frame_mad(a: &[u8], b: &[u8]) -> f32 {
 }
 
 fn is_click_tool_call(name: &str, args: &Value) -> bool {
-    if name == "plan" || name == "memory" {
+    if name == "plan" || name == "memory" || name == "guides" {
         return false;
     }
     let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
@@ -1945,7 +2027,7 @@ fn is_click_tool_call(name: &str, args: &Value) -> bool {
 }
 
 fn is_mutating_tool_call(name: &str, args: &Value) -> bool {
-    if name == "plan" || name == "memory" {
+    if name == "plan" || name == "memory" || name == "guides" {
         return false;
     }
     let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
@@ -1956,7 +2038,16 @@ fn is_mutating_tool_call(name: &str, args: &Value) -> bool {
             .map(|steps| {
                 steps.iter().any(|s| {
                     let sa = s.get("action").and_then(|v| v.as_str()).unwrap_or("");
-                    !matches!(sa, "" | "screenshot" | "sleep" | "ui_tree" | "find" | "list_windows" | "clipboard_get")
+                    !matches!(
+                        sa,
+                        "" | "screenshot"
+                            | "sleep"
+                            | "ui_tree"
+                            | "find"
+                            | "list_windows"
+                            | "list_monitors"
+                            | "clipboard_get"
+                    )
                 })
             })
             .unwrap_or(false);
@@ -1974,13 +2065,22 @@ fn is_mutating_tool_call(name: &str, args: &Value) -> bool {
             | "key"
             | "type"
             | "focus_app"
+            | "move_window"
             | "open"
     )
+}
+
+#[derive(Debug, Clone)]
+struct LoadedGuide {
+    id: String,
+    name: String,
+    body: String,
 }
 
 #[derive(Debug, Default)]
 struct TaskTracker {
     plan: Vec<PlanItem>,
+    loaded_guides: Vec<LoadedGuide>,
     failed_attempts: Vec<String>,
     recent_sigs: VecDeque<String>,
     repeat_warning: Option<String>,
@@ -1988,6 +2088,8 @@ struct TaskTracker {
     had_mutation_since_shot: bool,
     no_change_rounds: usize,
     blocked_click_streak: usize,
+    consecutive_errors: usize,
+    last_error_reason: String,
 }
 
 fn call_signature(name: &str, args: &Value) -> String {
@@ -1995,6 +2097,8 @@ fn call_signature(name: &str, args: &Value) -> String {
     let txt = args
         .get("text")
         .or_else(|| args.get("app"))
+        .or_else(|| args.get("id"))
+        .or_else(|| args.get("query"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim()
@@ -2027,7 +2131,11 @@ fn call_signature(name: &str, args: &Value) -> String {
         }
     }
     if short_txt.is_empty() {
-        format!("{name}.{act}")
+        if let Some(mon) = args.get("monitor").and_then(|v| v.as_u64()) {
+            format!("{name}.{act}(mon={mon})")
+        } else {
+            format!("{name}.{act}")
+        }
     } else {
         format!("{name}.{act}({short_txt})")
     }
@@ -2120,6 +2228,132 @@ impl TaskTracker {
         }
     }
 
+    fn handle_guides_tool(&mut self, store: &PromptGuideStore, args: &Value) -> ToolOutput {
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("list")
+            .trim()
+            .to_ascii_lowercase();
+        match action.as_str() {
+            "list" => {
+                let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let val = store.list_tool_json(query);
+                ToolOutput {
+                    is_error: false,
+                    text: serde_json::to_string_pretty(&val).unwrap_or_default(),
+                    jpeg_images: Vec::new(),
+                }
+            }
+            "read" => {
+                let raw_id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                match store.read(raw_id) {
+                    Ok(guide) => {
+                        let (already_same, evicted) = self.pin_guide(&guide);
+                        if already_same {
+                            return ToolOutput {
+                                is_error: false,
+                                text: format!(
+                                    "提示词指南「{}」（`{}`）已在本次任务中加载并固定于系统上下文，无需重复读取。",
+                                    guide.meta.name, guide.meta.id
+                                ),
+                                jpeg_images: Vec::new(),
+                            };
+                        }
+                        let mut notes = vec![
+                            "已固定记住，本任务内不会因历史精简而丢失；若与当前界面版本不符，以实际观察为准。".to_string(),
+                        ];
+                        if guide.truncated {
+                            notes.push(format!(
+                                "文件正文较长，已按上限 {} 字符截断。",
+                                crate::ai_guides::MAX_GUIDE_BODY_CHARS
+                            ));
+                        }
+                        if !evicted.is_empty() {
+                            notes.push(format!(
+                                "已加载指南达到上限，已移除较早条目：{}",
+                                evicted.join(", ")
+                            ));
+                        }
+                        ToolOutput {
+                            is_error: false,
+                            text: format!(
+                                "# 提示词指南：{} (`{}`)\n（{}）\n\n{}",
+                                guide.meta.name,
+                                guide.meta.id,
+                                notes.join(" "),
+                                guide.body
+                            ),
+                            jpeg_images: Vec::new(),
+                        }
+                    }
+                    Err(e) => ToolOutput {
+                        is_error: true,
+                        text: e,
+                        jpeg_images: Vec::new(),
+                    },
+                }
+            }
+            other => ToolOutput {
+                is_error: true,
+                text: format!("未知 guides action：{other}（仅支持 list / read）"),
+                jpeg_images: Vec::new(),
+            },
+        }
+    }
+
+    fn pin_guide(&mut self, guide: &PromptGuide) -> (bool, Vec<String>) {
+        if let Some(existing) = self
+            .loaded_guides
+            .iter_mut()
+            .find(|g| g.id.eq_ignore_ascii_case(&guide.meta.id))
+        {
+            if existing.body == guide.body && existing.name == guide.meta.name {
+                return (true, Vec::new());
+            }
+            existing.name = guide.meta.name.clone();
+            existing.body = guide.body.clone();
+            return (false, Vec::new());
+        }
+
+        let new_chars = guide.body.chars().count();
+        let mut evicted = Vec::new();
+        while !self.loaded_guides.is_empty() {
+            let total_chars: usize = self
+                .loaded_guides
+                .iter()
+                .map(|g| g.body.chars().count())
+                .sum();
+            if self.loaded_guides.len() < MAX_LOADED_GUIDES
+                && total_chars + new_chars <= MAX_LOADED_GUIDES_CHARS
+            {
+                break;
+            }
+            evicted.push(self.loaded_guides.remove(0).id);
+        }
+
+        self.loaded_guides.push(LoadedGuide {
+            id: guide.meta.id.clone(),
+            name: guide.meta.name.clone(),
+            body: guide.body.clone(),
+        });
+        (false, evicted)
+    }
+
+    fn render_loaded_guides(&self) -> String {
+        if self.loaded_guides.is_empty() {
+            return String::new();
+        }
+        let mut lines = vec![
+            "【本次任务已加载的软件/页面提示词（始终保留，不受历史精简影响；若与当前界面不符，以实际画面为准）】"
+                .to_string(),
+        ];
+        for g in &self.loaded_guides {
+            lines.push(format!("### {} (`{}`)\n{}", g.name, g.id, g.body));
+        }
+        lines.join("\n\n")
+    }
+
     fn record_call(&mut self, name: &str, args: &Value, is_error: bool, result_text: &str) {
         let sig = call_signature(name, args);
         let mutating = is_mutating_tool_call(name, args);
@@ -2133,6 +2367,8 @@ impl TaskTracker {
         }
         if is_error {
             let reason = summarize_text(result_text, 100);
+            self.consecutive_errors += 1;
+            self.last_error_reason = reason.clone();
             let entry = format!("{sig} → {reason}");
             if !self.failed_attempts.iter().any(|x| x == &entry) {
                 if self.failed_attempts.len() >= 16 {
@@ -2140,6 +2376,8 @@ impl TaskTracker {
                 }
                 self.failed_attempts.push(entry);
             }
+        } else {
+            self.consecutive_errors = 0;
         }
         if self.recent_sigs.len() >= 10 {
             self.recent_sigs.pop_front();
@@ -2149,8 +2387,10 @@ impl TaskTracker {
         // Warn when the same action (or search cycle) repeats in recent calls.
         let is_read_only = sig.ends_with(".ui_tree")
             || sig.ends_with(".list_windows")
-            || sig.ends_with(".screenshot")
-            || sig.starts_with("memory.");
+            || sig.ends_with(".list_monitors")
+            || sig.contains(".screenshot")
+            || sig.starts_with("memory.")
+            || sig.starts_with("guides.");
         let count = self.recent_sigs.iter().filter(|s| *s == &sig).count();
         let threshold = if is_read_only { 3 } else { 2 };
         if count >= threshold {
@@ -2189,6 +2429,12 @@ impl TaskTracker {
             return Some(format!(
                 "已自动中止任务：连续 {} 次点击被拦截，真实鼠标未能移动到目标位置（目标窗口可能以管理员权限运行）。请右键「以管理员身份运行」LanBridge 后重试，避免浪费 Token。",
                 self.blocked_click_streak
+            ));
+        }
+        if self.consecutive_errors >= STUCK_ERROR_STREAK_LIMIT {
+            return Some(format!(
+                "已自动中止任务：连续 {} 次工具调用报错（最近错误：{}），为避免继续浪费 Token 已主动结束。",
+                self.consecutive_errors, self.last_error_reason
             ));
         }
         if self.no_change_rounds >= STUCK_NO_CHANGE_LIMIT {
@@ -2361,8 +2607,99 @@ struct ParsedToolCall {
 struct LlmTurn {
     assistant_message: Value,
     text: String,
+    reasoning: String,
     tool_calls: Vec<ParsedToolCall>,
     usage: Option<TokenUsage>,
+}
+
+fn describe_tool_call_brief(tc: &ParsedToolCall) -> String {
+    let args = &tc.arguments;
+    let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let base = if act.is_empty() {
+        tc.name.clone()
+    } else {
+        format!("{}.{act}", tc.name)
+    };
+    if tc.name == "computer" && act == "run_script" {
+        if let Some(wf) = args.get("workflow").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            return format!("{base}(workflow={wf})");
+        }
+        if let Some(steps) = args.get("steps").and_then(|v| v.as_array()) {
+            let preview: Vec<String> = steps
+                .iter()
+                .take(4)
+                .map(|s| {
+                    let sa = s.get("action").and_then(|v| v.as_str()).unwrap_or("?");
+                    if let Some(t) = s
+                        .get("text")
+                        .or_else(|| s.get("app"))
+                        .and_then(|v| v.as_str())
+                        .filter(|x| !x.trim().is_empty())
+                    {
+                        if sa == "clipboard_set" || sa == "type" || sa == "paste" {
+                            sa.to_string()
+                        } else {
+                            format!("{sa}({})", summarize_text(t.trim(), 14))
+                        }
+                    } else {
+                        sa.to_string()
+                    }
+                })
+                .collect();
+            let more = if steps.len() > 4 { " → …" } else { "" };
+            return format!("{base}({}步: {}{more})", steps.len(), preview.join(" → "));
+        }
+    }
+    if let Some(id) = args.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        return format!("{base}({id})");
+    }
+    if let Some(app) = args.get("app").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        return format!("{base}({})", summarize_text(app.trim(), 24));
+    }
+    if let Some(t) = args.get("text").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if !matches!(act, "clipboard_set" | "type" | "paste") {
+            return format!("{base}({})", summarize_text(t.trim(), 24));
+        }
+    }
+    if let Some(coord) = args.get("coordinate").and_then(|v| v.as_array()) {
+        if coord.len() >= 2 {
+            if let (Some(x), Some(y)) = (coord[0].as_f64(), coord[1].as_f64()) {
+                return format!("{base}@[{x:.0},{y:.0}]");
+            }
+        }
+    }
+    if let Some(mon) = args.get("monitor").and_then(|v| v.as_u64()) {
+        return format!("{base}(屏{mon})");
+    }
+    base
+}
+
+fn split_think_and_text(raw_content: &str, extra_reasoning: &str) -> (String, String) {
+    let mut text = raw_content.to_string();
+    let mut thinks: Vec<String> = Vec::new();
+    let ext = extra_reasoning.trim();
+    if !ext.is_empty() {
+        thinks.push(ext.to_string());
+    }
+    while let Some(a) = text.find("<think>") {
+        if let Some(rel_b) = text[a + "<think>".len()..].find("</think>") {
+            let inner_start = a + "<think>".len();
+            let inner_end = inner_start + rel_b;
+            let inner = text[inner_start..inner_end].trim();
+            if !inner.is_empty() {
+                thinks.push(inner.to_string());
+            }
+            text.replace_range(a..inner_end + "</think>".len(), "");
+        } else {
+            let inner = text[a + "<think>".len()..].trim();
+            if !inner.is_empty() {
+                thinks.push(inner.to_string());
+            }
+            text.truncate(a);
+            break;
+        }
+    }
+    (text.trim().to_string(), thinks.join("\n"))
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -2377,11 +2714,45 @@ fn parse_openai_turn(resp: &Value) -> Result<LlmTurn, String> {
     let msg = resp
         .pointer("/choices/0/message")
         .ok_or_else(|| format!("OpenAI 响应缺少 choices[0].message: {resp}"))?;
-    let text = msg
-        .get("content")
+    let mut raw_content = String::new();
+    let mut raw_reasoning = msg
+        .get("reasoning_content")
+        .or_else(|| msg.get("reasoning"))
+        .or_else(|| msg.get("thought"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    match msg.get("content") {
+        Some(Value::String(s)) => raw_content.push_str(s),
+        Some(Value::Array(parts)) => {
+            for p in parts {
+                match p.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                    "thinking" | "reasoning" => {
+                        if let Some(t) = p
+                            .get("thinking")
+                            .or_else(|| p.get("text"))
+                            .and_then(|v| v.as_str())
+                        {
+                            if !raw_reasoning.is_empty() {
+                                raw_reasoning.push('\n');
+                            }
+                            raw_reasoning.push_str(t);
+                        }
+                    }
+                    _ => {
+                        if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                            if !raw_content.is_empty() {
+                                raw_content.push('\n');
+                            }
+                            raw_content.push_str(t);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let (text, reasoning) = split_think_and_text(&raw_content, &raw_reasoning);
     let mut tool_calls = Vec::new();
     if let Some(arr) = msg.get("tool_calls").and_then(|v| v.as_array()) {
         for (idx, tc) in arr.iter().enumerate() {
@@ -2429,6 +2800,7 @@ fn parse_openai_turn(resp: &Value) -> Result<LlmTurn, String> {
     Ok(LlmTurn {
         assistant_message,
         text,
+        reasoning,
         tool_calls,
         usage: TokenUsage::from_openai(resp),
     })
@@ -2440,12 +2812,24 @@ fn parse_anthropic_turn(resp: &Value) -> Result<LlmTurn, String> {
         .and_then(|v| v.as_array())
         .ok_or_else(|| format!("Anthropic 响应缺少 content 数组: {resp}"))?;
     let mut texts = Vec::new();
+    let mut reasonings = Vec::new();
     let mut tool_calls = Vec::new();
     for (idx, block) in blocks.iter().enumerate() {
         match block.get("type").and_then(|v| v.as_str()).unwrap_or("") {
             "text" => {
                 if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
                     texts.push(t.to_string());
+                }
+            }
+            "thinking" => {
+                if let Some(t) = block
+                    .get("thinking")
+                    .or_else(|| block.get("text"))
+                    .and_then(|v| v.as_str())
+                {
+                    if !t.trim().is_empty() {
+                        reasonings.push(t.trim().to_string());
+                    }
                 }
             }
             "tool_use" => {
@@ -2476,9 +2860,12 @@ fn parse_anthropic_turn(resp: &Value) -> Result<LlmTurn, String> {
             _ => {}
         }
     }
+    let (clean_text, merged_reasoning) =
+        split_think_and_text(&texts.join("\n"), &reasonings.join("\n"));
     Ok(LlmTurn {
         assistant_message: json!({ "role": "assistant", "content": blocks }),
-        text: texts.join("\n"),
+        text: clean_text,
+        reasoning: merged_reasoning,
         tool_calls,
         usage: TokenUsage::from_anthropic(resp),
     })
@@ -2554,10 +2941,50 @@ mod tests {
         });
         let turn = parse_openai_turn(&resp).unwrap();
         assert_eq!(turn.text, "先查看窗口树");
+        assert_eq!(turn.reasoning, "");
         assert_eq!(turn.tool_calls.len(), 2);
         assert_eq!(turn.tool_calls[0].arguments["action"], "ui_tree");
         assert!(turn.tool_calls[0].parse_error.is_none());
         assert!(turn.tool_calls[1].parse_error.is_some());
+
+        // DeepSeek / reasoning models return reasoning_content with empty content on tool turns.
+        let ds_resp = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "reasoning_content": "浏览器位于副屏2，我先切换到 Edge 并打开三角洲经济学页面。",
+                    "tool_calls": [{
+                        "id": "call_ds1",
+                        "type": "function",
+                        "function": {
+                            "name": "computer",
+                            "arguments": "{\"action\":\"focus_app\",\"app\":\"Microsoft Edge\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+        let ds_turn = parse_openai_turn(&ds_resp).unwrap();
+        assert_eq!(ds_turn.text, "");
+        assert!(ds_turn.reasoning.contains("副屏2"));
+        assert_eq!(
+            describe_tool_call_brief(&ds_turn.tool_calls[0]),
+            "computer.focus_app(Microsoft Edge)"
+        );
+
+        // Embedded <think>...</think> blocks are separated cleanly from visible text.
+        let think_resp = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "<think>核对制造台状态</think>已完成领取并开始新制造"
+                }
+            }]
+        });
+        let think_turn = parse_openai_turn(&think_resp).unwrap();
+        assert_eq!(think_turn.text, "已完成领取并开始新制造");
+        assert_eq!(think_turn.reasoning, "核对制造台状态");
     }
 
     #[test]
@@ -2751,6 +3178,70 @@ mod tests {
             .expect("clear system prompt");
         assert_eq!(svc.get_system_prompt(), "");
         assert_eq!(compose_initial_task_prompt("", "打开记事本"), "打开记事本");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn guides_tool_pins_loaded_guides_in_system_prompt_without_duplication() {
+        let tmp =
+            std::env::temp_dir().join(format!("lanbridge_agent_guides_{}", uuid::Uuid::new_v4()));
+        let store = PromptGuideStore::open(&tmp);
+        std::fs::write(
+            store.dir().join("wechat.md"),
+            "---\nname: 微信 PC 版\nmatch: 微信, wechat\ndescription: 微信操作要点\n---\n\n1. 先点托盘唤醒微信\n2. 发消息前核对会话标题",
+        )
+        .unwrap();
+        std::fs::write(
+            store.dir().join("excel.md"),
+            "---\nname: Excel\nmatch: excel, 表格\ndescription: 表格编辑要点\n---\n\n保存前检查公式计算结果",
+        )
+        .unwrap();
+
+        let mut tracker = TaskTracker::default();
+        let list_out = tracker.handle_guides_tool(&store, &json!({ "action": "list" }));
+        assert!(!list_out.is_error);
+        assert!(list_out.text.contains("wechat"));
+        assert!(list_out.text.contains("excel"));
+        assert_eq!(tracker.render_loaded_guides(), "");
+
+        let read_out = tracker.handle_guides_tool(
+            &store,
+            &json!({ "action": "read", "id": "wechat" }),
+        );
+        assert!(!read_out.is_error);
+        assert!(read_out.text.contains("先点托盘唤醒微信"));
+
+        // Re-reading an unchanged guide returns a compact acknowledgement.
+        let read_again = tracker.handle_guides_tool(
+            &store,
+            &json!({ "action": "read", "id": "wechat" }),
+        );
+        assert!(!read_again.is_error);
+        assert!(read_again.text.contains("无需重复读取"));
+
+        // Loaded guides remain pinned in composed system prompt even after compaction.
+        let pinned = tracker.render_loaded_guides();
+        let sys = compose_system_prompt("BASE", &store.render_index(), &pinned, "LEDGER");
+        assert!(sys.contains("BASE"));
+        assert!(sys.contains("id=`wechat`"));
+        assert!(sys.contains("先点托盘唤醒微信"));
+        assert!(sys.contains("LEDGER"));
+
+        // Different guide IDs do not collide in call signatures and are treated as read-only.
+        assert_ne!(
+            call_signature("guides", &json!({ "action": "read", "id": "wechat" })),
+            call_signature("guides", &json!({ "action": "read", "id": "excel" }))
+        );
+        assert!(!is_mutating_tool_call("guides", &json!({ "action": "read", "id": "wechat" })));
+        assert!(!is_click_tool_call("guides", &json!({ "action": "read", "id": "wechat" })));
+
+        // Bad path traversal id fails cleanly.
+        let bad = tracker.handle_guides_tool(
+            &store,
+            &json!({ "action": "read", "id": "../secret" }),
+        );
+        assert!(bad.is_error);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

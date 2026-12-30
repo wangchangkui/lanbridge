@@ -48,7 +48,15 @@ class HelperError : Exception {
 static class Native {
 	[StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
 	[StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+	[StructLayout(LayoutKind.Sequential)]
+	public struct MONITORINFO {
+		public int cbSize;
+		public RECT rcMonitor;
+		public RECT rcWork;
+		public uint dwFlags;
+	}
 	public delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
+	public delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
 
 	[DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
 	[DllImport("user32.dll")] public static extern uint GetDpiForSystem();
@@ -83,6 +91,11 @@ static class Native {
 	[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
 	[DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hwnd);
 	[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int cmd);
+	[DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hwnd);
+	[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+	[DllImport("user32.dll")] public static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
+	[DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+	[DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
 	[DllImport("user32.dll")] public static extern bool AttachThreadInput(uint attach, uint to, bool on);
 	[DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
 	[DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint count, INPUT[] inputs, int size);
@@ -105,6 +118,17 @@ static class Native {
 	public const uint SRCCOPY = 0x00CC0020;
 	public const uint CAPTUREBLT = 0x40000000;
 	public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+	public const uint MONITOR_DEFAULTTONEAREST = 2;
+	public const uint MONITORINFOF_PRIMARY = 1;
+	public const uint SWP_NOZORDER = 0x0004;
+}
+
+class MonInfo {
+	public int Id;
+	public IntPtr Handle;
+	public bool Primary;
+	public Rectangle Bounds;
+	public Rectangle Work;
 }
 
 /// One top-level window that belongs to an app the user can see.
@@ -178,12 +202,15 @@ static class Helper {
 			};
 		}
 		case "tree": return Tree(req);
+		case "windows": return WindowsList();
 		case "activate": return Activate(req);
+		case "movewindow": return MoveWindowToMonitor(req);
 		case "press": return Press(req);
 		case "hittest": return HitTest(req);
 		case "ocr": return Ocr(req, null);
 		case "ocrfind": return Ocr(req, Str(req, "text"));
 		case "thumb": return Thumb(req);
+		case "screenshot": return Screenshot(req);
 		case "pixel": return Pixel(req);
 		case "matchapp": {
 			// For the unit tests: which of `apps` ([[name, process, executable]]) `text` names
@@ -332,6 +359,174 @@ static class Helper {
 		} finally {
 			Native.CloseHandle(h);
 		}
+	}
+
+	static bool WindowFrame(IntPtr hwnd, out Native.RECT frame) {
+		if (Native.DwmGetWindowAttribute(hwnd, Native.DWMWA_EXTENDED_FRAME_BOUNDS, out frame, 16) == 0 && frame.Right > frame.Left && frame.Bottom > frame.Top) {
+			return true;
+		}
+		return Native.GetWindowRect(hwnd, out frame) && frame.Right > frame.Left && frame.Bottom > frame.Top;
+	}
+
+	static List<MonInfo> GetMonitors() {
+		var raw = new List<MonInfo>();
+		Native.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr hMon, IntPtr hdc, ref Native.RECT rc, IntPtr data) {
+			Native.MONITORINFO mi = new Native.MONITORINFO();
+			mi.cbSize = Marshal.SizeOf(typeof(Native.MONITORINFO));
+			if (Native.GetMonitorInfo(hMon, ref mi)) {
+				int mw = Math.Max(1, mi.rcMonitor.Right - mi.rcMonitor.Left);
+				int mh = Math.Max(1, mi.rcMonitor.Bottom - mi.rcMonitor.Top);
+				int ww = Math.Max(1, mi.rcWork.Right - mi.rcWork.Left);
+				int wh = Math.Max(1, mi.rcWork.Bottom - mi.rcWork.Top);
+				raw.Add(new MonInfo {
+					Handle = hMon,
+					Primary = (mi.dwFlags & Native.MONITORINFOF_PRIMARY) != 0 || (mi.rcMonitor.Left == 0 && mi.rcMonitor.Top == 0),
+					Bounds = new Rectangle(mi.rcMonitor.Left, mi.rcMonitor.Top, mw, mh),
+					Work = new Rectangle(mi.rcWork.Left, mi.rcWork.Top, ww, wh),
+				});
+			}
+			return true;
+		}, IntPtr.Zero);
+
+		if (raw.Count == 0) {
+			raw.Add(new MonInfo {
+				Id = 1,
+				Handle = IntPtr.Zero,
+				Primary = true,
+				Bounds = new Rectangle(0, 0, 1920, 1080),
+				Work = new Rectangle(0, 0, 1920, 1040),
+			});
+			return raw;
+		}
+
+		raw.Sort(delegate(MonInfo a, MonInfo b) {
+			int p = b.Primary.CompareTo(a.Primary);
+			if (p != 0) return p;
+			int x = a.Bounds.X.CompareTo(b.Bounds.X);
+			if (x != 0) return x;
+			return a.Bounds.Y.CompareTo(b.Bounds.Y);
+		});
+		for (int i = 0; i < raw.Count; i++) raw[i].Id = i + 1;
+		return raw;
+	}
+
+	static MonInfo MonitorOfWindow(IntPtr hwnd, List<MonInfo> mons) {
+		if (mons == null || mons.Count == 0) return null;
+		if (hwnd != IntPtr.Zero) {
+			IntPtr hm = Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST);
+			if (hm != IntPtr.Zero) {
+				for (int i = 0; i < mons.Count; i++) {
+					if (mons[i].Handle == hm) return mons[i];
+				}
+			}
+			Native.RECT r;
+			if (WindowFrame(hwnd, out r)) {
+				int cx = (r.Left + r.Right) / 2, cy = (r.Top + r.Bottom) / 2;
+				for (int i = 0; i < mons.Count; i++) {
+					if (mons[i].Bounds.Contains(cx, cy)) return mons[i];
+				}
+			}
+		}
+		return mons[0];
+	}
+
+	static Dictionary<string, object> WindowsList() {
+		var mons = GetMonitors();
+		var monOut = new List<Dictionary<string, object>>();
+		for (int i = 0; i < mons.Count; i++) {
+			MonInfo m = mons[i];
+			monOut.Add(new Dictionary<string, object> {
+				{ "id", m.Id },
+				{ "primary", m.Primary },
+				{ "x", (int)Math.Round(L(m.Bounds.X)) },
+				{ "y", (int)Math.Round(L(m.Bounds.Y)) },
+				{ "w", (int)Math.Round(L(m.Bounds.Width)) },
+				{ "h", (int)Math.Round(L(m.Bounds.Height)) },
+			});
+		}
+
+		IntPtr fg = Native.GetForegroundWindow();
+		IntPtr fgRoot = fg != IntPtr.Zero ? Native.GetAncestor(fg, Native.GA_ROOT) : IntPtr.Zero;
+		if (fgRoot == IntPtr.Zero) fgRoot = fg;
+		MonInfo fgMon = MonitorOfWindow(fgRoot, mons);
+
+		var wins = AppWindows();
+		var winOut = new List<Dictionary<string, object>>();
+		for (int i = 0; i < wins.Count && winOut.Count < 40; i++) {
+			AppWindow w = wins[i];
+			if (excludePid != 0 && w.Pid == excludePid) continue;
+			if (w.Title == "Program Manager") continue;
+			bool min = Native.IsIconic(w.Hwnd);
+			MonInfo wm = MonitorOfWindow(w.Hwnd, mons);
+			var item = new Dictionary<string, object> {
+				{ "app", w.Name },
+				{ "process", w.Process },
+				{ "title", w.Title },
+				{ "minimized", min },
+				{ "front", fgRoot != IntPtr.Zero && (w.Hwnd == fgRoot || SameApp(fgRoot, w)) },
+				{ "monitor", wm != null ? wm.Id : 1 },
+			};
+			Native.RECT rf;
+			if (!min && WindowFrame(w.Hwnd, out rf)) {
+				item["x"] = (int)Math.Round(L(rf.Left));
+				item["y"] = (int)Math.Round(L(rf.Top));
+				item["w"] = (int)Math.Round(L(rf.Right - rf.Left));
+				item["h"] = (int)Math.Round(L(rf.Bottom - rf.Top));
+			}
+			winOut.Add(item);
+		}
+
+		return new Dictionary<string, object> {
+			{ "monitors", monOut },
+			{ "foreground_monitor", fgMon != null ? fgMon.Id : 1 },
+			{ "windows", winOut },
+		};
+	}
+
+	static Dictionary<string, object> MoveWindowToMonitor(Dictionary<string, object> req) {
+		RequireDesktop();
+		var mons = GetMonitors();
+		int wantId = IntArg(req, "monitor", 1);
+		if (wantId < 1 || wantId > mons.Count) {
+			throw new HelperError("bad_monitor", "Invalid monitor " + wantId + " (available: 1.." + mons.Count + ")");
+		}
+		MonInfo dst = mons[wantId - 1];
+		AppWindow win = PickWindow(Str(req, "app"), Str(req, "window"));
+		MonInfo src = MonitorOfWindow(win.Hwnd, mons);
+
+		if (Native.IsIconic(win.Hwnd)) Native.ShowWindow(win.Hwnd, 9 /* SW_RESTORE */);
+		bool wasMax = Native.IsZoomed(win.Hwnd);
+		if (wasMax) Native.ShowWindow(win.Hwnd, 9 /* SW_RESTORE */);
+
+		Native.RECT cur;
+		if (!Native.GetWindowRect(win.Hwnd, out cur)) {
+			throw new HelperError("failed", "Could not read window bounds for " + win.Name);
+		}
+		int cw = Math.Max(200, cur.Right - cur.Left);
+		int ch = Math.Max(150, cur.Bottom - cur.Top);
+		int nw = Math.Min(cw, dst.Work.Width);
+		int nh = Math.Min(ch, dst.Work.Height);
+		int nx = dst.Work.X + Math.Max(0, (dst.Work.Width - nw) / 2);
+		int ny = dst.Work.Y + Math.Max(0, (dst.Work.Height - nh) / 2);
+
+		Native.SetWindowPos(win.Hwnd, IntPtr.Zero, nx, ny, nw, nh, Native.SWP_NOZORDER);
+		if (wasMax) Native.ShowWindow(win.Hwnd, 3 /* SW_MAXIMIZE */);
+		Native.SetForegroundWindow(win.Hwnd);
+
+		Native.RECT after;
+		WindowFrame(win.Hwnd, out after);
+		return new Dictionary<string, object> {
+			{ "moved", src == null || src.Id != dst.Id },
+			{ "from_monitor", src != null ? src.Id : 1 },
+			{ "monitor", dst.Id },
+			{ "monitor_count", mons.Count },
+			{ "app", win.Name },
+			{ "title", win.Title },
+			{ "x", (int)Math.Round(L(after.Left)) },
+			{ "y", (int)Math.Round(L(after.Top)) },
+			{ "w", (int)Math.Round(L(after.Right - after.Left)) },
+			{ "h", (int)Math.Round(L(after.Bottom - after.Top)) },
+		};
 	}
 
 	static bool IsCloaked(IntPtr hwnd) {
@@ -505,7 +700,15 @@ static class Helper {
 		if (ok && focus != win.Hwnd && Native.GetAncestor(focus, Native.GA_ROOT) != win.Hwnd) dialog = WindowText(focus);
 
 		Native.RECT frame;
-		var result = new Dictionary<string, object> { { "app", win.Name }, { "title", win.Title }, { "front", ok } };
+		var mons = GetMonitors();
+		MonInfo wm = MonitorOfWindow(win.Hwnd, mons);
+		var result = new Dictionary<string, object> {
+			{ "app", win.Name },
+			{ "title", win.Title },
+			{ "front", ok },
+			{ "monitor", wm != null ? wm.Id : 1 },
+			{ "monitor_count", mons.Count },
+		};
 		if (dialog != null) result["dialog"] = dialog;
 		if (!ok) {
 			// Windows won't let a normal process take the foreground from an elevated window (UIPI)
@@ -780,8 +983,16 @@ static class Helper {
 		walkCounter++;
 		walks[walkCounter] = w.Elements;
 		walks.Remove(walkCounter - 4);
+		var mons = GetMonitors();
+		MonInfo wm = MonitorOfWindow(win.Hwnd, mons);
 		var result = new Dictionary<string, object> {
-			{ "walk", walkCounter }, { "app", win.Name }, { "pid", (int)win.Pid }, { "nodes", w.Nodes }, { "truncated", w.Truncated },
+			{ "walk", walkCounter },
+			{ "app", win.Name },
+			{ "pid", (int)win.Pid },
+			{ "monitor", wm != null ? wm.Id : 1 },
+			{ "monitor_count", mons.Count },
+			{ "nodes", w.Nodes },
+			{ "truncated", w.Truncated },
 		};
 		if (w.Window.HasValue) {
 			Rect r = w.Window.Value;
@@ -927,14 +1138,9 @@ static class Helper {
 
 	static Bitmap Capture(Rectangle r) {
 		RequireDesktop();
-		if (excludePid != 0 && OverlayCovers(r)) {
-			try {
-				Bitmap clean = MagCapture.Capture(r, excludePid);
-				if (clean != null) return clean;
-			} catch (Exception) { }
-			// Fall back to a plain capture, overlay included
-		}
-
+		// overlay-helper sets WDA_EXCLUDEFROMCAPTURE (0x11), so DWM automatically omits the overlay
+		// from BitBlt across all monitors (including negative-origin secondary displays) without
+		// invoking Magnification.dll's unmanaged scaling callback (which can AV on multi-monitor rects).
 		IntPtr screen = Native.GetDC(IntPtr.Zero);
 		if (screen == IntPtr.Zero) throw new HelperError("capture_failed", "Screen capture failed: no screen DC");
 		IntPtr mem = Native.CreateCompatibleDC(screen);
@@ -980,6 +1186,102 @@ static class Helper {
 			Color c = b.GetPixel(0, 0);
 			return new Dictionary<string, object> { { "hex", string.Format("#{0:x2}{1:x2}{2:x2}", c.R, c.G, c.B) } };
 		}
+	}
+
+	static ImageCodecInfo jpegCodec;
+
+	static ImageCodecInfo JpegCodec() {
+		if (jpegCodec != null) return jpegCodec;
+		foreach (ImageCodecInfo c in ImageCodecInfo.GetImageEncoders()) {
+			if (string.Equals(c.MimeType, "image/jpeg", StringComparison.OrdinalIgnoreCase)) {
+				jpegCodec = c;
+				return c;
+			}
+		}
+		return null;
+	}
+
+	static byte[] EncodeJpeg(Bitmap bmp, long quality) {
+		using (var ms = new MemoryStream()) {
+			ImageCodecInfo codec = JpegCodec();
+			if (codec != null) {
+				using (var ep = new EncoderParameters(1)) {
+					ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
+					bmp.Save(ms, codec, ep);
+				}
+			} else {
+				bmp.Save(ms, ImageFormat.Jpeg);
+			}
+			return ms.ToArray();
+		}
+	}
+
+	static Dictionary<string, object> Screenshot(Dictionary<string, object> req) {
+		RequireDesktop();
+		var mons = GetMonitors();
+		MonInfo target = null;
+		double? monArg = Num(req, "monitor");
+		string appArg = Str(req, "app");
+		string winArg = Str(req, "window");
+
+		if (monArg.HasValue && (int)monArg.Value >= 1) {
+			int mid = (int)monArg.Value;
+			if (mid > mons.Count) {
+				throw new HelperError("bad_monitor", "显示器编号超界：" + mid + "（当前检测到 " + mons.Count + " 块屏幕，可用编号 1.." + mons.Count + "）");
+			}
+			target = mons[mid - 1];
+		} else if (!string.IsNullOrEmpty(appArg) || !string.IsNullOrEmpty(winArg)) {
+			AppWindow aw = PickWindow(appArg, winArg);
+			target = MonitorOfWindow(aw.Hwnd, mons);
+		} else {
+			IntPtr fg = Native.GetForegroundWindow();
+			IntPtr root = fg != IntPtr.Zero ? Native.GetAncestor(fg, Native.GA_ROOT) : IntPtr.Zero;
+			if (root == IntPtr.Zero) root = fg;
+			if (root != IntPtr.Zero && !Native.IsIconic(root)) {
+				uint fgPid;
+				Native.GetWindowThreadProcessId(root, out fgPid);
+				if (excludePid == 0 || fgPid != excludePid) {
+					target = MonitorOfWindow(root, mons);
+				}
+			}
+			if (target == null) target = mons[0];
+		}
+
+		int maxw = Math.Max(200, IntArg(req, "maxw", 1280));
+		long quality = (long)Math.Max(30, Math.Min(95, IntArg(req, "quality", 80)));
+		int outW, outH;
+		byte[] jpegBytes;
+
+		using (Bitmap full = Capture(target.Bounds)) {
+			if (full.Width > maxw) {
+				outW = maxw;
+				outH = Math.Max(1, (int)Math.Round((double)full.Height * maxw / full.Width));
+				using (var scaled = new Bitmap(outW, outH, PixelFormat.Format32bppArgb)) {
+					using (var g = Graphics.FromImage(scaled)) {
+						g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+						g.DrawImage(full, 0, 0, outW, outH);
+					}
+					jpegBytes = EncodeJpeg(scaled, quality);
+				}
+			} else {
+				outW = full.Width;
+				outH = full.Height;
+				jpegBytes = EncodeJpeg(full, quality);
+			}
+		}
+
+		return new Dictionary<string, object> {
+			{ "jpeg", Convert.ToBase64String(jpegBytes) },
+			{ "monitor", target.Id },
+			{ "primary", target.Primary },
+			{ "monitor_count", mons.Count },
+			{ "ox", (int)Math.Round(L(target.Bounds.X)) },
+			{ "oy", (int)Math.Round(L(target.Bounds.Y)) },
+			{ "lw", (int)Math.Round(L(target.Bounds.Width)) },
+			{ "lh", (int)Math.Round(L(target.Bounds.Height)) },
+			{ "iw", outW },
+			{ "ih", outH },
+		};
 	}
 
 	static Dictionary<string, object> Thumb(Dictionary<string, object> req) {

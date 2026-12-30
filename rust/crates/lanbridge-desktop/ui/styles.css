@@ -1057,3 +1057,175 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   resize: vertical;
   user-select: text;
 }
+
+.feature-prompts-section {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--color-border);
+}
+
+.feature-prompts-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.feature-prompts-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.feature-prompts-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-foreground);
+}
+
+.split-menu {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+  flex-shrink: 0;
+}
+
+.split-menu-main {
+  position: relative;
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.split-menu-toggle {
+  position: relative;
+  margin-left: -1px;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  padding: 0 8px;
+  min-width: 30px;
+}
+
+.split-menu-main:hover,
+.split-menu-main:focus-visible,
+.split-menu-toggle:hover,
+.split-menu-toggle:focus-visible,
+.split-menu-toggle[aria-expanded="true"] {
+  z-index: 2;
+}
+
+.split-menu-toggle[aria-expanded="true"] {
+  background: var(--color-muted);
+  border-color: var(--color-primary);
+  color: var(--color-primary);
+}
+
+.split-chevron {
+  transition: transform 160ms ease;
+}
+
+.split-menu-toggle[aria-expanded="true"] .split-chevron {
+  transform: rotate(180deg);
+}
+
+.dropdown-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 184px;
+  background: var(--color-card);
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.10), 0 2px 6px rgba(15, 23, 42, 0.05);
+  padding: 5px;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dropdown-menu[hidden] {
+  display: none;
+}
+
+.dropdown-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--color-foreground);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  padding: 7px 10px;
+  border-radius: 7px;
+}
+
+.dropdown-item svg {
+  color: var(--color-muted-foreground);
+  flex-shrink: 0;
+}
+
+.dropdown-item:hover,
+.dropdown-item:focus-visible {
+  background: var(--color-muted);
+  color: var(--color-primary);
+  outline: none;
+}
+
+.dropdown-item:hover svg,
+.dropdown-item:focus-visible svg {
+  color: var(--color-primary);
+}
+
+.guides-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+  max-height: 104px;
+  overflow-y: auto;
+}
+
+.guides-chips[hidden] {
+  display: none;
+}
+
+.guide-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  max-width: 240px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background);
+  color: var(--color-foreground);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.guide-chip svg {
+  color: var(--color-muted-foreground);
+  flex-shrink: 0;
+}
+
+.guide-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.guide-chip:hover {
+  border-color: var(--color-primary);
+  background: #eff6ff;
+  color: var(--color-primary);
+}
+
+.guide-chip:hover svg {
+  color: var(--color-primary);
+}

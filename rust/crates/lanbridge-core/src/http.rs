@@ -145,6 +145,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/remote/ws", get(api_remote_ws))
         // AI computer-use agent & voice transcription (Phase 4)
         .route("/api/ai/config", get(api_ai_config_get).post(api_ai_config_post))
+        .route("/api/ai/guides", get(api_ai_guides_get))
+        .route("/api/ai/guides/open", post(api_ai_guides_open))
         .route("/api/ai/models", post(api_ai_models))
         .route("/api/ai/test", post(api_ai_test))
         .route("/api/ai/status", get(api_ai_status))
@@ -1527,6 +1529,41 @@ async fn api_ai_config_post(
     match state.ai.update_config(&data) {
         Ok(cfg) => Json(json!({ "ok": true, "config": cfg })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_ai_guides_get(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+) -> Response {
+    if !client_is_loopback(ext.get::<ConnectInfo<SocketAddr>>()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "仅本机可用" })),
+        )
+            .into_response();
+    }
+    Json(json!({ "ok": true, "guides": state.ai.guides_summary() })).into_response()
+}
+
+async fn api_ai_guides_open(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+) -> Response {
+    if !client_is_loopback(ext.get::<ConnectInfo<SocketAddr>>()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "仅本机可用" })),
+        )
+            .into_response();
+    }
+    match state.ai.open_guides_dir() {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
     }
 }
 

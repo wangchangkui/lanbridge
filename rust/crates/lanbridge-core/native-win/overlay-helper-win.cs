@@ -63,6 +63,7 @@ static class Native {
 	[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
 	[DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out RECT value, int size);
 	[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
+	[DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint dwAffinity);
 }
 
 /// A value animated from one number to another over a time, eased.
@@ -169,6 +170,9 @@ class OverlayForm : Form {
 
 	protected override void OnShown(EventArgs e) {
 		base.OnShown(e);
+		// Let DWM exclude this HUD overlay from BitBlt/WGC captures natively (Win10 2004+ / Win11),
+		// avoiding Magnification.dll callbacks while keeping the overlay visible on the user's monitor.
+		try { Native.SetWindowDisplayAffinity(Handle, 0x00000011 /* WDA_EXCLUDEFROMCAPTURE */); } catch (Exception) { }
 		Render();
 		// A windowed (winexe) process: write to the raw handle, as Console's own writer may not be set up
 		try {

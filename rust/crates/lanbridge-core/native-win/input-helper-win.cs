@@ -131,7 +131,6 @@ class Win32Error : Exception {
 static class Player {
 	static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
 	static double scale = 1;
-	static int screenW = 1 << 16, screenH = 1 << 16;
 	static readonly Stopwatch clock = Stopwatch.StartNew();
 	static double Now() { return clock.Elapsed.TotalMilliseconds; }
 
@@ -139,8 +138,6 @@ static class Player {
 		try { Input.SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch (Exception) { }
 		try { scale = Input.GetDpiForSystem() / 96.0; } catch (Exception) { }
 		if (scale <= 0) scale = 1;
-		screenW = Input.GetSystemMetrics(78 /* SM_CXVIRTUALSCREEN */) + Input.GetSystemMetrics(76 /* SM_XVIRTUALSCREEN */);
-		screenH = Input.GetSystemMetrics(79 /* SM_CYVIRTUALSCREEN */) + Input.GetSystemMetrics(77 /* SM_YVIRTUALSCREEN */);
 		var stdin = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
 		var stdout = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
 		string line;
@@ -376,8 +373,13 @@ static class Player {
 			if (after.X != before.X || after.Y != before.Y) {
 				double sent = Math.Sqrt((double)dx * dx + (double)dy * dy);
 				double moved = Math.Sqrt(Math.Pow(after.X - before.X, 2) + Math.Pow(after.Y - before.Y, 2));
-				// Only moves well clear of the screen edge (where the cursor is clamped) teach the gain
-				if (sent >= 2 && after.X > 0 && after.Y > 0 && after.X < screenW - 1 && after.Y < screenH - 1) {
+				// Only moves well clear of the virtual-desktop edge (where the cursor is clamped) teach the gain.
+				// Virtual desktop origin can be negative when a secondary monitor sits left of or above primary.
+				int vx = Input.GetSystemMetrics(76 /* SM_XVIRTUALSCREEN */);
+				int vy = Input.GetSystemMetrics(77 /* SM_YVIRTUALSCREEN */);
+				int vr = vx + Input.GetSystemMetrics(78 /* SM_CXVIRTUALSCREEN */);
+				int vb = vy + Input.GetSystemMetrics(79 /* SM_CYVIRTUALSCREEN */);
+				if (sent >= 2 && after.X > vx && after.Y > vy && after.X < vr - 1 && after.Y < vb - 1) {
 					gain = Math.Max(0.2, Math.Min(8, 0.5 * gain + 0.5 * (moved / sent)));
 				}
 

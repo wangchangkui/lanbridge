@@ -9,6 +9,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use image::ImageEncoder;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -139,6 +140,7 @@ fn stderr_hint_from(tail: &Mutex<VecDeque<String>>) -> String {
 
 pub struct JsonLineHelper {
     name: &'static str,
+    exe: PathBuf,
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
@@ -148,6 +150,23 @@ pub struct JsonLineHelper {
 
 impl JsonLineHelper {
     pub fn spawn(name: &'static str, exe: &Path) -> Result<Self, String> {
+        let (child, stdin, stdout, stderr_tail) = Self::spawn_inner(name, exe)?;
+        Ok(Self {
+            name,
+            exe: exe.to_path_buf(),
+            child,
+            stdin: Some(stdin),
+            stdout,
+            next_id: 1,
+            stderr_tail,
+        })
+    }
+
+    fn spawn_inner(
+        name: &'static str,
+        exe: &Path,
+    ) -> Result<(Child, ChildStdin, BufReader<ChildStdout>, Arc<Mutex<VecDeque<String>>>), String>
+    {
         let mut cmd = Command::new(exe);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -183,45 +202,39 @@ impl JsonLineHelper {
                 }
             });
         }
-        Ok(Self {
-            name,
-            child,
-            stdin: Some(stdin),
-            stdout: BufReader::new(stdout),
-            next_id: 1,
-            stderr_tail,
-        })
+        Ok((child, stdin, BufReader::new(stdout), stderr_tail))
     }
 
-    pub async fn call(
-        &mut self,
-        cmd: &str,
-        mut args: Value,
-        timeout: Duration,
-    ) -> Result<Value, String> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let obj = args
-            .as_object_mut()
-            .ok_or_else(|| "helper args 必须是对象".to_string())?;
-        obj.insert("id".to_string(), json!(id));
-        obj.insert("cmd".to_string(), json!(cmd));
-        let mut line = serde_json::to_string(&args).map_err(|e| e.to_string())?;
-        line.push('\n');
+    fn respawn(&mut self) -> Result<(), String> {
+        self.stdin.take();
+        let _ = self.child.start_kill();
+        let (child, stdin, stdout, stderr_tail) = Self::spawn_inner(self.name, &self.exe)?;
+        self.child = child;
+        self.stdin = Some(stdin);
+        self.stdout = stdout;
+        self.stderr_tail = stderr_tail;
+        Ok(())
+    }
 
+    async fn call_once(
+        &mut self,
+        id: u64,
+        line: &[u8],
+        timeout: Duration,
+    ) -> Result<Value, (String, bool)> {
         let tail = self.stderr_tail.clone();
         let stdin = self
             .stdin
             .as_mut()
-            .ok_or_else(|| format!("{} stdin 已关闭", self.name))?;
+            .ok_or_else(|| (format!("{} stdin 已关闭", self.name), true))?;
         stdin
-            .write_all(line.as_bytes())
+            .write_all(line)
             .await
-            .map_err(|e| format!("写入 {} 失败: {e}{}", self.name, stderr_hint_from(&tail)))?;
+            .map_err(|e| (format!("写入 {} 失败: {e}{}", self.name, stderr_hint_from(&tail)), true))?;
         stdin
             .flush()
             .await
-            .map_err(|e| format!("刷新 {} 失败: {e}{}", self.name, stderr_hint_from(&tail)))?;
+            .map_err(|e| (format!("刷新 {} 失败: {e}{}", self.name, stderr_hint_from(&tail)), true))?;
 
         let name = self.name;
         let read_fut = async {
@@ -232,9 +245,9 @@ impl JsonLineHelper {
                     .stdout
                     .read_line(&mut buf)
                     .await
-                    .map_err(|e| format!("读取 {name} 失败: {e}{}", stderr_hint_from(&tail)))?;
+                    .map_err(|e| (format!("读取 {name} 失败: {e}{}", stderr_hint_from(&tail)), true))?;
                 if n == 0 {
-                    return Err(format!("{name} 已退出{}", stderr_hint_from(&tail)));
+                    return Err((format!("{name} 已退出{}", stderr_hint_from(&tail)), true));
                 }
                 let trimmed = buf.trim();
                 if trimmed.is_empty() {
@@ -249,9 +262,9 @@ impl JsonLineHelper {
                 if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
                     let code = val.get("code").and_then(|v| v.as_str()).unwrap_or("");
                     return if code.is_empty() {
-                        Err(err.to_string())
+                        Err((err.to_string(), false))
                     } else {
-                        Err(format!("[{code}] {err}"))
+                        Err((format!("[{code}] {err}"), false))
                     };
                 }
                 return Ok(val.get("result").cloned().unwrap_or(Value::Null));
@@ -259,7 +272,51 @@ impl JsonLineHelper {
         };
         tokio::time::timeout(timeout, read_fut)
             .await
-            .map_err(|_| format!("{name} 请求超时 ({cmd}, {}s)", timeout.as_secs()))?
+            .map_err(|_| {
+                (
+                    format!("{name} 请求超时 ({}s)", timeout.as_secs()),
+                    true,
+                )
+            })?
+    }
+
+    pub async fn call(
+        &mut self,
+        cmd: &str,
+        mut args: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        if let Ok(Some(_)) = self.child.try_wait() {
+            let _ = self.respawn();
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let obj = args
+            .as_object_mut()
+            .ok_or_else(|| "helper args 必须是对象".to_string())?;
+        obj.insert("id".to_string(), json!(id));
+        obj.insert("cmd".to_string(), json!(cmd));
+        let mut line = serde_json::to_string(&args).map_err(|e| e.to_string())?;
+        line.push('\n');
+
+        match self.call_once(id, line.as_bytes(), timeout).await {
+            Ok(val) => Ok(val),
+            Err((_first_err, true)) => {
+                // Helper crashed, timed out, or closed its pipe: respawn once and retry cleanly.
+                self.respawn()?;
+                let retry_id = self.next_id;
+                self.next_id += 1;
+                if let Some(obj) = args.as_object_mut() {
+                    obj.insert("id".to_string(), json!(retry_id));
+                }
+                let mut retry_line = serde_json::to_string(&args).map_err(|e| e.to_string())?;
+                retry_line.push('\n');
+                self.call_once(retry_id, retry_line.as_bytes(), timeout)
+                    .await
+                    .map_err(|(e, _)| e)
+            }
+            Err((app_err, false)) => Err(app_err),
+        }
     }
 
     pub async fn shutdown(&mut self) {
@@ -481,6 +538,13 @@ fn node_rect(node: &Value) -> Option<(f64, f64, f64, f64)> {
 
 pub fn format_ui_tree(tree: &Value, elapsed_ms: u64) -> String {
     let app = tree.get("app").and_then(|v| v.as_str()).unwrap_or("?");
+    let mon = tree.get("monitor").and_then(|v| v.as_u64()).unwrap_or(1);
+    let mon_count = tree.get("monitor_count").and_then(|v| v.as_u64()).unwrap_or(1);
+    let mon_prefix = if mon_count > 1 {
+        format!("[屏{mon}/共{mon_count}屏] ")
+    } else {
+        String::new()
+    };
     let win = tree.get("window").cloned().unwrap_or(Value::Null);
     let win_title = win.get("title").and_then(|v| v.as_str()).unwrap_or("");
     let win_w = win.get("w").and_then(|v| v.as_f64()).unwrap_or(0.0).round();
@@ -541,7 +605,7 @@ pub fn format_ui_tree(tree: &Value, elapsed_ms: u64) -> String {
     }
 
     let mut out = format!(
-        "app \"{app}\" | window \"{win_title}\" {win_w}x{win_h} | {} of {} elements shown | {elapsed_ms} ms | format: role \"label\" [value=...] @cx,cy wxh (logical px)",
+        "{mon_prefix}app \"{app}\" | window \"{win_title}\" {win_w}x{win_h} | {} of {} elements shown | {elapsed_ms} ms | format: role \"label\" [value=...] @cx,cy wxh (global logical px)",
         lines.len(),
         nodes.len()
     );
@@ -1075,16 +1139,170 @@ impl ToolOutput {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorFrame {
+    pub id: usize,
+    pub primary: bool,
+    pub ox: f64,
+    pub oy: f64,
+    pub lw: f64,
+    pub lh: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CoordOriginMode {
+    Global,
+    ScreenshotLocal(MonitorFrame),
+}
+
+/// Maps an input coordinate `(raw_x, raw_y)` to global virtual-desktop logical pixels.
+/// - If `explicit_mon` is provided (`monitor: k` on the tool call), `[0..lw, 0..lh]` is offset by `(ox, oy)`
+///   (while an already-global coordinate strictly outside `[0..lw, 0..lh]` that sits inside the monitor's
+///   global bounds is preserved without double-adding).
+/// - Otherwise, when the most recent coordinate-bearing perception was a `screenshot` of a non-zero-origin
+///   monitor (`CoordOriginMode::ScreenshotLocal`), local image coordinates `[0..lw, 0..lh]` are offset by
+///   `(ox, oy)` automatically so models never have to compute negative or cross-screen offsets.
+pub fn resolve_target_coord(
+    raw_x: f64,
+    raw_y: f64,
+    explicit_mon: Option<MonitorFrame>,
+    mode: CoordOriginMode,
+) -> (f64, f64) {
+    let target = explicit_mon.or(match mode {
+        CoordOriginMode::ScreenshotLocal(m) => Some(m),
+        CoordOriginMode::Global => None,
+    });
+    let Some(mon) = target else {
+        return (raw_x, raw_y);
+    };
+    if mon.ox == 0.0 && mon.oy == 0.0 {
+        return (raw_x, raw_y);
+    }
+    if raw_x >= 0.0 && raw_x <= mon.lw && raw_y >= 0.0 && raw_y <= mon.lh {
+        (mon.ox + raw_x, mon.oy + raw_y)
+    } else {
+        (raw_x, raw_y)
+    }
+}
+
+pub fn format_windows_report(val: &Value) -> String {
+    let mons = val
+        .get("monitors")
+        .and_then(|v| v.as_array())
+        .map(|a| a.as_slice())
+        .unwrap_or(&[]);
+    let wins = val
+        .get("windows")
+        .and_then(|v| v.as_array())
+        .map(|a| a.as_slice())
+        .unwrap_or(&[]);
+    let mut lines = Vec::new();
+    if !mons.is_empty() {
+        lines.push(format!("显示器（共 {} 块）：", mons.len()));
+        for m in mons {
+            let id = m.get("id").and_then(|v| v.as_u64()).unwrap_or(1);
+            let pri = m.get("primary").and_then(|v| v.as_bool()).unwrap_or(id == 1);
+            let x = m.get("x").and_then(|v| v.as_i64()).unwrap_or(0);
+            let y = m.get("y").and_then(|v| v.as_i64()).unwrap_or(0);
+            let w = m.get("w").and_then(|v| v.as_i64()).unwrap_or(0);
+            let h = m.get("h").and_then(|v| v.as_i64()).unwrap_or(0);
+            let tag = if pri { "主屏" } else { "副屏" };
+            lines.push(format!("- 屏{id} [{tag}]: {w}x{h} @({x},{y})"));
+        }
+    }
+    if wins.is_empty() {
+        lines.push("当前未检测到可见窗口".to_string());
+    } else {
+        let multi = mons.len() > 1;
+        lines.push(format!("当前可见窗口（{} 个）：", wins.len()));
+        for w in wins {
+            let app = w.get("app").and_then(|v| v.as_str()).unwrap_or("?");
+            let title = w.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let mon = w.get("monitor").and_then(|v| v.as_u64()).unwrap_or(1);
+            let front = w.get("front").and_then(|v| v.as_bool()).unwrap_or(false);
+            let min = w.get("minimized").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut prefix = if multi || mon > 1 {
+                format!("[屏{mon}] ")
+            } else {
+                String::new()
+            };
+            if front {
+                prefix.push_str("[当前焦点] ");
+            }
+            let label = if title.is_empty() || title.eq_ignore_ascii_case(app) {
+                app.to_string()
+            } else {
+                format!("{app} — \"{}\"", clip_inline(title, 72))
+            };
+            let suffix = if min {
+                " [最小化]".to_string()
+            } else if let (Some(x), Some(y), Some(ww), Some(hh)) = (
+                w.get("x").and_then(|v| v.as_i64()),
+                w.get("y").and_then(|v| v.as_i64()),
+                w.get("w").and_then(|v| v.as_i64()),
+                w.get("h").and_then(|v| v.as_i64()),
+            ) {
+                format!(" @({x},{y}) {ww}x{hh}")
+            } else {
+                String::new()
+            };
+            lines.push(format!("- {prefix}{label}{suffix}"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn parse_monitors_from_value(val: &Value) -> Vec<MonitorFrame> {
+    val.get("monitors")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    let id = m.get("id")?.as_u64()? as usize;
+                    let primary = m.get("primary").and_then(|v| v.as_bool()).unwrap_or(id == 1);
+                    let ox = m.get("x")?.as_f64()?;
+                    let oy = m.get("y")?.as_f64()?;
+                    let lw = m.get("w")?.as_f64()?;
+                    let lh = m.get("h")?.as_f64()?;
+                    if lw <= 0.0 || lh <= 0.0 {
+                        return None;
+                    }
+                    Some(MonitorFrame {
+                        id,
+                        primary,
+                        ox,
+                        oy,
+                        lw,
+                        lh,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub struct NativeCuSession {
     perception: JsonLineHelper,
     input: JsonLineHelper,
     overlay: Option<OverlayProcess>,
     memory: MemoryStore,
     scale: f64,
+    coord_mode: CoordOriginMode,
+    preferred_monitor: Option<usize>,
+    last_captured_monitor: usize,
+    known_monitors: Vec<MonitorFrame>,
 }
 
 impl NativeCuSession {
     pub async fn start(data_dir: &Path, memory: MemoryStore) -> Result<Self, String> {
+        Self::start_with_monitor(data_dir, memory, None).await
+    }
+
+    pub async fn start_with_monitor(
+        data_dir: &Path,
+        memory: MemoryStore,
+        initial_monitor: Option<usize>,
+    ) -> Result<Self, String> {
         let paths = extract_helpers(data_dir)?;
         let mut perception = JsonLineHelper::spawn("perception-helper", &paths.perception)?;
         let input = match JsonLineHelper::spawn("input-helper", &paths.input) {
@@ -1108,13 +1326,49 @@ impl NativeCuSession {
             .and_then(|v| v.as_f64())
             .filter(|s| *s > 0.0)
             .unwrap_or(1.0);
+        let pref = initial_monitor.filter(|m| *m >= 1);
         Ok(Self {
             perception,
             input,
             overlay,
             memory,
             scale,
+            coord_mode: CoordOriginMode::Global,
+            preferred_monitor: pref,
+            last_captured_monitor: pref.unwrap_or(1),
+            known_monitors: Vec::new(),
         })
+    }
+
+    pub fn last_monitor_zero_based(&self) -> i64 {
+        (self.last_captured_monitor.saturating_sub(1)) as i64
+    }
+
+    async fn lookup_monitor(&mut self, id: usize) -> Result<MonitorFrame, String> {
+        if let Some(m) = self.known_monitors.iter().find(|m| m.id == id).copied() {
+            return Ok(m);
+        }
+        let req = self.exclude_arg(json!({}));
+        if let Ok(val) = self.perception.call("windows", req, HELPER_TIMEOUT).await {
+            self.known_monitors = parse_monitors_from_value(&val);
+        }
+        self.known_monitors
+            .iter()
+            .find(|m| m.id == id)
+            .copied()
+            .ok_or_else(|| {
+                let total = self.known_monitors.len().max(1);
+                format!("显示器编号无效：{id}（当前可用编号 1..{total}）")
+            })
+    }
+
+    async fn resolve_action_coord(&mut self, args: &Value, field: &str) -> Result<(f64, f64), String> {
+        let (rx, ry) = parse_coord_field(args, field)?;
+        let explicit_mon = match args.get("monitor").and_then(|v| v.as_u64()) {
+            Some(mid) if mid >= 1 => Some(self.lookup_monitor(mid as usize).await?),
+            _ => None,
+        };
+        Ok(resolve_target_coord(rx, ry, explicit_mon, self.coord_mode))
     }
 
     fn exclude_arg(&self, mut args: Value) -> Value {
@@ -1440,7 +1694,16 @@ impl NativeCuSession {
 
         match action {
             "ui_tree" => {
-                let s = self.get_tree_text(app, window).await?;
+                let (raw, ms) = self.get_tree_raw(app, window).await?;
+                let node_count = raw
+                    .get("nodes")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                if node_count > 2 {
+                    self.coord_mode = CoordOriginMode::Global;
+                }
+                let s = format_ui_tree(&raw, ms);
                 Ok((s, None, Vec::new()))
             }
             "find" => {
@@ -1451,6 +1714,7 @@ impl NativeCuSession {
                 if hits.is_empty() {
                     return Ok((format!("未找到 \"{text}\"（已尝试 UIA 和 OCR）"), None, Vec::new()));
                 }
+                self.coord_mode = CoordOriginMode::Global;
                 let saved = json!(hits[0].center);
                 self.show_overlay(json!({
                     "cmd": "box", "x": hits[0].rect[0], "y": hits[0].rect[1], "w": hits[0].rect[2], "h": hits[0].rect[3]
@@ -1559,7 +1823,7 @@ impl NativeCuSession {
                 Ok((format!("断言通过：\"{text}\""), hits.first().map(|h| json!(h.center)), Vec::new()))
             }
             "pixel" => {
-                let (x, y) = parse_coord(args)?;
+                let (x, y) = self.resolve_action_coord(args, "coordinate").await?;
                 let req = self.exclude_arg(json!({ "x": x, "y": y }));
                 let r = self.perception.call("pixel", req, HELPER_TIMEOUT).await?;
                 let hex = r.get("hex").and_then(|v| v.as_str()).unwrap_or("#000000").to_string();
@@ -1582,7 +1846,13 @@ impl NativeCuSession {
                         req["window"] = json!(w);
                     }
                     match self.perception.call("activate", req, HELPER_TIMEOUT).await {
-                        Ok(res) => return Ok((format!("已切换窗口：{res}"), None, Vec::new())),
+                        Ok(res) => {
+                            self.preferred_monitor = None;
+                            if let Some(m) = res.get("monitor").and_then(|v| v.as_u64()) {
+                                self.last_captured_monitor = (m as usize).max(1);
+                            }
+                            return Ok((format!("已切换窗口：{res}"), None, Vec::new()));
+                        }
                         Err(e) if Instant::now() < deadline => {
                             let _ = e;
                             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1590,6 +1860,27 @@ impl NativeCuSession {
                         Err(e) => return Err(e),
                     }
                 }
+            }
+            "move_window" => {
+                let target_mon = args
+                    .get("monitor")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1)
+                    .max(1);
+                let mut req = json!({ "monitor": target_mon });
+                if let Some(a) = app.filter(|s| !s.trim().is_empty()) {
+                    req["app"] = json!(a);
+                } else if !text.trim().is_empty() {
+                    req["app"] = json!(text.trim());
+                }
+                if let Some(w) = window.filter(|s| !s.trim().is_empty()) {
+                    req["window"] = json!(w);
+                }
+                let res = self.perception.call("movewindow", req, HELPER_TIMEOUT).await?;
+                self.preferred_monitor = None;
+                self.coord_mode = CoordOriginMode::Global;
+                self.last_captured_monitor = target_mon as usize;
+                Ok((format!("已移动窗口到屏{target_mon}：{res}"), None, Vec::new()))
             }
             "open" => {
                 if text.trim().is_empty() {
@@ -1599,22 +1890,22 @@ impl NativeCuSession {
                 Ok((format!("已打开：{text}"), None, Vec::new()))
             }
             "left_click" => {
-                let (x, y) = parse_coord(args)?;
+                let (x, y) = self.resolve_action_coord(args, "coordinate").await?;
                 self.click_at(x, y, "left", 1).await?;
                 Ok((format!("已左键单击 @{x},{y}"), None, Vec::new()))
             }
             "double_click" => {
-                let (x, y) = parse_coord(args)?;
+                let (x, y) = self.resolve_action_coord(args, "coordinate").await?;
                 self.click_at(x, y, "left", 2).await?;
                 Ok((format!("已双击 @{x},{y}"), None, Vec::new()))
             }
             "right_click" => {
-                let (x, y) = parse_coord(args)?;
+                let (x, y) = self.resolve_action_coord(args, "coordinate").await?;
                 self.click_at(x, y, "right", 1).await?;
                 Ok((format!("已右键单击 @{x},{y}"), None, Vec::new()))
             }
             "mouse_move" => {
-                let (x, y) = parse_coord(args)?;
+                let (x, y) = self.resolve_action_coord(args, "coordinate").await?;
                 self.show_overlay(json!({ "cmd": "move", "x": x, "y": y, "ms": 260 })).await;
                 let mut events = vec![json!([0, "m", 1, x, y, 0])];
                 for i in 1..=6 {
@@ -1632,8 +1923,8 @@ impl NativeCuSession {
                 Ok((format!("已相对移动鼠标 ({dx}, {dy})"), None, Vec::new()))
             }
             "left_click_drag" => {
-                let (sx, sy) = parse_coord_field(args, "start_coordinate")?;
-                let (ex, ey) = parse_coord(args)?;
+                let (sx, sy) = self.resolve_action_coord(args, "start_coordinate").await?;
+                let (ex, ey) = self.resolve_action_coord(args, "coordinate").await?;
                 self.show_overlay(json!({ "cmd": "caption", "text": format!("拖拽 ({sx:.0},{sy:.0}) → ({ex:.0},{ey:.0})"), "ttl": 3 })).await;
                 self.show_overlay(json!({ "cmd": "move", "x": sx, "y": sy, "ms": 180 })).await;
                 let mut events = vec![json!([0, "m", 1, sx, sy, 0])];
@@ -1666,8 +1957,10 @@ impl NativeCuSession {
                 } else {
                     dy
                 };
-                if let Ok((x, y)) = parse_coord(args) {
-                    let _ = self.play_events(vec![json!([0, "m", 1, x, y, 0]), json!([50, "m", 1, x, y, 1])], 60.0).await;
+                if args.get("coordinate").is_some() {
+                    if let Ok((x, y)) = self.resolve_action_coord(args, "coordinate").await {
+                        let _ = self.play_events(vec![json!([0, "m", 1, x, y, 0]), json!([50, "m", 1, x, y, 1])], 60.0).await;
+                    }
                 }
                 self.play_events(vec![json!([0, "s", dx, final_dy])], 30.0).await?;
                 Ok((format!("已滚动 dx={dx}, dy={final_dy}"), None, Vec::new()))
@@ -1690,12 +1983,21 @@ impl NativeCuSession {
                 cb.set_text(text.to_string()).map_err(|e| format!("写入剪贴板失败: {e}"))?;
                 Ok((format!("已写入剪贴板（{} 字符）", text.chars().count()), None, Vec::new()))
             }
-            "list_windows" => {
-                let wins = list_visible_windows();
-                if wins.is_empty() {
-                    Ok(("当前未检测到可见窗口".to_string(), None, Vec::new()))
-                } else {
-                    Ok((format!("当前可见窗口（{} 个）：\n{}", wins.len(), wins.join("\n")), None, Vec::new()))
+            "list_windows" | "list_monitors" => {
+                let req = self.exclude_arg(json!({}));
+                match self.perception.call("windows", req, HELPER_TIMEOUT).await {
+                    Ok(val) => {
+                        self.known_monitors = parse_monitors_from_value(&val);
+                        Ok((format_windows_report(&val), None, Vec::new()))
+                    }
+                    Err(_) => {
+                        let wins = list_visible_windows();
+                        if wins.is_empty() {
+                            Ok(("当前未检测到可见窗口".to_string(), None, Vec::new()))
+                        } else {
+                            Ok((format!("当前可见窗口（{} 个）：\n{}", wins.len(), wins.join("\n")), None, Vec::new()))
+                        }
+                    }
                 }
             }
             "alt_tab" => {
@@ -1735,20 +2037,91 @@ impl NativeCuSession {
             }
             "screenshot" | "get_screenshot" => {
                 let max_w = args.get("max_width").and_then(|v| v.as_u64()).unwrap_or(1280) as u32;
-                let (jpeg, lw, lh, iw, ih) = capture_screenshot_jpeg(self.scale, max_w)
-                    .ok_or_else(|| "截屏失败（确认桌面未锁定/非 UAC 界面）".to_string())?;
-                let note = format!(
-                    "截图 {iw}x{ih}（逻辑屏幕 {lw}x{lh}；所有点击坐标请使用逻辑屏幕像素，优先使用 find/click_text）"
-                );
-                Ok((note, None, vec![jpeg]))
+                let explicit_mon = args.get("monitor").and_then(|v| v.as_u64()).filter(|m| *m >= 1);
+                let mut req = json!({ "maxw": max_w, "quality": 80 });
+                if let Some(m) = explicit_mon {
+                    req["monitor"] = json!(m);
+                } else if let Some(a) = app.filter(|s| !s.trim().is_empty()) {
+                    req["app"] = json!(a);
+                } else if let Some(w) = window.filter(|s| !s.trim().is_empty()) {
+                    req["window"] = json!(w);
+                } else if let Some(pm) = self.preferred_monitor {
+                    req["monitor"] = json!(pm);
+                }
+                if let Some(w) = window.filter(|s| !s.trim().is_empty()) {
+                    req["window"] = json!(w);
+                }
+                let req = self.exclude_arg(req);
+
+                match self.perception.call("screenshot", req, HELPER_TIMEOUT).await {
+                    Ok(res) => {
+                        let b64 = res
+                            .get("jpeg")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| "截屏未返回图像数据".to_string())?;
+                        let jpeg = base64::engine::general_purpose::STANDARD
+                            .decode(b64)
+                            .map_err(|e| format!("截屏解码失败: {e}"))?;
+                        let mon_id = res.get("monitor").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                        let mon_count = res.get("monitor_count").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                        let primary = res.get("primary").and_then(|v| v.as_bool()).unwrap_or(mon_id == 1);
+                        let ox = res.get("ox").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let oy = res.get("oy").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let lw = res.get("lw").and_then(|v| v.as_f64()).unwrap_or(1920.0);
+                        let lh = res.get("lh").and_then(|v| v.as_f64()).unwrap_or(1080.0);
+                        let iw = res.get("iw").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let ih = res.get("ih").and_then(|v| v.as_u64()).unwrap_or(0);
+
+                        let frame = MonitorFrame {
+                            id: mon_id,
+                            primary,
+                            ox,
+                            oy,
+                            lw,
+                            lh,
+                        };
+                        if let Some(slot) = self.known_monitors.iter_mut().find(|m| m.id == mon_id) {
+                            *slot = frame;
+                        } else {
+                            self.known_monitors.push(frame);
+                        }
+                        self.last_captured_monitor = mon_id;
+                        self.coord_mode = CoordOriginMode::ScreenshotLocal(frame);
+
+                        let lw_i = lw.round() as i64;
+                        let lh_i = lh.round() as i64;
+                        let ox_i = ox.round() as i64;
+                        let oy_i = oy.round() as i64;
+                        let note = if mon_count > 1 {
+                            let tag = if primary { "·主屏" } else { "·副屏" };
+                            format!(
+                                "截图 [屏{mon_id}/共{mon_count}屏{tag}] {iw}x{ih}（本屏逻辑尺寸 {lw_i}x{lh_i}，全局起点 @({ox_i},{oy_i})；基于本截图点击请直接传本屏局部逻辑坐标 [0..{lw_i}, 0..{lh_i}]，底层会自动换算到该屏；如需查看其他屏幕可传 monitor: 1..{mon_count}）"
+                            )
+                        } else {
+                            format!(
+                                "截图 {iw}x{ih}（逻辑屏幕 {lw_i}x{lh_i}；所有点击坐标请使用逻辑屏幕像素，优先使用 find/click_text）"
+                            )
+                        };
+                        Ok((note, None, vec![jpeg]))
+                    }
+                    Err(e) if explicit_mon.unwrap_or(1) <= 1 => {
+                        if let Some((jpeg, lw, lh, iw, ih)) = capture_screenshot_jpeg(self.scale, max_w) {
+                            self.last_captured_monitor = 1;
+                            self.coord_mode = CoordOriginMode::Global;
+                            let note = format!(
+                                "截图 {iw}x{ih}（逻辑屏幕 {lw}x{lh}；所有点击坐标请使用逻辑屏幕像素，优先使用 find/click_text）"
+                            );
+                            Ok((note, None, vec![jpeg]))
+                        } else {
+                            Err(format!("截屏失败：{e}"))
+                        }
+                    }
+                    Err(e) => Err(format!("截屏失败：{e}")),
+                }
             }
             other => Err(format!("未知 computer action：{other}")),
         }
     }
-}
-
-fn parse_coord(args: &Value) -> Result<(f64, f64), String> {
-    parse_coord_field(args, "coordinate")
 }
 
 fn parse_coord_field(args: &Value, field: &str) -> Result<(f64, f64), String> {
@@ -2047,10 +2420,11 @@ pub fn system_instructions(memory: &MemoryStore) -> String {
 工作原则（防重复、少走弯路、可验证）：
 1. **多步任务先建清单**：第一步先调用 `plan` 工具（`action: "set"`）拆解步骤目标。每完成一个子目标且亲眼验证成功（读到内容/看到画面/状态变化）后，立刻用 `plan` 标记 `status: "done"` 并写上 `note`（例如已记录的数据或结果）；**已经标记 done 的步骤绝对不要重复执行**。若某种做法失败，标记或记住该做法，下次必须换新方法，**不要重复原样重试**。
 2. **先查现有窗口再打开应用**：不确定应用是否已开或在哪时，先调 `computer.list_windows` 查看全部可见窗口，已开则用 `focus_app` 切换；未开再用 `open`（`open` 会自动搜索开始菜单和桌面 `.lnk` 快捷方式，例如 `open("wegame")`）。
-3. **优先复用记忆**：若下方已记住的工作流能完成任务，直接用 `run_script` 传 `workflow` 回放。
+3. **优先复用记忆与专属指南**：若下方已记住的工作流能完成任务，直接用 `run_script` 传 `workflow` 回放；若下方列出了匹配的软件/页面提示词，先用 `guides`（`action: "read"`）读取要点再操作（若与实际界面不符以当前画面为准）。
 4. **文本优先于截图**：先用 `ui_tree`、`find`、`click_text`、`wait_for`、`pixel`（UIA + Windows.Media.Ocr）。只在看布局/图片或文本找不到时才调 `screenshot`。
 5. **批量执行**：已知连续步骤放进一次 `run_script`（`steps` 数组），支持 `save_as` + `"$var"`、每步 `optional`/`retry`/`timeout_ms`。
-6. **坐标与汇报**：坐标一律使用逻辑屏幕像素；完成后用简洁中文汇报结果，绝不编造未验证的操作。
+6. **多屏（主屏/副屏）协同**：`list_windows` 会列出所有屏幕尺寸及每个窗口所在的屏幕编号（如 `[屏2]`）。目标在副屏时默认**原地操作**（不要随意挪动用户的双屏窗口布局）：`focus_app`、`find`、`click_text` 原生支持跨屏；`screenshot` 会自动截取当前焦点窗口所在的屏幕（也可传 `monitor: 2` 查看指定副屏），基于截图点击时直接传该图内的 `[0..宽, 0..高]` 局部逻辑坐标，底层会自动换算副屏偏移。仅在用户要求移屏或副屏未开需要拉回时才调用 `move_window`。
+7. **坐标与汇报**：坐标一律使用逻辑屏幕像素；完成后用简洁中文汇报结果，绝不编造未验证的操作。
 
 {}"#,
         memory.prompt_instructions()
@@ -2064,12 +2438,16 @@ fn computer_schema() -> Value {
             "action": {
                 "type": "string",
                 "enum": [
-                    "list_windows", "ui_tree", "find", "click_text", "wait_for", "assert", "pixel",
-                    "focus_app", "open", "left_click", "double_click", "right_click",
+                    "list_windows", "list_monitors", "ui_tree", "find", "click_text", "wait_for", "assert", "pixel",
+                    "focus_app", "move_window", "open", "left_click", "double_click", "right_click",
                     "mouse_move", "mouse_move_relative", "left_click_drag", "scroll",
                     "type", "key", "alt_tab", "clipboard_get", "clipboard_set", "paste",
                     "run_script", "run_sequence", "sleep", "screenshot"
                 ]
+            },
+            "monitor": {
+                "type": "integer",
+                "description": "显示器编号（1=主屏，2/3...=副屏）。用于 screenshot 查看指定屏幕、move_window 将窗口移到指定屏幕，或配合 coordinate 按该屏局部逻辑坐标点击"
             },
             "text": { "type": "string", "description": "要查找/点击/等待的文本、输入内容、按键组合(如 ctrl+s)、或 open 目标" },
             "app": { "type": "string", "description": "目标应用名或进程名" },
@@ -2152,6 +2530,28 @@ fn plan_schema() -> Value {
     })
 }
 
+fn guides_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["list", "read"],
+                "description": "list=按可选关键字列出提示词指南目录；read=按 id 读取指定软件/页面的提示词正文"
+            },
+            "id": {
+                "type": "string",
+                "description": "action=read 时必填，例如 wechat 或 web/feishu"
+            },
+            "query": {
+                "type": "string",
+                "description": "action=list 时可选，按名称/匹配词/简介筛选"
+            }
+        },
+        "required": ["action"]
+    })
+}
+
 pub fn openai_tools() -> Vec<Value> {
     vec![
         json!({
@@ -2168,6 +2568,14 @@ pub fn openai_tools() -> Vec<Value> {
                 "name": "plan",
                 "description": "维护当前任务的步骤清单与完成标记（done/failed），防止重复执行已完成步骤或反复重试已失败做法。",
                 "parameters": plan_schema()
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "guides",
+                "description": "只读查询并加载 data/ai-prompts/ 下的软件/页面专属操作提示词。读取后正文会自动固定在本任务系统上下文中，不会因历史消息精简而丢失。",
+                "parameters": guides_schema()
             }
         }),
         json!({
@@ -2192,6 +2600,11 @@ pub fn anthropic_tools() -> Vec<Value> {
             "name": "plan",
             "description": "维护当前任务的步骤清单与完成标记（done/failed），防止重复执行已完成步骤或反复重试已失败做法。",
             "input_schema": plan_schema()
+        }),
+        json!({
+            "name": "guides",
+            "description": "只读查询并加载 data/ai-prompts/ 下的软件/页面专属操作提示词。读取后正文会自动固定在本任务系统上下文中，不会因历史消息精简而丢失。",
+            "input_schema": guides_schema()
         }),
         json!({
             "name": "memory",
@@ -2319,21 +2732,172 @@ mod tests {
         assert_eq!(found, b);
     }
 
+    #[test]
+    fn multi_monitor_coordinate_mapping_handles_right_left_and_global_coords() {
+        let mon1 = MonitorFrame {
+            id: 1,
+            primary: true,
+            ox: 0.0,
+            oy: 0.0,
+            lw: 1920.0,
+            lh: 1080.0,
+        };
+        let mon2_right = MonitorFrame {
+            id: 2,
+            primary: false,
+            ox: 1920.0,
+            oy: 0.0,
+            lw: 2560.0,
+            lh: 1440.0,
+        };
+        let mon3_left = MonitorFrame {
+            id: 3,
+            primary: false,
+            ox: -1920.0,
+            oy: -200.0,
+            lw: 1920.0,
+            lh: 1080.0,
+        };
+
+        // Primary monitor: local == global
+        assert_eq!(
+            resolve_target_coord(500.0, 400.0, None, CoordOriginMode::ScreenshotLocal(mon1)),
+            (500.0, 400.0)
+        );
+
+        // Right 2K secondary monitor after screenshot: both 500 and 2100 (within 0..2560) offset cleanly
+        assert_eq!(
+            resolve_target_coord(
+                500.0,
+                400.0,
+                None,
+                CoordOriginMode::ScreenshotLocal(mon2_right)
+            ),
+            (2420.0, 400.0)
+        );
+        assert_eq!(
+            resolve_target_coord(
+                2100.0,
+                1200.0,
+                None,
+                CoordOriginMode::ScreenshotLocal(mon2_right)
+            ),
+            (4020.0, 1200.0)
+        );
+        // Out-of-local-bounds already-global coordinate (> 2560) is not double-added
+        assert_eq!(
+            resolve_target_coord(
+                4020.0,
+                1200.0,
+                None,
+                CoordOriginMode::ScreenshotLocal(mon2_right)
+            ),
+            (4020.0, 1200.0)
+        );
+
+        // Left/top negative secondary monitor: positive local coords map into negative virtual space
+        assert_eq!(
+            resolve_target_coord(
+                500.0,
+                400.0,
+                None,
+                CoordOriginMode::ScreenshotLocal(mon3_left)
+            ),
+            (-1420.0, 200.0)
+        );
+        // Already-negative global coordinate is preserved untouched
+        assert_eq!(
+            resolve_target_coord(
+                -1420.0,
+                200.0,
+                None,
+                CoordOriginMode::ScreenshotLocal(mon3_left)
+            ),
+            (-1420.0, 200.0)
+        );
+
+        // After ui_tree/find switches to Global mode, global coords pass through unless monitor is explicit
+        assert_eq!(
+            resolve_target_coord(2100.0, 500.0, None, CoordOriginMode::Global),
+            (2100.0, 500.0)
+        );
+        assert_eq!(
+            resolve_target_coord(2100.0, 500.0, Some(mon2_right), CoordOriginMode::Global),
+            (4020.0, 500.0)
+        );
+    }
+
+    #[test]
+    fn formats_multi_monitor_windows_and_ui_tree_cleanly() {
+        let win_payload = json!({
+            "monitors": [
+                { "id": 1, "primary": true, "x": 0, "y": 0, "w": 1920, "h": 1080 },
+                { "id": 2, "primary": false, "x": 1920, "y": 0, "w": 2560, "h": 1440 }
+            ],
+            "foreground_monitor": 2,
+            "windows": [
+                { "app": "三角洲行动", "title": "Delta Force", "monitor": 2, "front": true, "minimized": false, "x": 1920, "y": 0, "w": 2560, "h": 1440 },
+                { "app": "微信", "title": "微信", "monitor": 2, "front": false, "minimized": true }
+            ]
+        });
+        let report = format_windows_report(&win_payload);
+        assert!(report.contains("屏1 [主屏]: 1920x1080 @(0,0)"));
+        assert!(report.contains("屏2 [副屏]: 2560x1440 @(1920,0)"));
+        assert!(report.contains("[屏2] [当前焦点] 三角洲行动 — \"Delta Force\" @(1920,0) 2560x1440"));
+        assert!(report.contains("[屏2] 微信 [最小化]"));
+
+        let tree = json!({
+            "walk": 1,
+            "app": "三角洲行动",
+            "monitor": 2,
+            "monitor_count": 2,
+            "window": { "title": "Delta Force", "x": 1920, "y": 0, "w": 2560, "h": 1440 },
+            "nodes": [
+                { "i": 0, "d": 0, "role": "AXWindow", "title": "Delta Force", "x": 1920, "y": 0, "w": 2560, "h": 1440, "en": true }
+            ]
+        });
+        let formatted = format_ui_tree(&tree, 12);
+        assert!(formatted.starts_with("[屏2/共2屏] app \"三角洲行动\""));
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     #[ignore = "requires interactive Windows desktop"]
     async fn live_embedded_helpers_smoke() {
+        // Test WITH overlay enabled to verify WDA_EXCLUDEFROMCAPTURE + multi-monitor BitBlt never crashes!
+        std::env::set_var("LANBRIDGE_CU_OVERLAY", "1");
         let tmp = tempfile::tempdir().unwrap();
         let mem = MemoryStore::open(tmp.path());
         let mut session = NativeCuSession::start(tmp.path(), mem).await.unwrap();
         let pre = session.preflight().await.unwrap();
         println!("preflight = {pre}");
-        let pos = session.cursor_pos().await.unwrap();
-        println!("cursor = {pos:?}");
-        let out = session.execute_tool("computer", &json!({ "action": "ui_tree" })).await;
-        println!("ui_tree is_error={} len={}\n{}", out.is_error, out.text.len(), &out.text.chars().take(400).collect::<String>());
+        let wins = session.execute_tool("computer", &json!({ "action": "list_windows" })).await;
+        println!("list_windows is_error={}:\n{}", wins.is_error, wins.text);
+        let mon_count = session.known_monitors.len().max(1);
+        for mid in 1..=mon_count {
+            let shot = session
+                .execute_tool("computer", &json!({ "action": "screenshot", "monitor": mid }))
+                .await;
+            println!(
+                "screenshot(monitor={mid}) is_error={} imgs={} text={}",
+                shot.is_error,
+                shot.jpeg_images.len(),
+                shot.text
+            );
+            assert!(!shot.is_error && shot.jpeg_images.len() == 1 && !shot.jpeg_images[0].is_empty());
+        }
+        // Simulate an unexpected perception-helper crash and verify transparent auto-respawn.
+        let _ = session.perception.child.kill().await;
+        let recovered = session
+            .execute_tool("computer", &json!({ "action": "screenshot" }))
+            .await;
+        println!(
+            "post-kill auto-respawn screenshot is_error={} text={}",
+            recovered.is_error, recovered.text
+        );
+        assert!(!recovered.is_error && recovered.jpeg_images.len() == 1);
         session.shutdown().await;
-        assert!(!out.is_error);
+        assert!(!wins.is_error && wins.text.contains("屏1"));
         assert!(pre["accessibility"].as_bool() == Some(true));
     }
 }

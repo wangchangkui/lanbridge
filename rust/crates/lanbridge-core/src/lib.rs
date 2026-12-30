@@ -1,4 +1,5 @@
 pub mod ai_agent;
+pub mod ai_guides;
 pub mod ai_scheduler;
 pub mod clipboard;
 pub mod codex_auth;

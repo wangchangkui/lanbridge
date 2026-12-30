@@ -71,6 +71,9 @@
     $("paneRemote").hidden = tab !== "remote";
     $("paneAi").hidden = tab !== "ai";
     $("paneSettings").hidden = tab !== "settings";
+    if (tab === "ai") {
+      syncGuidesSilently();
+    }
   }
 
   function renderQr() {
@@ -219,8 +222,74 @@
       aiSysPromptInitialized = true;
     }
     syncSysPromptBadge();
+    renderAiGuides(data.ai_config && data.ai_config.guides);
     const versionEl = $("versionLabel");
     if (versionEl) versionEl.textContent = `LanBridge ${data.version}`;
+  }
+
+  function renderAiGuides(guides) {
+    const countEl = $("aiGuidesCount");
+    const listEl = $("aiGuidesList");
+    const openBtn = $("btnOpenGuidesDir");
+    if (!countEl || !listEl) return;
+    const g = guides || { dir: "", count: 0, items: [] };
+    const items = Array.isArray(g.items) ? g.items : [];
+    const count = typeof g.count === "number" ? g.count : items.length;
+    countEl.textContent = `${count} 份`;
+    countEl.className = count > 0 ? "pill pill-ok" : "pill pill-neutral";
+    if (openBtn) {
+      openBtn.title = g.dir ? `打开目录：${g.dir}` : "在资源管理器中打开提示词目录";
+    }
+    listEl.textContent = "";
+    if (!items.length) {
+      listEl.hidden = true;
+      return;
+    }
+    listEl.hidden = false;
+    const svgNs = "http://www.w3.org/2000/svg";
+    for (const item of items) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "guide-chip";
+
+      const icon = document.createElementNS(svgNs, "svg");
+      icon.setAttribute("viewBox", "0 0 24 24");
+      icon.setAttribute("width", "13");
+      icon.setAttribute("height", "13");
+      icon.setAttribute("fill", "none");
+      icon.setAttribute("stroke", "currentColor");
+      icon.setAttribute("stroke-width", "2");
+      icon.setAttribute("stroke-linecap", "round");
+      icon.setAttribute("stroke-linejoin", "round");
+      icon.setAttribute("aria-hidden", "true");
+      const p1 = document.createElementNS(svgNs, "path");
+      p1.setAttribute("d", "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z");
+      const p2 = document.createElementNS(svgNs, "polyline");
+      p2.setAttribute("points", "14 2 14 8 20 8");
+      icon.appendChild(p1);
+      icon.appendChild(p2);
+
+      const label = document.createElement("span");
+      const rawName = (item.name || item.id || "").replace(/（默认示例）$/, "");
+      label.textContent = rawName || item.id || "";
+
+      const tipLines = [];
+      if (item.relative_path || item.id) {
+        tipLines.push(item.relative_path || `${item.id}.md`);
+      }
+      if (item.description) {
+        tipLines.push(item.description);
+      }
+      if (Array.isArray(item.match) && item.match.length) {
+        tipLines.push(`匹配：${item.match.join("、")}`);
+      }
+      chip.title = tipLines.join("\n");
+      chip.onclick = openGuidesExplorer;
+
+      chip.appendChild(icon);
+      chip.appendChild(label);
+      listEl.appendChild(chip);
+    }
   }
 
   function syncSysPromptBadge() {
@@ -854,6 +923,98 @@
   $("btnSaveSysPrompt").onclick = () => {
     saveSystemPrompt($("aiSystemPrompt").value || "", "系统提示词已保存");
   };
+  const GUIDE_SAMPLE_TEMPLATE = [
+    "---",
+    "name: 软件或页面名称",
+    "match: 中文名, 英文名, 进程名.exe",
+    "description: 一句话说明这份提示词适用的操作场景",
+    "---",
+    "",
+    "1. 打开/唤醒方式（例如优先查看任务栏或托盘图标）。",
+    "2. 常用快捷键或关键操作顺序。",
+    "3. 容易踩坑的弹窗、加载等待或提交前核对事项。",
+  ].join("\n");
+
+  function setGuidesMenuOpen(open) {
+    const dd = $("aiGuidesDropdown");
+    const btn = $("btnGuidesMenuToggle");
+    if (!dd || !btn) return;
+    dd.hidden = !open;
+    btn.setAttribute("aria-expanded", String(open));
+  }
+
+  async function openGuidesExplorer() {
+    setGuidesMenuOpen(false);
+    try {
+      await invoke("open_ai_guides_dir");
+    } catch (e) {
+      toast(String(e));
+    }
+  }
+
+  let guidesSyncInFlight = false;
+  let lastGuidesSyncAt = 0;
+
+  async function syncGuidesSilently() {
+    if (guidesSyncInFlight) return;
+    const now = Date.now();
+    if (now - lastGuidesSyncAt < 400) return;
+    guidesSyncInFlight = true;
+    lastGuidesSyncAt = now;
+    try {
+      const guides = await invoke("refresh_ai_guides");
+      if (data && data.ai_config) data.ai_config.guides = guides;
+      renderAiGuides(guides);
+    } catch (_) {
+      // Ignore silent background sync errors
+    } finally {
+      guidesSyncInFlight = false;
+    }
+  }
+
+  async function refreshGuidesList() {
+    setGuidesMenuOpen(false);
+    try {
+      const guides = await invoke("refresh_ai_guides");
+      if (data && data.ai_config) data.ai_config.guides = guides;
+      renderAiGuides(guides);
+      toast(`已刷新（${guides.count || 0} 份）`);
+    } catch (e) {
+      toast(String(e));
+    }
+  }
+
+  $("btnOpenGuidesDir").onclick = openGuidesExplorer;
+  $("btnGuidesMenuToggle").onclick = (e) => {
+    e.stopPropagation();
+    setGuidesMenuOpen($("aiGuidesDropdown").hidden);
+  };
+  $("menuOpenGuidesExplorer").onclick = openGuidesExplorer;
+  $("menuRefreshGuides").onclick = refreshGuidesList;
+  $("menuCopyGuideTemplate").onclick = async () => {
+    setGuidesMenuOpen(false);
+    try {
+      await invoke("copy_text", { text: GUIDE_SAMPLE_TEMPLATE });
+      toast("已复制新建模板");
+    } catch (e) {
+      toast(String(e));
+    }
+  };
+  document.addEventListener("click", (e) => {
+    const wrap = $("aiGuidesMenuWrap");
+    if (wrap && !wrap.contains(e.target)) {
+      setGuidesMenuOpen(false);
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      setGuidesMenuOpen(false);
+    }
+  });
+  window.addEventListener("focus", syncGuidesSilently);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) syncGuidesSilently();
+  });
 
   // OCR Preview Modal
   function updateOcrMeta() {

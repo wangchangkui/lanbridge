@@ -2,6 +2,24 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v2.2.0] - 2026-12-30
+
+### 功能提示词按需加载、多显示器（副屏）操控、思考内容实时透出与稳定性增强
+- **功能提示词目录（`data/ai-prompts/`）与 `guides` 工具**：
+  - 支持按软件或网页拆分存放 `.md` / `.txt` 专属提示词（支持一级子目录如 `web/feishu.md` 及中英文逗号/顿号 `match` 关键词）；首次启动自动生成 `README.md` 与默认参考示例 `browser.md`（删除后不重复生成）。
+  - **渐进式按需注入 + 防遗忘保留**：任务启动时仅向上下文注入轻量目录索引（空目录零额外 Token 开销），AI 按需调用只读工具 `guides`（`list` / `read`）读取正文；已读指南自动固定于本任务系统上下文中，不受长任务历史消息精简（260 字截断）影响。
+  - **桌面端轻量管理**：在「AI 操控 → 系统提示词」卡片内新增精简「功能提示词」文件标签区与分体式菜单（一键打开目录、刷新列表、复制新建模板），并在切回窗口（`focus`）或切页时自动静默同步列表。
+- **多显示器 / 副屏原生协同操控**：
+  - `list_windows` / `list_monitors` 自动枚举所有显示器分辨率、虚拟桌面起点并标注每个窗口所属屏幕（如 `[屏1·主屏]`、`[屏2]`）与焦点状态。
+  - `screenshot` 默认自动跟随当前焦点窗口所在屏幕（也支持传 `monitor: 1..N` 指定任意屏幕），并自动同步 Web 控制台帧预览 `monitor_id`。
+  - **单屏局部坐标自动偏移换算**：基于副屏截图点击时直接使用图内 `[0..宽, 0..高]` 正数局部逻辑坐标，底层自动换算跨屏偏移（兼容左置/上置负坐标副屏），修复 `input-helper` 负坐标虚拟桌面边界的加速度学习判断，并新增 `move_window` 跨屏移动窗口动作。
+- **推理模型思考内容实时展示与可读动作摘要**：
+  - 兼容提取 OpenAI 兼容接口 `reasoning_content` / `reasoning` / `<think>`、Anthropic `thinking` 内容块以及 OpenAI Codex Responses `reasoning` 摘要，在操作流气泡、顶部实时状态栏与「模型日志」详情中完整呈现每步思考过程（不再被工具调用文案覆盖）。
+  - 工具调用日志附带可读参数摘要（如 `computer.focus_app(Microsoft Edge)`、`computer.run_script(7步: …)`）。
+- **原生 Helper 稳定性与熔断增强**：
+  - `overlay-helper` 改用 Win10/11 DWM 原生 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 在截图中自动隐去粉色指示层，彻底消除 `Magnification.dll` 回调在副屏截图时的越界崩溃。
+  - `JsonLineHelper` 新增子进程异常退出/断管自动拉起（Auto-Respawn）并无感重试当前请求；`TaskTracker` 新增连续 8 次工具报错自动中止保护，避免异常空转浪费 Token。
+
 ## [v2.1.0] - 2026-12-30
 
 ### 恢复 macOS & Linux 全平台发布 + Windows 权限提示与防卡死保护

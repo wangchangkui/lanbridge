@@ -166,6 +166,18 @@ fn save_ai_config(state: State<'_, DesktopState>, payload: Value) -> Result<Valu
 }
 
 #[tauri::command]
+fn refresh_ai_guides(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let handle = get_handle(&state)?;
+    serde_json::to_value(handle.state.ai.guides_summary()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_ai_guides_dir(state: State<'_, DesktopState>) -> Result<(), String> {
+    let handle = get_handle(&state)?;
+    handle.state.ai.open_guides_dir()
+}
+
+#[tauri::command]
 async fn fetch_ai_models(state: State<'_, DesktopState>, payload: Value) -> Result<Vec<String>, String> {
     let handle = get_handle(&state)?;
     handle.state.ai.list_provider_models(&payload).await
@@ -451,6 +463,8 @@ fn main() {
             update_settings,
             regenerate_pin,
             save_ai_config,
+            refresh_ai_guides,
+            open_ai_guides_dir,
             fetch_ai_models,
             test_ai_connection,
             codex_auth_accounts,
