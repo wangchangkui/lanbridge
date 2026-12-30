@@ -2,8 +2,8 @@
   const $ = (id) => document.getElementById(id);
   const tauriCore = window.__TAURI__ && window.__TAURI__.core;
   if (!tauriCore || typeof tauriCore.invoke !== "function") {
-    $("statusSub").textContent = "Tauri IPC 未初始化";
-    $("statusPill").textContent = "异常";
+    $("statusText").textContent = "Tauri IPC 未初始化";
+    $("liveDot").style.background = "#dc2626";
     return;
   }
   const { invoke } = tauriCore;
@@ -12,47 +12,58 @@
   let selectedBackend = "auto";
   let toastTimer = null;
 
-  async function copyText(text) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch (_) {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      const ok = document.execCommand("copy");
-      ta.remove();
-      return ok;
-    }
-  }
-
   function toast(msg) {
     $("toastText").textContent = msg;
+    $("settingsToast").textContent = msg;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { $("toastText").textContent = ""; }, 2600);
+    toastTimer = setTimeout(() => {
+      $("toastText").textContent = "";
+      $("settingsToast").textContent = "";
+    }, 2600);
+  }
+
+  async function copyValue(text, label) {
+    try {
+      await invoke("copy_text", { text });
+      toast(`已复制${label}`);
+      return true;
+    } catch (_) {
+      try {
+        await navigator.clipboard.writeText(text);
+        toast(`已复制${label}`);
+        return true;
+      } catch (__) {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        ta.remove();
+        toast(ok ? `已复制${label}` : "复制失败");
+        return ok;
+      }
+    }
   }
 
   function render() {
     if (!data) return;
     $("lanUrl").textContent = data.primary_url;
-    $("statusSub").textContent = data.https_port
-      ? `HTTP ${data.port} / HTTPS ${data.https_port}`
-      : `HTTP ${data.port}`;
+    $("statusText").textContent = data.https_port
+      ? `运行中 · ${data.port} / ${data.https_port}`
+      : `运行中 · ${data.port}`;
     if (data.primary_https_url) {
       $("httpsNote").hidden = false;
-      $("httpsNote").textContent = `HTTPS：${data.primary_https_url}`;
+      $("httpsUrlText").textContent = `HTTPS ${data.primary_https_url}`;
     } else {
       $("httpsNote").hidden = true;
     }
     $("pinValue").textContent = pinVisible ? (data.remote_pin || "无") : "••••";
-    $("btnTogglePin").textContent = pinVisible ? "隐藏" : "显示";
 
     const ts = data.tailscale || {};
     if (ts.state === "running") {
-      $("tsDesc").textContent = `已连接 (${ts.ip})`;
+      $("tsDesc").textContent = `已连接 · ${ts.ip}`;
       $("tsUrl").hidden = false;
       $("tsUrl").textContent = ts.url || "";
     } else if (ts.state === "needs_login") {
@@ -78,7 +89,9 @@
     document.querySelectorAll("#backendSeg button").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.val === selectedBackend);
     });
-    $("aiModelBadge").textContent = data.ai_active_label || "未配置模型";
+    const aiLabel = data.ai_active_label || "未配置模型";
+    $("aiModelBadge").textContent = aiLabel;
+    $("aiMainLabel").textContent = aiLabel;
     $("versionLabel").textContent = `LanBridge ${data.version}`;
   }
 
@@ -87,7 +100,8 @@
       data = await invoke("get_dashboard");
       render();
     } catch (err) {
-      $("statusSub").textContent = String(err);
+      $("statusText").textContent = String(err);
+      $("liveDot").style.background = "#dc2626";
     }
   }
 
@@ -97,6 +111,18 @@
     $("mainHeaderLeft").hidden = open;
     $("settingsHeaderLeft").hidden = !open;
     $("btnSettings").hidden = open;
+    $("mainFooter").hidden = open;
+    $("settingsFooter").hidden = !open;
+  }
+
+  function openAiModal() {
+    const prof = (data && data.ai_config && data.ai_config.profiles && data.ai_config.profiles[0]) || {};
+    $("aiProto").value = prof.protocol === "anthropic" ? "anthropic" : "openai_chat";
+    $("aiBaseUrl").value = prof.base_url || "https://api.openai.com/v1";
+    $("aiModel").value = prof.model || "gpt-4o-mini";
+    $("aiKey").value = prof.api_key_masked || "";
+    $("aiFeedback").textContent = "";
+    $("aiModal").hidden = false;
   }
 
   $("btnSettings").onclick = () => showSettings(true);
@@ -104,13 +130,15 @@
   $("btnOpenWeb").onclick = () => data && invoke("open_browser", { url: data.primary_url });
   $("btnCopyUrl").onclick = async () => {
     if (!data) return;
-    const ok = await copyText(data.primary_url);
-    toast(ok ? "已复制地址" : "复制失败");
+    const ok = await copyValue(data.primary_url, "地址");
+    if (ok) {
+      $("copyUrlText").textContent = "已复制";
+      setTimeout(() => { $("copyUrlText").textContent = "复制"; }, 1400);
+    }
   };
   $("btnQuickShot").onclick = async () => {
     try {
       await invoke("trigger_screenshot");
-      toast("截图已保存并复制");
     } catch (e) {
       toast(String(e));
     }
@@ -119,24 +147,33 @@
     pinVisible = !pinVisible;
     render();
   };
-  $("btnCopyPin").onclick = async () => {
-    if (!data || !data.remote_pin) return;
-    const ok = await copyText(data.remote_pin);
-    toast(ok ? "已复制 PIN" : "复制失败");
-  };
+  $("btnCopyPin").onclick = () => data && data.remote_pin && copyValue(data.remote_pin, " PIN");
   $("btnRegenPin").onclick = async () => {
-    const nextPin = await invoke("regenerate_pin");
-    data.remote_pin = nextPin;
-    pinVisible = true;
-    render();
-    toast("已生成新 PIN");
+    try {
+      data.remote_pin = await invoke("regenerate_pin");
+      pinVisible = true;
+      render();
+      toast("已生成新 PIN");
+    } catch (e) {
+      toast(String(e));
+    }
   };
   $("btnRefreshTs").onclick = async () => {
-    data.tailscale = await invoke("refresh_tailscale");
-    render();
-    toast("已刷新组网状态");
+    try {
+      data.tailscale = await invoke("refresh_tailscale");
+      render();
+      toast("已刷新组网状态");
+    } catch (e) {
+      toast(String(e));
+    }
   };
   $("btnOpenDir").onclick = () => invoke("open_save_dir");
+  $("btnOpenAiModal").onclick = openAiModal;
+  $("btnQuickAi").onclick = openAiModal;
+  $("btnCloseAi").onclick = () => { $("aiModal").hidden = true; };
+  $("aiModal").onclick = (e) => {
+    if (e.target === $("aiModal")) $("aiModal").hidden = true;
+  };
 
   document.querySelectorAll("#backendSeg button").forEach((btn) => {
     btn.onclick = () => {
@@ -167,17 +204,6 @@
       toast(String(e));
     }
   };
-
-  $("btnOpenAiModal").onclick = () => {
-    const prof = (data && data.ai_config && data.ai_config.profiles && data.ai_config.profiles[0]) || {};
-    $("aiProto").value = prof.protocol === "anthropic" ? "anthropic" : "openai_chat";
-    $("aiBaseUrl").value = prof.base_url || "https://api.openai.com/v1";
-    $("aiModel").value = prof.model || "gpt-4o-mini";
-    $("aiKey").value = prof.api_key_masked || "";
-    $("aiFeedback").textContent = "";
-    $("aiModal").hidden = false;
-  };
-  $("btnCloseAi").onclick = () => { $("aiModal").hidden = true; };
 
   $("btnFetchModels").onclick = async () => {
     $("aiFeedback").textContent = "正在拉取模型列表…";
@@ -217,21 +243,22 @@
     try {
       const existing = (data && data.ai_config && data.ai_config.profiles && data.ai_config.profiles[0]) || {};
       const pid = existing.id || "prof_default";
+      const modelName = $("aiModel").value.trim();
       const cfg = await invoke("save_ai_config", {
         payload: {
           active_profile_id: pid,
           profiles: [{
             id: pid,
-            name: $("aiModel").value.trim() || "Default",
+            name: modelName || "Default",
             protocol: $("aiProto").value,
             base_url: $("aiBaseUrl").value.trim(),
-            model: $("aiModel").value.trim(),
+            model: modelName,
             api_key: $("aiKey").value.trim(),
           }],
         },
       });
       data.ai_config = cfg;
-      data.ai_active_label = $("aiModel").value.trim() || "已配置";
+      data.ai_active_label = modelName || "已配置";
       render();
       $("aiModal").hidden = true;
       toast("AI 配置已保存");

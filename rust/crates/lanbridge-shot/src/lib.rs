@@ -1,3 +1,6 @@
+#[cfg(windows)]
+pub mod overlay_win;
+
 use std::io::Cursor;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -97,20 +100,14 @@ pub fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Capture a screen region (or full virtual screen if `region` is None), save lossless PNG,
-/// copy to the OS clipboard, persist in SQLite, and broadcast `clipboard_added`.
-pub fn capture_and_sync(
+/// Save an RGBA screenshot losslessly, copy to clipboard, persist in SQLite, and emit SSE event.
+pub fn save_rgba_and_sync(
     db: &Database,
     bus: &EventBus,
     clipboard: &ClipboardService,
-    region: Option<(i32, i32, u32, u32)>,
+    rgba: &RgbaImage,
 ) -> Result<ClipboardItem, String> {
-    let (x, y, w, h) = region.unwrap_or_else(|| {
-        let vb = get_virtual_bounds();
-        (vb.x, vb.y, vb.w, vb.h)
-    });
-    let rgba = capture_region_rgba(x, y, w, h)?;
-    let png = encode_png(&rgba)?;
+    let png = encode_png(rgba)?;
     let hash = Database::hash_bytes(&png);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -120,7 +117,7 @@ pub fn capture_and_sync(
     let full = db.clip_img_dir.join(&fname);
     std::fs::write(&full, &png).map_err(|e| format!("保存截图失败: {e}"))?;
 
-    let caption = format!("原生截图 {}×{}", rgba.width(), rgba.height());
+    let caption = format!("标注截图 {}×{}", rgba.width(), rgba.height());
     let src_label = format!("{} 截图", host_source_label());
     let item = db
         .add_clipboard_item(
@@ -138,6 +135,50 @@ pub fn capture_and_sync(
     let _ = clipboard.write_image_file(&full);
     bus.publish("clipboard_added", &item);
     Ok(item)
+}
+
+/// Launch the interactive native screenshot overlay on a dedicated OS thread.
+/// When the user confirms, saves PNG, copies to OS clipboard, and broadcasts `clipboard_added`.
+pub fn launch_interactive_capture(
+    db: Database,
+    bus: EventBus,
+    clipboard: ClipboardService,
+    on_done: Option<Box<dyn FnOnce(Result<Option<ClipboardItem>, String>) + Send>>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("lanbridge-shot-overlay".to_string())
+        .spawn(move || {
+            #[cfg(windows)]
+            let outcome = match overlay_win::run_interactive_capture() {
+                Ok(Some(rgba)) => save_rgba_and_sync(&db, &bus, &clipboard, &rgba).map(Some),
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            };
+            #[cfg(not(windows))]
+            let outcome: Result<Option<ClipboardItem>, String> = {
+                let _ = (db, bus, clipboard);
+                Err("当前平台交互式原生截图覆盖层尚未实现".to_string())
+            };
+            if let Some(cb) = on_done {
+                cb(outcome);
+            }
+        });
+}
+
+/// Capture a screen region (or full virtual screen if `region` is None), save lossless PNG,
+/// copy to the OS clipboard, persist in SQLite, and broadcast `clipboard_added`.
+pub fn capture_and_sync(
+    db: &Database,
+    bus: &EventBus,
+    clipboard: &ClipboardService,
+    region: Option<(i32, i32, u32, u32)>,
+) -> Result<ClipboardItem, String> {
+    let (x, y, w, h) = region.unwrap_or_else(|| {
+        let vb = get_virtual_bounds();
+        (vb.x, vb.y, vb.w, vb.h)
+    });
+    let rgba = capture_region_rgba(x, y, w, h)?;
+    save_rgba_and_sync(db, bus, clipboard, &rgba)
 }
 
 #[cfg(windows)]
