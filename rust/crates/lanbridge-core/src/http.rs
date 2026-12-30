@@ -148,6 +148,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/ai/models", post(api_ai_models))
         .route("/api/ai/test", post(api_ai_test))
         .route("/api/ai/status", get(api_ai_status))
+        .route("/api/ai/history", get(api_ai_history))
         .route("/api/ai/capabilities", get(api_ai_capabilities))
         .route("/api/ai/frame/:task_id/:step/:kind/:revision", get(api_ai_frame))
         .route("/api/ai/start", post(api_ai_start))
@@ -1198,12 +1199,34 @@ async fn handle_remote_ws_session(socket: WebSocket, state: Arc<AppState>) {
     };
 
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<WsMessage>(10);
+    // Separate high-priority control channel (`hello`, `pong`, `error`) from droppable video frames
+    // so a slow wireless link or burst of JPEGs can never delay `pong` or tear down the socket.
+    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<WsMessage>(32);
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<WsMessage>(2);
 
     let writer_task = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            if ws_tx.send(msg).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                biased;
+                maybe_ctrl = ctrl_rx.recv() => match maybe_ctrl {
+                    Some(msg) => {
+                        if ws_tx.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                maybe_frame = frame_rx.recv() => match maybe_frame {
+                    Some(msg) => {
+                        if ws_tx.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        // Drain remaining control frames if frame channel closed first.
+                        continue;
+                    }
+                }
             }
         }
     });
@@ -1227,8 +1250,9 @@ async fn handle_remote_ws_session(socket: WebSocket, state: Arc<AppState>) {
         "input_permission": true,
         "webrtc_preferred": true,
     });
-    if out_tx.send(WsMessage::Text(hello.to_string())).await.is_err() {
-        drop(out_tx);
+    if ctrl_tx.send(WsMessage::Text(hello.to_string())).await.is_err() {
+        drop(ctrl_tx);
+        drop(frame_tx);
         let _ = writer_task.await;
         return;
     }
@@ -1243,7 +1267,8 @@ async fn handle_remote_ws_session(socket: WebSocket, state: Arc<AppState>) {
     let cached_mons = Arc::new(Mutex::new(init_mons));
 
     let cap_state = state.clone();
-    let cap_tx = out_tx.clone();
+    let cap_ctrl_tx = ctrl_tx.clone();
+    let cap_frame_tx = frame_tx.clone();
     let cap_mid = monitor_id.clone();
     let cap_q = quality.clone();
     let cap_fps = fps_cfg.clone();
@@ -1261,10 +1286,10 @@ async fn handle_remote_ws_session(socket: WebSocket, state: Arc<AppState>) {
         let mut last_push_at = Instant::now() - Duration::from_secs(10);
         let mut last_mon_scan = Instant::now();
 
-        while !cap_stop.load(Ordering::Relaxed) && !cap_tx.is_closed() {
+        while !cap_stop.load(Ordering::Relaxed) && !cap_ctrl_tx.is_closed() {
             if !cap_state.db.get_settings().remote_control_enabled {
                 let err = json!({ "type": "error", "message": "宿主机已关闭远程控制" });
-                let _ = cap_tx.send(WsMessage::Text(err.to_string())).await;
+                let _ = cap_ctrl_tx.send(WsMessage::Text(err.to_string())).await;
                 cap_stop.store(true, Ordering::Relaxed);
                 break;
             }
@@ -1339,7 +1364,7 @@ async fn handle_remote_ws_session(socket: WebSocket, state: Arc<AppState>) {
                     pkt.extend_from_slice(&(th.min(65535) as u16).to_be_bytes()); // rh
                     pkt.extend_from_slice(&jpeg);
 
-                    if cap_tx.try_send(WsMessage::Binary(pkt)).is_ok() {
+                    if cap_frame_tx.try_send(WsMessage::Binary(pkt)).is_ok() {
                         last_push_at = Instant::now();
                         last_kf_at = Instant::now();
                     }
@@ -1375,7 +1400,10 @@ async fn handle_remote_ws_session(socket: WebSocket, state: Arc<AppState>) {
                                 "type": "pong",
                                 "ts": v.get("ts").cloned().unwrap_or(json!(0)),
                             });
-                            if out_tx.try_send(WsMessage::Text(pong.to_string())).is_err() {
+                            if matches!(
+                                ctrl_tx.try_send(WsMessage::Text(pong.to_string())),
+                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+                            ) {
                                 break;
                             }
                         }
@@ -1447,14 +1475,14 @@ async fn handle_remote_ws_session(socket: WebSocket, state: Arc<AppState>) {
                                 "input_permission": true,
                                 "webrtc_preferred": true,
                             });
-                            let _ = out_tx.try_send(WsMessage::Text(reply.to_string()));
+                            let _ = ctrl_tx.try_send(WsMessage::Text(reply.to_string()));
                         }
                         _ => {}
                     }
                 }
             }
             WsMessage::Ping(data) => {
-                let _ = out_tx.try_send(WsMessage::Pong(data));
+                let _ = ctrl_tx.try_send(WsMessage::Pong(data));
             }
             WsMessage::Close(_) => break,
             _ => {}
@@ -1462,7 +1490,8 @@ async fn handle_remote_ws_session(socket: WebSocket, state: Arc<AppState>) {
     }
 
     stop_flag.store(true, Ordering::Relaxed);
-    drop(out_tx);
+    drop(frame_tx);
+    drop(ctrl_tx);
     let _ = cap_task.await;
     let _ = writer_task.await;
 }
@@ -1539,6 +1568,18 @@ async fn api_ai_status(
         return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
     }
     Json(json!({ "ok": true, "task": state.ai.get_status() })).into_response()
+}
+
+async fn api_ai_history(
+    State(state): State<Arc<AppState>>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, Some(&q.token)) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
+    }
+    Json(json!({ "ok": true, "runs": state.ai.get_history(20) })).into_response()
 }
 
 async fn api_ai_capabilities(
@@ -1735,7 +1776,7 @@ async fn api_ai_schedules_list(
     if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, Some(&q.token)) {
         return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
     }
-    Json(json!({ "ok": true, "schedules": state.scheduler.list_tasks() })).into_response()
+    Json(json!({ "ok": true, "schedules": state.scheduler.list_tasks_json() })).into_response()
 }
 
 async fn api_ai_schedules_create_nl(
@@ -1803,7 +1844,7 @@ async fn api_ai_schedules_run_now(
         return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
     }
     match state.scheduler.run_now(&id) {
-        Ok(item) => Json(json!({ "ok": true, "schedule": item })).into_response(),
+        Ok(item) => Json(json!({ "ok": true, "schedule": state.scheduler.enrich_task(&item) })).into_response(),
         Err(e) => (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
 }

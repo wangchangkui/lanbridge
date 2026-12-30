@@ -610,19 +610,6 @@ impl OverlayState {
             SelectObject(hdc, of);
         }
 
-        if self.phase == Phase::Hover {
-            let hw = 430;
-            let hx = (self.vw - hw) / 2;
-            self.draw_pill(hdc, RECT { left: hx, top: 18, right: hx + hw, bottom: 48 }, rgb(15, 23, 42), rgb(51, 65, 85), 8);
-            let of = SelectObject(hdc, self.font_md);
-            SetBkMode(hdc, TRANSPARENT as i32);
-            SetTextColor(hdc, rgb(241, 245, 249));
-            let mut tr = RECT { left: hx, top: 18, right: hx + hw, bottom: 48 };
-            let mut wt = wide("移到窗口吸附 · 单击选窗口 · 拖拽框选 · 右键/Esc 取消");
-            DrawTextW(hdc, wt.as_mut_ptr(), (wt.len() - 1) as i32, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(hdc, of);
-        }
-
         if self.phase == Phase::Hover || self.phase == Phase::Selecting {
             self.paint_magnifier(hdc);
         }

@@ -228,6 +228,26 @@ impl Database {
                 finished_at REAL
             );
             CREATE INDEX IF NOT EXISTS idx_ai_sched_runs ON ai_schedule_runs(schedule_id, started_at DESC);
+
+            CREATE TABLE IF NOT EXISTS ai_task_runs (
+                task_id TEXT PRIMARY KEY,
+                instruction TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                engine TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'running',
+                summary TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                tool_calls INTEGER NOT NULL DEFAULT 0,
+                screenshots INTEGER NOT NULL DEFAULT 0,
+                elapsed_ms INTEGER NOT NULL DEFAULT 0,
+                steps_log_json TEXT NOT NULL DEFAULT '[]',
+                plan_json TEXT NOT NULL DEFAULT '[]',
+                started_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                finished_at REAL
+            );
+            CREATE INDEX IF NOT EXISTS idx_ai_task_runs_ts ON ai_task_runs(started_at DESC);
             "#,
         )?;
 
@@ -1215,5 +1235,115 @@ impl Database {
             })
         })?;
         rows.collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_ai_task_run(
+        &self,
+        task_id: &str,
+        instruction: &str,
+        model: &str,
+        engine: &str,
+        status: &str,
+        summary: &str,
+        error: &str,
+        step_count: usize,
+        tool_calls: usize,
+        screenshots: usize,
+        elapsed_ms: u64,
+        steps_log_json: &str,
+        plan_json: &str,
+        finished: bool,
+    ) {
+        if task_id.trim().is_empty() {
+            return;
+        }
+        let now = now_unix_f64();
+        let finished_at: Option<f64> = if finished { Some(now) } else { None };
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                r#"
+                INSERT INTO ai_task_runs (
+                    task_id, instruction, model, engine, status, summary, error,
+                    step_count, tool_calls, screenshots, elapsed_ms,
+                    steps_log_json, plan_json, started_at, updated_at, finished_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14, ?15)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    status = excluded.status,
+                    summary = excluded.summary,
+                    error = excluded.error,
+                    step_count = excluded.step_count,
+                    tool_calls = excluded.tool_calls,
+                    screenshots = excluded.screenshots,
+                    elapsed_ms = excluded.elapsed_ms,
+                    steps_log_json = excluded.steps_log_json,
+                    plan_json = excluded.plan_json,
+                    updated_at = excluded.updated_at,
+                    finished_at = COALESCE(excluded.finished_at, ai_task_runs.finished_at)
+                "#,
+                params![
+                    task_id,
+                    instruction,
+                    model,
+                    engine,
+                    status,
+                    summary,
+                    error,
+                    step_count as i64,
+                    tool_calls as i64,
+                    screenshots as i64,
+                    elapsed_ms as i64,
+                    steps_log_json,
+                    plan_json,
+                    now,
+                    finished_at,
+                ],
+            );
+            // Retain only the latest 30 task logs so the DB stays compact.
+            let _ = conn.execute(
+                "DELETE FROM ai_task_runs WHERE task_id NOT IN (SELECT task_id FROM ai_task_runs ORDER BY started_at DESC LIMIT 30)",
+                [],
+            );
+        }
+    }
+
+    pub fn list_ai_task_runs(&self, limit: usize) -> Vec<serde_json::Value> {
+        let lim = limit.clamp(1, 30) as i64;
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT task_id, instruction, model, engine, status, summary, error, step_count, tool_calls, screenshots, elapsed_ms, steps_log_json, plan_json, started_at, updated_at, finished_at FROM ai_task_runs ORDER BY started_at DESC LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map(params![lim], |r| {
+            let logs_raw: String = r.get(11)?;
+            let plan_raw: String = r.get(12)?;
+            let steps_log: serde_json::Value = serde_json::from_str(&logs_raw).unwrap_or_else(|_| serde_json::json!([]));
+            let plan: serde_json::Value = serde_json::from_str(&plan_raw).unwrap_or_else(|_| serde_json::json!([]));
+            Ok(serde_json::json!({
+                "task_id": r.get::<_, String>(0)?,
+                "instruction": r.get::<_, String>(1)?,
+                "model": r.get::<_, String>(2)?,
+                "engine": r.get::<_, String>(3)?,
+                "status": r.get::<_, String>(4)?,
+                "summary": r.get::<_, String>(5)?,
+                "error": r.get::<_, String>(6)?,
+                "step_count": r.get::<_, i64>(7)?,
+                "tool_calls": r.get::<_, i64>(8)?,
+                "screenshots": r.get::<_, i64>(9)?,
+                "elapsed_ms": r.get::<_, i64>(10)?,
+                "steps_log": steps_log,
+                "plan": plan,
+                "started_at": r.get::<_, f64>(13)?,
+                "updated_at": r.get::<_, f64>(14)?,
+                "finished_at": r.get::<_, Option<f64>>(15)?,
+            }))
+        });
+        match rows {
+            Ok(it) => it.flatten().collect(),
+            Err(_) => Vec::new(),
+        }
     }
 }

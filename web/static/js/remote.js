@@ -719,7 +719,7 @@
                 const cur = upPc.connectionState || upPc.iceConnectionState;
                 if (cur !== "connected" && cur !== "completed") handleUnexpectedDrop();
               }
-            }, 2200);
+            }, 4500);
           }
         };
         upPc.onconnectionstatechange = onUpState;
@@ -1035,7 +1035,7 @@
                   handleUnexpectedDrop();
                 }
               }
-            }, 2200);
+            }, 4500);
           }
         }
       };
@@ -1272,7 +1272,7 @@
       if (document.visibilityState !== "hidden") {
         const silenceMs = performance.now() - rState.lastPongAt;
         // Detect silent zombie WebRTC/WS sockets after iPad/iPhone lock-screen or Wi-Fi/5G switch
-        if (silenceMs > 6500) {
+        if (silenceMs > 10000) {
           handleUnexpectedDrop("画面通道超时 · 正在自动重连...");
           return;
         }

@@ -45,25 +45,13 @@
           <span>偏好设置</span>
         </button>
       </nav>
-
-      <div class="rail-footer">
-        <button type="button" class="shot-cta" id="btnRailShot">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7V5a1 1 0 0 1 1-1h2"/><path d="M17 4h2a1 1 0 0 1 1 1v2"/><path d="M20 17v2a1 1 0 0 1-1 1h-2"/><path d="M7 20H5a1 1 0 0 1-1-1v-2"/><circle cx="12" cy="12" r="3"/></svg>
-          <span>框选截图</span>
-          <kbd>Ctrl+1</kbd>
-        </button>
-        <div class="rail-ver" id="versionLabel">v2.0.0-alpha.1</div>
-      </div>
     </aside>
 
     <!-- Main Content Workspace -->
     <section class="workspace">
       <!-- Top Context Strip -->
       <header class="ws-header">
-        <div>
-          <h1 class="ws-title" id="pageTitle">概览</h1>
-          <p class="ws-sub" id="pageSub">局域网剪贴板、大文件续传与远程桌面已就绪</p>
-        </div>
+        <h1 class="ws-title" id="pageTitle">概览</h1>
         <div class="ws-header-actions">
           <span class="toast-badge" id="toastBadge" role="status" aria-live="polite" hidden></span>
           <button type="button" class="btn-outline btn-sm" id="btnShowQr">
@@ -81,7 +69,7 @@
       <div class="ws-body" id="paneOverview">
         <div class="hero-strip">
           <div class="hero-left">
-            <span class="card-kicker">局域网访问地址</span>
+            <span class="card-kicker">局域网地址</span>
             <div class="hero-url" id="lanUrl">http://127.0.0.1:8787</div>
             <div class="hero-badges">
               <span class="pill pill-ok" id="httpsPill" hidden>HTTPS 已启用</span>
@@ -127,13 +115,12 @@
               </div>
             </div>
             <div class="pin-display" id="pinValue">••••</div>
-            <div class="muted-text">手机操控桌面与 AI 前需要输入</div>
           </div>
 
           <!-- Tailscale Card -->
           <div class="card">
             <div class="card-head">
-              <span class="card-title">外网组网（Tailscale）</span>
+              <span class="card-title">Tailscale 组网</span>
               <button type="button" class="text-btn" id="btnRefreshTs">刷新</button>
             </div>
             <div class="metric-main" id="tsDesc">检测中</div>
@@ -147,14 +134,13 @@
               <button type="button" class="text-btn" id="btnOpenDir">打开目录</button>
             </div>
             <div class="path-value" id="saveDirPreview">—</div>
-            <div class="muted-text">支持 33GB+ 零缓冲直写续传</div>
           </div>
         </div>
 
         <!-- AI Shortcut Row -->
         <div class="slim-card">
           <div class="slim-left">
-            <span class="card-title">AI 操控模型</span>
+            <span class="card-title">AI 模型</span>
             <span class="pill pill-neutral" id="ovAiLabel">未配置模型</span>
           </div>
           <button type="button" class="text-btn" id="btnJumpAi">管理配置</button>
@@ -165,10 +151,7 @@
       <div class="ws-body" id="paneRemote" hidden>
         <div class="card">
           <div class="card-head-lg">
-            <div>
-              <div class="card-title">WebRTC 高帧率远控引擎</div>
-              <div class="muted-text" id="rmEngineText">检测中…</div>
-            </div>
+            <div class="card-title">WebRTC 远控</div>
             <label class="switch" title="允许远程桌面与 AI 操控">
               <input type="checkbox" id="rmEnabledToggle" />
               <span class="slider"></span>
@@ -176,24 +159,23 @@
           </div>
           <div class="divider"></div>
           <div class="card-section">
-            <div class="field-label">Windows 屏幕采集后端</div>
+            <div class="field-label">屏幕采集后端</div>
             <div class="seg-control" id="backendSeg">
-              <button type="button" data-val="auto" aria-pressed="false">自动（推荐）</button>
-              <button type="button" data-val="wgc" aria-pressed="false">WGC / DWM</button>
-              <button type="button" data-val="dxgi" aria-pressed="false">DXGI 桌面复制</button>
+              <button type="button" data-val="auto" aria-pressed="false" title="优先 WGC，异常时自动回退 DXGI">自动</button>
+              <button type="button" data-val="wgc" aria-pressed="false">WGC</button>
+              <button type="button" data-val="dxgi" aria-pressed="false">DXGI</button>
             </div>
-            <p class="field-hint">自动模式优先 WGC，不支持或异常时自动回退 DXGI；切换后立即写入设置。</p>
           </div>
           <div class="divider"></div>
           <div class="card-actions-bar">
-            <button type="button" class="btn-outline" id="btnRmQr">连接二维码</button>
-            <button type="button" class="btn-primary" id="btnRmOpenWeb">在浏览器打开远控</button>
+            <button type="button" class="btn-outline" id="btnRmQr">二维码</button>
+            <button type="button" class="btn-primary" id="btnRmOpenWeb">打开远控</button>
           </div>
         </div>
 
         <div class="card">
           <div class="card-head">
-            <span class="card-title">检测到的显示器</span>
+            <span class="card-title">显示器</span>
             <span class="pill pill-neutral" id="rmMonCount">0 屏</span>
           </div>
           <div class="mon-list" id="rmMonList"></div>
@@ -204,35 +186,81 @@
       <div class="ws-body" id="paneAi" hidden>
         <div class="card">
           <div class="card-head">
-            <span class="card-title">模型接口配置</span>
+            <div class="profile-head-left">
+              <span class="card-title">已保存配置</span>
+              <span class="pill pill-neutral" id="aiProfileCount">1 个</span>
+            </div>
+            <button type="button" class="btn-outline btn-sm" id="btnNewAiProfile">+ 新建</button>
+          </div>
+          <div class="profile-list" id="aiProfileList"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title" id="aiEditorTitle">编辑配置</span>
             <span class="pill pill-neutral" id="aiTabProtoPill">OpenAI Compatible</span>
           </div>
+
           <div class="form-grid">
+            <div>
+              <label class="field-label" for="aiProfileName">配置名称</label>
+              <input class="input" id="aiProfileName" type="text" placeholder="如：FlyRouter / 本地 Ollama" />
+            </div>
             <div>
               <label class="field-label" for="aiProto">接口协议</label>
               <select class="input" id="aiProto">
                 <option value="openai_chat">OpenAI Compatible</option>
                 <option value="anthropic">Anthropic</option>
+                <option value="openai_codex">OpenAI Codex (ChatGPT 登录)</option>
               </select>
             </div>
-            <div>
-              <label class="field-label" for="aiModel">模型名称</label>
-              <div class="inline-group">
-                <input class="input" id="aiModel" type="text" placeholder="gpt-4o-mini" />
-                <button type="button" class="btn-outline btn-sm" id="btnFetchModels">拉取</button>
-              </div>
-            </div>
           </div>
-          <label class="field-label" for="aiBaseUrl">Base URL</label>
-          <input class="input" id="aiBaseUrl" type="text" placeholder="https://api.openai.com/v1" />
 
-          <label class="field-label" for="aiKey">API Key（Ollama / Strata 等本地模型可留空）</label>
-          <input class="input" id="aiKey" type="password" placeholder="sk-..." />
+          <div id="aiApiKeyFields">
+            <label class="field-label" for="aiBaseUrl">Base URL</label>
+            <input class="input" id="aiBaseUrl" type="text" placeholder="https://api.openai.com/v1" />
+
+            <label class="field-label" for="aiKey">API Key</label>
+            <input class="input" id="aiKey" type="password" placeholder="可选，本地模型留空" />
+          </div>
+
+          <div id="aiCodexBox" class="codex-auth-box" hidden>
+            <label class="field-label" for="aiCodexAccount">Codex 账号</label>
+            <div class="inline-group">
+              <select class="input" id="aiCodexAccount"></select>
+              <button type="button" class="btn-primary btn-sm" id="btnCodexLogin">登录</button>
+              <button type="button" class="btn-outline btn-sm" id="btnCodexCancel" hidden>取消</button>
+              <button type="button" class="btn-outline btn-sm" id="btnCodexLogout">退出</button>
+            </div>
+            <div class="codex-hint" id="aiCodexHint">使用浏览器完成 ChatGPT / OpenAI Codex OAuth 登录，无需填写 API Key（本机回调端口 1455）。</div>
+          </div>
+
+          <label class="field-label" for="aiModel">模型名称</label>
+          <div class="inline-group">
+            <input class="input" id="aiModel" type="text" placeholder="gpt-4o-mini" />
+            <button type="button" class="btn-outline btn-sm" id="btnFetchModels">拉取</button>
+          </div>
+          <select class="input model-select-list" id="aiModelSelect" hidden></select>
 
           <div class="feedback-line" id="aiFeedback"></div>
           <div class="card-actions-bar">
             <button type="button" class="btn-outline" id="btnTestAi">测试连接</button>
-            <button type="button" class="btn-primary" id="btnSaveAi">保存模型配置</button>
+            <button type="button" class="btn-primary" id="btnSaveAi">保存配置</button>
+            <button type="button" class="btn-primary" id="btnSaveAndEnableAi" hidden>保存并启用</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">系统提示词</span>
+            <span class="pill pill-neutral" id="aiSysPromptState">默认</span>
+          </div>
+          <div class="sys-prompt-hint">每个任务开始时仅随首条消息发送一次，不会每步重复附加，兼顾效果与 Token 成本（所有配置共用）。</div>
+          <textarea class="input sys-prompt-textarea" id="aiSystemPrompt" rows="7" placeholder="留空表示不附加系统提示词；点击「恢复默认」可填回推荐提示词"></textarea>
+          <div class="feedback-line" id="aiSysPromptFeedback"></div>
+          <div class="card-actions-bar">
+            <button type="button" class="btn-outline btn-sm" id="btnResetSysPrompt">恢复默认</button>
+            <button type="button" class="btn-primary btn-sm" id="btnSaveSysPrompt">保存提示词</button>
           </div>
         </div>
       </div>
@@ -241,23 +269,20 @@
       <div class="ws-body" id="paneSettings" hidden>
         <div class="card flush-card">
           <div class="setting-row">
-            <div>
-              <div class="row-title">网页内容自动写入本机剪贴板</div>
-              <div class="muted-text">收到手机发送的文本或截图后立即同步</div>
-            </div>
+            <div class="row-title">网页内容自动写入本机剪贴板</div>
             <label class="switch"><input type="checkbox" id="chkAutoSync" /><span class="slider"></span></label>
           </div>
           <div class="setting-row">
-            <div>
-              <div class="row-title">监听本机剪贴板变化</div>
-              <div class="muted-text">复制文本或截图后自动推送给网页端</div>
-            </div>
+            <div class="row-title">监听本机剪贴板变化</div>
             <label class="switch"><input type="checkbox" id="chkWatcher" /><span class="slider"></span></label>
           </div>
           <div class="setting-row">
             <div>
-              <div class="row-title">全局框选截图快捷键（Ctrl+1）</div>
-              <div class="muted-text" id="hotkeyStatusHint">含窗口吸附、矩形/椭圆/箭头/马赛克/序号/文字、OCR 与保存</div>
+              <div class="row-title row-title-inline">
+                <span>全局框选截图快捷键</span>
+                <kbd class="inline-kbd">Ctrl+1</kbd>
+              </div>
+              <div class="hotkey-error" id="hotkeyStatusHint" hidden></div>
             </div>
             <label class="switch"><input type="checkbox" id="chkHotkey" /><span class="slider"></span></label>
           </div>
@@ -266,10 +291,10 @@
         <div class="card">
           <div class="card-head"><span class="card-title">存储与端口</span></div>
           <label class="field-label" for="inputSaveDir">文件接收目录</label>
-          <input class="input" id="inputSaveDir" type="text" placeholder="例如 D:\Downloads\LanBridge" />
+          <input class="input" id="inputSaveDir" type="text" placeholder="D:\Downloads\LanBridge" />
           <div class="port-row">
             <div>
-              <label class="field-label" for="inputPort">HTTP 服务端口（重启生效）</label>
+              <label class="field-label" for="inputPort">HTTP 端口</label>
               <input class="input input-port" id="inputPort" type="number" min="1024" max="65535" />
             </div>
             <button type="button" class="btn-primary" id="btnSaveSettings">保存设置</button>
@@ -283,14 +308,14 @@
   <div class="modal-backdrop" id="qrModal" hidden>
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="qrTitle">
       <div class="modal-head">
-        <span id="qrTitle">手机扫码连接</span>
+        <span id="qrTitle">扫码连接</span>
         <button type="button" class="icon-only-btn" id="btnCloseQr" aria-label="关闭二维码">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
       <div class="modal-body qr-body">
         <div class="seg-control qr-seg" id="qrSeg">
-          <button type="button" data-kind="http" class="active">局域网 HTTP</button>
+          <button type="button" data-kind="http" class="active">HTTP</button>
           <button type="button" data-kind="https">HTTPS</button>
           <button type="button" data-kind="ts">Tailscale</button>
         </div>
@@ -304,13 +329,13 @@
   <div class="modal-backdrop" id="ocrModal" hidden>
     <div class="modal-card ocr-modal-card" role="dialog" aria-modal="true" aria-labelledby="ocrTitle">
       <div class="modal-head">
-        <span id="ocrTitle">OCR 文字识别结果</span>
+        <span id="ocrTitle">OCR 识别</span>
         <button type="button" class="icon-only-btn" id="btnCloseOcr" aria-label="关闭 OCR 预览">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
       <div class="ocr-body">
-        <textarea class="ocr-textarea" id="ocrTextArea" placeholder="未识别出文字内容，可在此手动修改或重试。"></textarea>
+        <textarea class="ocr-textarea" id="ocrTextArea" placeholder="未识别出文字"></textarea>
         <div class="ocr-foot">
           <span class="muted-text" id="ocrMeta">0 字符</span>
           <div class="ocr-actions">

@@ -2,6 +2,20 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v2.0.0] - 2026-12-30
+
+### 全面切换 Rust v2 架构（Windows 首发正式版）
+> **说明**：本次 `v2.0.0` 为 Rust v2 架构首个正式版，**先发布 Windows（`win64.zip`）**；macOS / Linux 原生远控（ScreenCaptureKit 回调）、交互式截图覆盖层与计算机操控 helper 将在后续 `v2.x` 版本中补齐并恢复多端发布。
+
+- **纯 Rust 核心与低内存桌面壳**：基于 `axum` + `rusqlite`（完全兼容 v1.x 数据库）+ `rust-embed` + `arboard` + Tauri 2 重构桌面端（`LanBridge.exe`）与无头服务端（`lanbridge-server.exe`）；大文件采用零缓冲直写分片上传（`.lanbridge-part` + `done.bin`），支持 HTTP Range 断点下载与 `batch-zip`。
+- **内置 120–180Hz 高刷 WebRTC 远控 + 完整 WS 兜底**：进程内集成 `native/rust-rtc`（Windows WGC/DXGI 采集 + MediaFoundation H.264 硬件编码 + UDP），自带 HMAC-SHA256 PIN 鉴权、Local Root CA HTTPS 伴随服务（395 天 SAN 证书）与局域网/Tailscale 发现；修复 WS 兜底空壳协议（`ping`/`pong`、`0x4B` `StretchBlt` JPEG 推流、多屏键鼠/文本/切屏/画质），并支持 **WS → WebRTC 无缝自动升级**与冷启动超时防误判。
+- **原生 Win32 截图、标注与 WinRT OCR**：实现框选截图覆盖层（矩形/椭圆/箭头/画笔/马赛克/序号/文字、6 色、撤销重做、4× 放大镜、`Ctrl+S` 保存、`[ − ] 4px [ + ]` 及滚轮 `1..24px` 粗细调节、`10px` 缩放手柄）、`Windows.Media.Ocr` 可编辑预览弹窗（确认后再复制同步），以及 `Ctrl+1` 前台不隐藏/后台不弹出主窗口行为。
+- **原生 Computer Use、多模型配置、Codex OAuth 与 Token 用量统计**：
+  - 集成零 Node.js 内嵌 Windows 原生 helper（UI Automation、OCR、输入与透明覆盖层）、多模型配置管理、自定义系统提示词与 OpenAI Codex OAuth 登录。
+  - 兼容 OpenAI Compatible / Anthropic / OpenAI Codex 三协议，支持自然语言定时任务（并发互斥排队、重启跳过过期周期）与任务执行历史。
+  - **新增 Token 用量统计**：无论手动发起还是定时任务，结束后均在最终回复、执行记录及 `summary` 中输出 `本次消耗 Token：总量（输入 · 输出）`（接口未返回时明确提示）。
+- **桌面 UI 精简与重设计**：采用双栏 App Shell（概览 / 远程桌面 / AI 操控 / 偏好设置），内置离线 SVG 二维码弹窗，移除冗余的引擎小字、侧栏底部截图按钮和版本字样。
+
 ## [v1.12.12] - 2026-12-29
 
 ### 新增 macOS 原生窗口吸附截图与悬停显示优化

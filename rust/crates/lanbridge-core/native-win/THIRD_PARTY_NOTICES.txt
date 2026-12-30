@@ -1,0 +1,14 @@
+Third-Party Notices
+===================
+
+The Windows native helper sources in this directory are vendored from
+Froredion/computer-use-mcp (MIT License), forked from domdomegg/computer-use-mcp.
+
+Source: https://github.com/Froredion/computer-use-mcp
+Commit: 871d0e95b11af02b984611e02a40d334bb9a70b2
+Files:
+  - perception-helper-win.cs
+  - input-helper-win.cs
+  - overlay-helper-win.cs
+
+See LICENSE in this directory for the full MIT License text.

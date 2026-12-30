@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::json;
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::ai_agent::{extract_json_object, AiAgentService};
@@ -47,6 +47,7 @@ pub struct AiSchedulerService {
     bus: EventBus,
     running: Arc<AtomicBool>,
     queue: Arc<Mutex<VecDeque<(String, String)>>>, // (schedule_id, trigger)
+    active_run: Arc<Mutex<Option<(String, i64, String)>>>, // (schedule_id, run_id, task_id)
 }
 
 impl AiSchedulerService {
@@ -57,6 +58,7 @@ impl AiSchedulerService {
             bus,
             running: Arc::new(AtomicBool::new(false)),
             queue: Arc::new(Mutex::new(VecDeque::new())),
+            active_run: Arc::new(Mutex::new(None)),
         };
         // Skip expired cycles on startup so rebooting never storms missed runs!
         svc.roll_forward_expired_on_boot();
@@ -117,7 +119,7 @@ impl AiSchedulerService {
         }
         let svc = self.clone();
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(10));
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
             while svc.running.load(Ordering::Relaxed) {
                 ticker.tick().await;
                 svc.tick_once().await;
@@ -129,7 +131,65 @@ impl AiSchedulerService {
         self.running.store(false, Ordering::SeqCst);
     }
 
+    fn sync_active_run(&self) {
+        let tracked = self.active_run.lock().unwrap().clone();
+        let Some((schedule_id, run_id, task_id)) = tracked else {
+            return;
+        };
+        let status = self.ai.get_status();
+        let cur_tid = status.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
+        let active = status.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+        if active && cur_tid == task_id {
+            return;
+        }
+        let state = status.get("state").and_then(|v| v.as_str()).unwrap_or("completed");
+        let final_status = match state {
+            "error" | "failed" => "error",
+            "stopped" => "stopped",
+            _ => "completed",
+        };
+        let summary = status.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+        let error = status.get("error").and_then(|v| v.as_str()).unwrap_or("");
+        self.db
+            .update_ai_schedule_run(run_id, final_status, summary, error);
+        let _ = self.db.update_ai_schedule_fields(
+            &schedule_id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(final_status),
+            Some(summary),
+            Some(error),
+            None,
+        );
+        *self.active_run.lock().unwrap() = None;
+        self.bus
+            .publish("ai_schedules_updated", &json!({ "id": schedule_id }));
+    }
+
+    pub fn enrich_task(&self, item: &AiSchedule) -> Value {
+        let mut v = serde_json::to_value(item).unwrap_or_else(|_| json!({}));
+        let active_id = self
+            .active_run
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(sid, _, _)| sid.clone());
+        let is_running = self.ai.is_active() && active_id.as_deref() == Some(item.id.as_str());
+        let is_queued = self.queue.lock().unwrap().iter().any(|(id, _)| id == &item.id);
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("is_running".to_string(), json!(is_running));
+            obj.insert("is_queued".to_string(), json!(is_queued));
+        }
+        v
+    }
+
     async fn tick_once(&self) {
+        self.sync_active_run();
         let now = now_f64();
         let tasks = self.db.list_ai_schedules().unwrap_or_default();
         for t in tasks {
@@ -184,9 +244,10 @@ impl AiSchedulerService {
             .map_err(|e| e.to_string())?;
         match self.ai.start_task(&item.instruction, item.monitor_id) {
             Ok(snap) => {
-                let tid = snap["task_id"].as_str().unwrap_or("");
+                let tid = snap["task_id"].as_str().unwrap_or("").to_string();
+                *self.active_run.lock().unwrap() = Some((schedule_id.to_string(), run.id, tid.clone()));
                 self.db
-                    .update_ai_schedule_run(run.id, "started", &format!("已启动任务 {tid}"), "");
+                    .update_ai_schedule_run(run.id, "running", &format!("已启动任务 {tid}"), "");
                 let updated = self
                     .db
                     .update_ai_schedule_fields(
@@ -232,6 +293,14 @@ impl AiSchedulerService {
 
     pub fn list_tasks(&self) -> Vec<AiSchedule> {
         self.db.list_ai_schedules().unwrap_or_default()
+    }
+
+    pub fn list_tasks_json(&self) -> Vec<Value> {
+        self.sync_active_run();
+        self.list_tasks()
+            .iter()
+            .map(|t| self.enrich_task(t))
+            .collect()
     }
 
     pub fn get_runs(&self, schedule_id: &str, limit: usize) -> Vec<AiScheduleRun> {

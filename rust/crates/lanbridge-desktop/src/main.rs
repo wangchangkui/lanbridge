@@ -176,6 +176,35 @@ async fn test_ai_connection(state: State<'_, DesktopState>, payload: Value) -> R
 }
 
 #[tauri::command]
+fn codex_auth_accounts(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let handle = get_handle(&state)?;
+    serde_json::to_value(handle.state.ai.codex_auth().list_accounts()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn codex_auth_login(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let handle = get_handle(&state)?;
+    let acct = handle.state.ai.codex_auth().login().await?;
+    let all = handle.state.ai.codex_auth().list_accounts();
+    Ok(json!({ "account": acct, "accounts": all }))
+}
+
+#[tauri::command]
+fn codex_auth_cancel(state: State<'_, DesktopState>) -> Result<bool, String> {
+    let handle = get_handle(&state)?;
+    handle.state.ai.codex_auth().cancel_login();
+    Ok(true)
+}
+
+#[tauri::command]
+async fn codex_auth_logout(state: State<'_, DesktopState>, id: String) -> Result<Value, String> {
+    let handle = get_handle(&state)?;
+    let revoked = handle.state.ai.codex_auth().logout(&id).await?;
+    let all = handle.state.ai.codex_auth().list_accounts();
+    Ok(json!({ "revoked": revoked, "accounts": all }))
+}
+
+#[tauri::command]
 fn trigger_screenshot(app: AppHandle, state: State<'_, DesktopState>) -> Result<Value, String> {
     let handle = get_handle(&state)?;
     launch_shot_overlay(&handle, Some(app));
@@ -374,6 +403,10 @@ fn main() {
             save_ai_config,
             fetch_ai_models,
             test_ai_connection,
+            codex_auth_accounts,
+            codex_auth_login,
+            codex_auth_cancel,
+            codex_auth_logout,
             trigger_screenshot,
             commit_ocr_text,
             copy_text,

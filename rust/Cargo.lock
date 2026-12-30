@@ -2625,7 +2625,7 @@ dependencies = [
 
 [[package]]
 name = "lanbridge-core"
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 dependencies = [
  "arboard",
  "axum",
@@ -2664,7 +2664,7 @@ dependencies = [
 
 [[package]]
 name = "lanbridge-desktop"
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 dependencies = [
  "lanbridge-core",
  "lanbridge-shot",
@@ -2692,7 +2692,7 @@ dependencies = [
 
 [[package]]
 name = "lanbridge-server"
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 dependencies = [
  "lanbridge-core",
  "tokio",
@@ -2700,7 +2700,7 @@ dependencies = [
 
 [[package]]
 name = "lanbridge-shot"
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 dependencies = [
  "image",
  "lanbridge-core",

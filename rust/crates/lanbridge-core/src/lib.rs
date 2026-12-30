@@ -1,11 +1,13 @@
 pub mod ai_agent;
 pub mod ai_scheduler;
 pub mod clipboard;
+pub mod codex_auth;
 pub mod config;
 pub mod cron_util;
 pub mod db;
 pub mod events;
 pub mod http;
+pub mod native_cu;
 pub mod net;
 pub mod remote;
 pub mod tls;
