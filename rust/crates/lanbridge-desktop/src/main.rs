@@ -44,36 +44,28 @@ fn open_system_url(url: &str) {
     }
 }
 
-fn launch_shot_overlay(handle: &Arc<ServerHandle>, app: Option<AppHandle>, hide_main: bool) {
-    let maybe_win = if hide_main {
-        app.as_ref().and_then(|a| a.get_webview_window("main"))
-    } else {
-        None
-    };
-    if let Some(ref w) = maybe_win {
-        let _ = w.hide();
-        std::thread::sleep(std::time::Duration::from_millis(120));
-    }
-    let restore_app = if hide_main { app } else { None };
+fn launch_shot_overlay(handle: &Arc<ServerHandle>, app: Option<AppHandle>) {
+    // Never hide LanBridge when it's in the foreground, and never pop it up when it's in the background!
+    // Exception: only show the main window when OCR finishes so the user can preview/edit recognized text.
     lanbridge_shot::launch_interactive_capture(
         handle.state.db.clone(),
         handle.state.bus.clone(),
         handle.state.clipboard.clone(),
-        Some(Box::new(move |res| {
-            if let Some(a) = restore_app {
-                if let Some(w) = a.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.set_focus();
+        Some(Box::new(move |evt| {
+            let Some(a) = app else { return };
+            match evt {
+                lanbridge_shot::ShotDoneEvent::OcrReady { text } => {
+                    show_main(&a);
+                    let _ = a.emit("ocr-result", json!({ "text": text }));
                 }
-                match res {
-                    Ok(Some(msg)) => {
-                        let _ = a.emit("shot-status", json!({ "ok": true, "message": msg }));
-                    }
-                    Err(err) => {
-                        let _ = a.emit("shot-status", json!({ "ok": false, "message": err }));
-                    }
-                    Ok(None) => {}
+                lanbridge_shot::ShotDoneEvent::Copied { message }
+                | lanbridge_shot::ShotDoneEvent::Saved { message } => {
+                    let _ = a.emit("shot-status", json!({ "ok": true, "message": message }));
                 }
+                lanbridge_shot::ShotDoneEvent::Failed { message } => {
+                    let _ = a.emit("shot-status", json!({ "ok": false, "message": message }));
+                }
+                lanbridge_shot::ShotDoneEvent::Cancelled => {}
             }
         })),
     );
@@ -186,12 +178,32 @@ async fn test_ai_connection(state: State<'_, DesktopState>, payload: Value) -> R
 #[tauri::command]
 fn trigger_screenshot(app: AppHandle, state: State<'_, DesktopState>) -> Result<Value, String> {
     let handle = get_handle(&state)?;
-    let is_visible = app
-        .get_webview_window("main")
-        .and_then(|w| w.is_visible().ok())
-        .unwrap_or(false);
-    launch_shot_overlay(&handle, Some(app), is_visible);
+    launch_shot_overlay(&handle, Some(app));
     Ok(json!({ "ok": true }))
+}
+
+#[tauri::command]
+fn commit_ocr_text(state: State<'_, DesktopState>, text: String) -> Result<bool, String> {
+    let handle = get_handle(&state)?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let ok = handle.state.clipboard.write_text(trimmed);
+    let h = lanbridge_core::db::Database::hash_text(trimmed);
+    if let Ok(item) = handle.state.db.add_clipboard_item(
+        "text",
+        trimmed,
+        &h,
+        "windows",
+        "OCR 识别",
+        None,
+        0,
+        0,
+    ) {
+        handle.state.bus.publish("clipboard_added", &item);
+    }
+    Ok(ok)
 }
 
 #[tauri::command]
@@ -282,11 +294,7 @@ fn main() {
                     if event.state() == ShortcutState::Pressed && shortcut == &hk_shortcut {
                         if let Some(ref h) = handle_for_hk {
                             if h.state.db.get_settings().screenshot_hotkey_enabled {
-                                let is_visible = app
-                                    .get_webview_window("main")
-                                    .and_then(|w| w.is_visible().ok())
-                                    .unwrap_or(false);
-                                launch_shot_overlay(h, Some(app.clone()), is_visible);
+                                launch_shot_overlay(h, Some(app.clone()));
                             }
                         }
                     }
@@ -324,7 +332,7 @@ fn main() {
                     }
                     "shot" => {
                         if let Some(ref h) = handle_for_menu {
-                            launch_shot_overlay(h, Some(app.clone()), false);
+                            launch_shot_overlay(h, Some(app.clone()));
                         }
                     }
                     "quit" => {
@@ -367,6 +375,7 @@ fn main() {
             fetch_ai_models,
             test_ai_connection,
             trigger_screenshot,
+            commit_ocr_text,
             copy_text,
             open_browser,
             open_save_dir,

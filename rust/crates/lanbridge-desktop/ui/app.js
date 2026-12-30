@@ -340,11 +340,43 @@
     }
   };
 
-  // Listen for screenshot completion status from Rust overlay thread
+  // OCR Preview Modal
+  function updateOcrMeta() {
+    const len = ($("ocrTextArea").value || "").length;
+    $("ocrMeta").textContent = len > 0 ? `${len} 字符（可编辑后再复制）` : "未识别出文字";
+  }
+  $("ocrTextArea").oninput = updateOcrMeta;
+  function closeOcr() { $("ocrModal").hidden = true; }
+  $("btnCloseOcr").onclick = closeOcr;
+  $("btnOcrCancel").onclick = closeOcr;
+  $("ocrModal").onclick = (e) => { if (e.target === $("ocrModal")) closeOcr(); };
+  $("btnOcrCopy").onclick = async () => {
+    const txt = ($("ocrTextArea").value || "").trim();
+    if (!txt) {
+      toast("没有可复制的文字");
+      return;
+    }
+    try {
+      await invoke("commit_ocr_text", { text: txt });
+      toast("OCR 文字已复制并同步");
+      closeOcr();
+    } catch (e) {
+      toast(String(e));
+    }
+  };
+
+  // Listen for screenshot & OCR events from Rust overlay thread
   if (tauri.event && typeof tauri.event.listen === "function") {
     tauri.event.listen("shot-status", (ev) => {
       const p = ev.payload || {};
       if (p.message) toast(p.message);
+    });
+    tauri.event.listen("ocr-result", (ev) => {
+      const p = ev.payload || {};
+      $("ocrTextArea").value = p.text || "";
+      updateOcrMeta();
+      $("ocrModal").hidden = false;
+      $("ocrTextArea").focus();
     });
   }
 

@@ -139,59 +139,58 @@ pub fn save_rgba_and_sync(
     Ok(item)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub enum ShotDoneEvent {
+    Cancelled,
+    Copied { message: String },
+    Saved { message: String },
+    OcrReady { text: String },
+    Failed { message: String },
+}
+
 /// Launch the interactive native screenshot overlay on a dedicated OS thread.
-/// Supports Copy, Save-as-PNG, and native Windows WinRT OCR text extraction.
+/// Supports Copy, Save-as-PNG, and native Windows WinRT OCR preview (returns text without
+/// silently overwriting the clipboard so the user can review/edit it first).
 pub fn launch_interactive_capture(
     db: Database,
     bus: EventBus,
     clipboard: ClipboardService,
-    on_done: Option<Box<dyn FnOnce(Result<Option<String>, String>) + Send>>,
+    on_done: Option<Box<dyn FnOnce(ShotDoneEvent) + Send>>,
 ) {
     let _ = std::thread::Builder::new()
         .name("lanbridge-shot-overlay".to_string())
         .spawn(move || {
             #[cfg(windows)]
-            let outcome = match overlay_win::run_interactive_capture() {
+            let evt = match overlay_win::run_interactive_capture() {
                 Ok(overlay_win::OverlayOutcome::CopyImage(rgba)) => {
-                    save_rgba_and_sync(&db, &bus, &clipboard, &rgba)
-                        .map(|_| Some("截图已复制并同步".to_string()))
-                }
-                Ok(overlay_win::OverlayOutcome::SavedFile(path)) => {
-                    Ok(Some(format!("已保存：{path}")))
-                }
-                Ok(overlay_win::OverlayOutcome::OcrImage(rgba)) => {
-                    match ocr_win::recognize_rgba(&rgba) {
-                        Ok(text) if !text.trim().is_empty() => {
-                            let h = Database::hash_text(&text);
-                            let _ = clipboard.write_text(&text);
-                            if let Ok(item) = db.add_clipboard_item(
-                                "text",
-                                &text,
-                                &h,
-                                "windows",
-                                "OCR 识别",
-                                None,
-                                0,
-                                0,
-                            ) {
-                                bus.publish("clipboard_added", &item);
-                            }
-                            Ok(Some("OCR 文字已复制并同步至剪贴板".to_string()))
-                        }
-                        Ok(_) => Ok(Some("未识别出文字内容".to_string())),
-                        Err(e) => Err(e),
+                    match save_rgba_and_sync(&db, &bus, &clipboard, &rgba) {
+                        Ok(_) => ShotDoneEvent::Copied {
+                            message: "截图已复制并同步".to_string(),
+                        },
+                        Err(e) => ShotDoneEvent::Failed { message: e },
                     }
                 }
-                Ok(overlay_win::OverlayOutcome::Cancelled) => Ok(None),
-                Err(e) => Err(e),
+                Ok(overlay_win::OverlayOutcome::SavedFile(path)) => ShotDoneEvent::Saved {
+                    message: format!("已保存：{path}"),
+                },
+                Ok(overlay_win::OverlayOutcome::OcrImage(rgba)) => {
+                    match ocr_win::recognize_rgba(&rgba) {
+                        Ok(text) => ShotDoneEvent::OcrReady { text },
+                        Err(e) => ShotDoneEvent::Failed { message: e },
+                    }
+                }
+                Ok(overlay_win::OverlayOutcome::Cancelled) => ShotDoneEvent::Cancelled,
+                Err(e) => ShotDoneEvent::Failed { message: e },
             };
             #[cfg(not(windows))]
-            let outcome: Result<Option<String>, String> = {
+            let evt = {
                 let _ = (db, bus, clipboard);
-                Err("当前平台交互式原生截图覆盖层尚未实现".to_string())
+                ShotDoneEvent::Failed {
+                    message: "当前平台交互式原生截图覆盖层尚未实现".to_string(),
+                }
             };
             if let Some(cb) = on_done {
-                cb(outcome);
+                cb(evt);
             }
         });
 }

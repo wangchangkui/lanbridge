@@ -56,7 +56,8 @@ const PALETTE: [(u8, u8, u8); 6] = [
     (15, 23, 42),    // Slate
 ];
 
-const STROKE_SIZES: [i32; 3] = [2, 4, 7];
+const MIN_STROKE: i32 = 1;
+const MAX_STROKE: i32 = 24;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -134,7 +135,7 @@ struct OverlayState {
     tool: Tool,
     drag: DragKind,
     color_idx: usize,
-    size_idx: usize,
+    stroke_size: i32,
     press_x: i32,
     press_y: i32,
     orig_sel: Option<RECT>,
@@ -146,7 +147,9 @@ struct OverlayState {
     toolbar_btns: Vec<TbBtn>,
     style_bar_rect: Option<RECT>,
     swatch_rects: Vec<(usize, RECT)>,
-    size_rects: Vec<(usize, RECT)>,
+    size_minus_rect: Option<RECT>,
+    size_plus_rect: Option<RECT>,
+    size_label_rect: Option<RECT>,
     text_edit_hwnd: HWND,
     text_edit_pos: (i32, i32),
     outcome: OverlayOutcome,
@@ -161,7 +164,7 @@ impl OverlayState {
     }
 
     fn cur_size(&self) -> i32 {
-        STROKE_SIZES[self.size_idx]
+        self.stroke_size.clamp(MIN_STROKE, MAX_STROKE)
     }
 
     fn next_step_num(&self) -> u32 {
@@ -207,7 +210,7 @@ impl OverlayState {
 
     fn hit_handle(&self, cx: i32, cy: i32) -> u8 {
         let Some(r) = self.sel else { return 0 };
-        let tol = 7;
+        let tol = 10;
         let l = (cx - r.left).abs() <= tol;
         let ri = (cx - r.right).abs() <= tol;
         let t = (cy - r.top).abs() <= tol;
@@ -238,7 +241,9 @@ impl OverlayState {
     fn layout_toolbar(&mut self) {
         self.toolbar_btns.clear();
         self.swatch_rects.clear();
-        self.size_rects.clear();
+        self.size_minus_rect = None;
+        self.size_plus_rect = None;
+        self.size_label_rect = None;
         self.style_bar_rect = None;
         if self.phase != Phase::Ready {
             return;
@@ -289,16 +294,18 @@ impl OverlayState {
         });
 
         if show_style {
-            let sw = 6 * 24 + 3 * 28 + 26;
+            // [ - ]  4px  [ + ]  |  6 color swatches
+            let sw = 26 + 44 + 26 + 18 + 6 * 24 + 12;
             let sx = (x0 + tb_w - sw).clamp(6, (self.vw - sw - 6).max(6));
             let sy = if y0 + tb_h + 38 <= self.vh { y0 + tb_h + 5 } else { (y0 - 37).max(4) };
             self.style_bar_rect = Some(RECT { left: sx, top: sy, right: sx + sw, bottom: sy + 30 });
             let mut px = sx + 8;
-            for idx in 0..STROKE_SIZES.len() {
-                self.size_rects.push((idx, RECT { left: px, top: sy + 4, right: px + 24, bottom: sy + 26 }));
-                px += 27;
-            }
-            px += 8;
+            self.size_minus_rect = Some(RECT { left: px, top: sy + 4, right: px + 24, bottom: sy + 26 });
+            px += 26;
+            self.size_label_rect = Some(RECT { left: px, top: sy + 4, right: px + 40, bottom: sy + 26 });
+            px += 42;
+            self.size_plus_rect = Some(RECT { left: px, top: sy + 4, right: px + 24, bottom: sy + 26 });
+            px += 34;
             for idx in 0..PALETTE.len() {
                 self.swatch_rects.push((idx, RECT { left: px, top: sy + 6, right: px + 18, bottom: sy + 24 }));
                 px += 23;
@@ -666,23 +673,27 @@ impl OverlayState {
 
         if let Some(sb) = self.style_bar_rect {
             self.draw_pill(hdc, sb, rgb(15, 23, 42), rgb(51, 65, 85), 7);
-            for &(idx, rc) in &self.size_rects {
-                let sel_s = idx == self.size_idx;
-                let fill = if sel_s { rgb(37, 99, 235) } else { rgb(30, 41, 59) };
-                self.draw_pill(hdc, rc, fill, fill, 4);
-                let cx = (rc.left + rc.right) / 2;
-                let cy = (rc.top + rc.bottom) / 2;
-                let d = (STROKE_SIZES[idx] / 2).max(2);
-                let br = CreateSolidBrush(rgb(248, 250, 252));
-                let pn = CreatePen(PS_SOLID, 1, rgb(248, 250, 252));
-                let op = SelectObject(hdc, pn);
-                let ob = SelectObject(hdc, br);
-                Ellipse(hdc, cx - d, cy - d, cx + d + 1, cy + d + 1);
-                SelectObject(hdc, ob);
-                SelectObject(hdc, op);
-                DeleteObject(br);
-                DeleteObject(pn);
+            let of = SelectObject(hdc, self.font_sm);
+            SetBkMode(hdc, TRANSPARENT as i32);
+            SetTextColor(hdc, rgb(248, 250, 252));
+            if let Some(rc) = self.size_minus_rect {
+                self.draw_pill(hdc, rc, rgb(30, 41, 59), rgb(71, 85, 105), 4);
+                let mut r = rc;
+                let mut t = wide("−");
+                DrawTextW(hdc, t.as_mut_ptr(), (t.len() - 1) as i32, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
+            if let Some(rc) = self.size_label_rect {
+                let mut r = rc;
+                let mut t = wide(&format!("{}px", self.cur_size()));
+                DrawTextW(hdc, t.as_mut_ptr(), (t.len() - 1) as i32, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+            if let Some(rc) = self.size_plus_rect {
+                self.draw_pill(hdc, rc, rgb(30, 41, 59), rgb(71, 85, 105), 4);
+                let mut r = rc;
+                let mut t = wide("+");
+                DrawTextW(hdc, t.as_mut_ptr(), (t.len() - 1) as i32, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+            SelectObject(hdc, of);
             for &(idx, rc) in &self.swatch_rects {
                 let (cr, cg, cb) = PALETTE[idx];
                 let border = if idx == self.color_idx { rgb(96, 165, 250) } else { rgb(71, 85, 105) };
@@ -863,8 +874,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let delta = ((wp >> 16) & 0xFFFF) as i16;
             if let Some(st) = state_mut() {
                 if st.tool != Tool::None {
-                    if delta > 0 && st.size_idx + 1 < STROKE_SIZES.len() { st.size_idx += 1; }
-                    else if delta < 0 && st.size_idx > 0 { st.size_idx -= 1; }
+                    if delta > 0 {
+                        st.stroke_size = (st.stroke_size + 1).min(MAX_STROKE);
+                    } else if delta < 0 {
+                        st.stroke_size = (st.stroke_size - 1).max(MIN_STROKE);
+                    }
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
             }
@@ -942,10 +956,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 st.press_x = cx;
                 st.press_y = cy;
                 if st.phase == Phase::Ready {
-                    // Style bar clicks
-                    if let Some(&(idx, _)) = st.size_rects.iter().find(|&&(_, rc)| OverlayState::in_rect(rc, cx, cy)) {
+                    // Style bar clicks: [ - ]  Npx  [ + ]  and color swatches
+                    if st.size_minus_rect.map(|rc| OverlayState::in_rect(rc, cx, cy)).unwrap_or(false) {
                         ReleaseCapture();
-                        st.size_idx = idx;
+                        st.stroke_size = (st.stroke_size - 1).max(MIN_STROKE);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                        return 0;
+                    }
+                    if st.size_plus_rect.map(|rc| OverlayState::in_rect(rc, cx, cy)).unwrap_or(false) {
+                        ReleaseCapture();
+                        st.stroke_size = (st.stroke_size + 1).min(MAX_STROKE);
                         InvalidateRect(hwnd, ptr::null(), 0);
                         return 0;
                     }
@@ -1243,7 +1263,7 @@ unsafe fn run_overlay_inner() -> Result<OverlayOutcome, String> {
         tool: Tool::None,
         drag: DragKind::None,
         color_idx: 0,
-        size_idx: 1,
+        stroke_size: 4,
         press_x: 0, press_y: 0,
         orig_sel: None, sel: None,
         hover_title: String::new(),
@@ -1253,7 +1273,9 @@ unsafe fn run_overlay_inner() -> Result<OverlayOutcome, String> {
         toolbar_btns: Vec::new(),
         style_bar_rect: None,
         swatch_rects: Vec::new(),
-        size_rects: Vec::new(),
+        size_minus_rect: None,
+        size_plus_rect: None,
+        size_label_rect: None,
         text_edit_hwnd: ptr::null_mut(),
         text_edit_pos: (0, 0),
         outcome: OverlayOutcome::Cancelled,
