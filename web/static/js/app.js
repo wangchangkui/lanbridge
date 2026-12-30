@@ -1434,6 +1434,7 @@
     es.addEventListener("ai_task_update", () => {
       sseState.lastActivityAt = Date.now();
       window.LanBridgeAI?.refreshTask();
+      window.LanBridgeSchedules?.onUpdated();
     });
 
     es.addEventListener("ai_schedules_updated", () => {

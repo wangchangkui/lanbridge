@@ -880,6 +880,24 @@ async fn offer_handler(
     }))
 }
 
+pub fn query_host_monitors_json() -> String {
+    serde_json::to_string(&query_host_monitors()).unwrap_or_else(|_| "[]".to_string())
+}
+
+pub fn run_webrtc_server_blocking(ctrl_port: u16, udp_port: u16) -> Result<(), String> {
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetProcessDPIAware();
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(run_webrtc_server(ctrl_port, udp_port))
+        .map_err(|e| e.to_string())
+}
+
 pub fn run_standalone_cli() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     unsafe {

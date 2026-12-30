@@ -190,9 +190,19 @@
       editBtn.type = "button";
       editBtn.onclick = () => openEditDialog(item);
 
-      const runBtn = el("button", "ai-sched-act", item.is_running ? "运行中" : item.is_queued ? "排队中" : "立即执行");
+      const aiBusy = Boolean(window.LanBridgeAI?.isRunning?.());
+      const anySchedRunning = state.items.some((x) => x.is_running);
+      const busyElsewhere = !item.is_running && !item.is_queued && (aiBusy || anySchedRunning);
+      const runLabel = item.is_running
+        ? "运行中"
+        : item.is_queued
+        ? "排队中"
+        : busyElsewhere
+        ? "AI 执行中"
+        : "立即执行";
+      const runBtn = el("button", "ai-sched-act", runLabel);
       runBtn.type = "button";
-      runBtn.disabled = Boolean(item.is_running || item.is_queued);
+      runBtn.disabled = Boolean(item.is_running || item.is_queued || busyElsewhere);
       runBtn.onclick = () => runNow(item);
 
       const runsBtn = el("button", "ai-sched-act", "记录");
@@ -417,13 +427,18 @@
   }
 
   async function runNow(item) {
+    if (item.is_running || item.is_queued) return;
+    item.is_running = true;
+    renderList();
     try {
       await apiJson(`/api/ai/schedules/${encodeURIComponent(item.id)}/run-now`, {
         method: "POST",
       });
       await refresh();
-      toast(`已加入执行队列：「${item.title}」`);
+      toast(`已开始执行：「${item.title}」`);
     } catch (err) {
+      item.is_running = false;
+      renderList();
       toast(err.message || "无法立即执行");
     }
   }

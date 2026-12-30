@@ -7,28 +7,20 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release version tag (e.g. v1.12.12)"
+        description: "Release version tag (e.g. v2.0.0)"
         required: true
-        default: "v1.12.12"
+        default: "v2.0.0"
 
 permissions:
   contents: write
 
-env:
-  PYTHONUTF8: "1"
-
 jobs:
   build-windows:
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Set up Python 3.13
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -36,22 +28,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "native/rust-rtc -> target"
-
-      - name: Build native Rust 60FPS WebRTC engine (lanbridge-rtc)
-        shell: pwsh
-        run: |
-          cargo build --release --manifest-path native/rust-rtc/Cargo.toml
-          New-Item -ItemType Directory -Force -Path bin | Out-Null
-          Copy-Item -Force native/rust-rtc/target/release/lanbridge-rtc.exe bin/lanbridge-rtc.exe
-          Get-Item bin/lanbridge-rtc.exe | Select-Object FullName, Length
-
-      - name: Install build dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-build.txt
-          python -m unittest discover -s tests -v
-          python -m compileall -q src launcher.py scripts/build_release.py
+          workspaces: "rust -> target"
 
       - name: Resolve version tag
         id: meta
@@ -64,105 +41,79 @@ jobs:
           }
           echo "tag=$tag" >> $env:GITHUB_OUTPUT
 
-      - name: Build Windows release package
-        run: python scripts/build_release.py --version ${{ steps.meta.outputs.tag }}
-
-      - name: Smoke-test Windows standalone executable & bundled Rust WebRTC engine
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Run Rust workspace tests
         shell: pwsh
+        working-directory: rust
+        run: cargo test --workspace
+
+      - name: Build Windows release binaries (Desktop + Server)
+        shell: pwsh
+        working-directory: rust
+        run: cargo build --release -p lanbridge-desktop -p lanbridge-server
+
+      - name: Package Windows release archive and SHA-256 checksum
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $stage = Join-Path (Get-Location) "release-stage\LanBridge"
+          $relDir = Join-Path (Get-Location) "release"
+          New-Item -ItemType Directory -Force -Path $stage, $relDir | Out-Null
+          Copy-Item -Force "rust\target\release\LanBridge.exe" (Join-Path $stage "LanBridge.exe")
+          Copy-Item -Force "rust\target\release\lanbridge-server.exe" (Join-Path $stage "lanbridge-server.exe")
+          if (Test-Path "LICENSE") { Copy-Item -Force "LICENSE" (Join-Path $stage "LICENSE") }
+          if (Test-Path "CHANGELOG.md") { Copy-Item -Force "CHANGELOG.md" (Join-Path $stage "CHANGELOG.md") }
+          $notices = "rust\crates\lanbridge-core\native-win\THIRD_PARTY_NOTICES.txt"
+          if (Test-Path $notices) { Copy-Item -Force $notices (Join-Path $stage "THIRD_PARTY_NOTICES.txt") }
+
+          $zipName = "LanBridge-$env:TAG-win64.zip"
+          $zipPath = Join-Path $relDir $zipName
+          Compress-Archive -Path $stage -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content -Path (Join-Path $relDir "SHA256SUMS-win64.txt") -Encoding ascii -NoNewline
+          Add-Content -Path (Join-Path $relDir "SHA256SUMS-win64.txt") -Value "`n" -NoNewline
+          Get-Item $zipPath | Select-Object FullName, Length
+
+      - name: Smoke-test packaged lanbridge-server.exe
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           $tmpData = Join-Path $env:RUNNER_TEMP "lanbridge-smoke"
           New-Item -ItemType Directory -Force -Path $tmpData | Out-Null
-          $env:LANBRIDGE_DATA_DIR = $tmpData
-          @'
-          import json
-          import os
-          import subprocess
-          import sys
-          import time
-          import urllib.request
-
-          t0 = time.perf_counter()
-          upd_log = os.path.join(os.environ["LANBRIDGE_DATA_DIR"], "upd.log")
-          upd_err = os.path.join(os.environ["LANBRIDGE_DATA_DIR"], "upd_err.log")
-          with open(upd_log, "wb") as fout, open(upd_err, "wb") as ferr:
-              upd_proc = subprocess.Popen(
-                  [os.path.abspath(r"dist\LanBridge.exe"), "--self-test-updater"],
-                  stdin=subprocess.DEVNULL,
-                  stdout=fout,
-                  stderr=ferr,
-              )
-          try:
-              rc = upd_proc.wait(timeout=60)
-          except subprocess.TimeoutExpired:
-              print("Windows packaged updater SSL self-test timed out after 60s!", flush=True)
-              subprocess.run(
-                  ["taskkill", "/F", "/T", "/PID", str(upd_proc.pid)],
-                  stdin=subprocess.DEVNULL,
-                  stdout=subprocess.DEVNULL,
-                  stderr=subprocess.DEVNULL,
-              )
-              for p in (upd_log, upd_err):
-                  if os.path.isfile(p):
-                      print(open(p, encoding="utf-8", errors="replace").read(), flush=True)
-              sys.exit(1)
-          upd_stdout = open(upd_log, encoding="utf-8", errors="replace").read().strip() if os.path.isfile(upd_log) else ""
-          upd_stderr = open(upd_err, encoding="utf-8", errors="replace").read().strip() if os.path.isfile(upd_err) else ""
-          if upd_stdout:
-              print(upd_stdout, flush=True)
-          if rc != 0:
-              print(f"Windows packaged updater SSL self-test failed (exit {rc}):", flush=True)
-              if upd_stderr:
-                  print(upd_stderr, flush=True)
-              sys.exit(1)
-          print(f"Updater self-test passed in {time.perf_counter() - t0:.2f}s", flush=True)
-
-          out_log = os.path.join(os.environ["LANBRIDGE_DATA_DIR"], "out.log")
-          err_log = os.path.join(os.environ["LANBRIDGE_DATA_DIR"], "err.log")
-          with open(out_log, "wb") as fout, open(err_log, "wb") as ferr:
-              proc = subprocess.Popen(
-                  [os.path.abspath(r"dist\LanBridge.exe"), "--cli", "--port", "18787"],
-                  stdin=subprocess.DEVNULL,
-                  stdout=fout,
-                  stderr=ferr,
-              )
-          try:
-              ready = False
-              for _ in range(35):
-                  try:
-                      with urllib.request.urlopen("http://127.0.0.1:18787/api/remote/status", timeout=2) as resp:
-                          st = json.loads(resp.read().decode("utf-8", errors="replace"))
-                      if st.get("webrtc_available") is True and st.get("engine") == "rust-webrtc-h264":
-                          with urllib.request.urlopen("http://127.0.0.1:18787/api/ai/capabilities", timeout=5) as resp:
-                              ai = json.loads(resp.read().decode("utf-8", errors="replace"))
-                          if not ai.get("capabilities", {}).get("playwright", {}).get("driver"):
-                              print("Bundled Playwright driver failed to start", flush=True)
-                              break
-                          if not ai.get("capabilities", {}).get("windows_uia", {}).get("active"):
-                              print("Packaged Windows UI Automation provider unavailable", flush=True)
-                              break
-                          print(f"Verified bundled Rust WebRTC engine: {json.dumps(st, ensure_ascii=False)}", flush=True)
-                          ready = True
-                          break
-                  except Exception:
-                      pass
-                  time.sleep(1)
-              if not ready:
-                  print("Windows smoke test failed! stdout/stderr:", flush=True)
-                  for p in (out_log, err_log):
-                      if os.path.isfile(p):
-                          print(open(p, encoding="utf-8", errors="replace").read(), flush=True)
-                  sys.exit(1)
-          finally:
-              subprocess.run(
-                  ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                  stdin=subprocess.DEVNULL,
-                  stdout=subprocess.DEVNULL,
-                  stderr=subprocess.DEVNULL,
-              )
-          '@ | python -
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $srv = Resolve-Path "release-stage\LanBridge\lanbridge-server.exe"
+          $outLog = Join-Path $tmpData "out.log"
+          $errLog = Join-Path $tmpData "err.log"
+          $proc = Start-Process -FilePath $srv -ArgumentList "--port","18787","--data-dir",$tmpData,"--no-watcher" -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru -WindowStyle Hidden
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              try {
+                $info = Invoke-RestMethod -Uri "http://127.0.0.1:18787/api/info" -TimeoutSec 2
+                $st = Invoke-RestMethod -Uri "http://127.0.0.1:18787/api/remote/status" -TimeoutSec 2
+                $ai = Invoke-RestMethod -Uri "http://127.0.0.1:18787/api/ai/capabilities" -TimeoutSec 2
+                if ($st.webrtc_available -eq $true -and $st.engine -eq "rust-webrtc-h264" -and $ai.capabilities.engine -eq "native-cu") {
+                  Write-Host "Verified /api/info version=$($info.version) platform=$($info.platform)"
+                  Write-Host "Verified /api/remote/status engine=$($st.engine) webrtc=$($st.webrtc_available)"
+                  Write-Host "Verified /api/ai/capabilities engine=$($ai.capabilities.engine) requires_node=$($ai.capabilities.requires_node)"
+                  $ready = $true
+                  break
+                }
+              } catch {}
+              Start-Sleep -Seconds 1
+            }
+            if (-not $ready) {
+              Write-Host "Smoke test failed! Logs:"
+              if (Test-Path $outLog) { Get-Content $outLog }
+              if (Test-Path $errLog) { Get-Content $errLog }
+              exit 1
+            }
+          } finally {
+            if ($proc -and -not $proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
@@ -172,193 +123,8 @@ jobs:
             release/LanBridge-*-win64.zip
             release/SHA256SUMS-win64.txt
 
-  build-macos:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            runner: macos-15
-          - arch: x86_64
-            runner: macos-15-intel
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.13
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "native/rust-rtc -> target"
-
-      - name: Build native Rust 60FPS in-process WebRTC dylib (liblanbridge_rtc_lib.dylib)
-        shell: bash
-        run: |
-          cargo build --release --lib --manifest-path native/rust-rtc/Cargo.toml
-          mkdir -p bin
-          cp -f native/rust-rtc/target/release/liblanbridge_rtc_lib.dylib bin/liblanbridge_rtc_lib.dylib
-          file bin/liblanbridge_rtc_lib.dylib
-          ls -lh bin/liblanbridge_rtc_lib.dylib
-
-      - name: Install build dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-build.txt
-          python -m unittest discover -s tests -v
-          python -m compileall -q src launcher.py scripts/build_release.py
-
-      - name: Resolve version tag
-        id: meta
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-          else
-            TAG="${{ github.ref_name }}"
-          fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-
-      - name: Build macOS (${{ matrix.arch }}) DMG package
-        run: python scripts/build_release.py --version ${{ steps.meta.outputs.tag }}
-
-      - name: Smoke-test macOS (${{ matrix.arch }}) app bundle
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          file dist/LanBridge.app/Contents/MacOS/LanBridge
-          TMP_DATA=$(mktemp -d)
-          LANBRIDGE_DATA_DIR="$TMP_DATA" ./dist/LanBridge.app/Contents/MacOS/LanBridge --self-test-updater
-          LOG_FILE="$TMP_DATA/smoke.log"
-          LANBRIDGE_DATA_DIR="$TMP_DATA" ./dist/LanBridge.app/Contents/MacOS/LanBridge --cli --port 18787 >"$LOG_FILE" 2>&1 &
-          PID=$!
-          cleanup() {
-            kill "$PID" 2>/dev/null || true
-            wait "$PID" 2>/dev/null || true
-            rm -rf "$TMP_DATA"
-          }
-          trap cleanup EXIT
-          READY=0
-          for i in $(seq 1 45); do
-            INFO_JSON=$(curl -fsS --max-time 3 http://127.0.0.1:18787/api/info 2>/dev/null || true)
-            if printf '%s' "$INFO_JSON" | grep -Eq '"platform":[[:space:]]*"darwin"'; then
-              READY=1
-              break
-            fi
-            sleep 1
-          done
-          if [ "$READY" -ne 1 ]; then
-            echo "macOS smoke test timed out; process log:"
-            cat "$LOG_FILE" || true
-            exit 1
-          fi
-          curl -fsS --max-time 10 http://127.0.0.1:18787/api/ai/capabilities | \
-            python -c 'import sys,json; assert json.load(sys.stdin)["capabilities"]["playwright"]["driver"]'
-          curl -fsS --max-time 5 http://127.0.0.1:18787/ -o "$TMP_DATA/index.html"
-          grep -q 'LanBridge' "$TMP_DATA/index.html"
-          REMOTE_ST=$(curl -fsS --max-time 5 http://127.0.0.1:18787/api/remote/status)
-          echo "macOS remote status: $REMOTE_ST"
-          printf '%s' "$REMOTE_ST" | grep -Eq '"webrtc_available":[[:space:]]*true'
-          printf '%s' "$REMOTE_ST" | grep -q '"mac-webrtc-videotoolbox-h264"'
-          test -s "release/LanBridge-${{ steps.meta.outputs.tag }}-macos-${{ matrix.arch }}.dmg"
-
-      - name: Upload macOS (${{ matrix.arch }}) artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-macos-${{ matrix.arch }}
-          path: |
-            release/LanBridge-*-macos-${{ matrix.arch }}.dmg
-            release/SHA256SUMS-macos-${{ matrix.arch }}.txt
-
-  build-linux:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-latest
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.13
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
-      - name: Install build dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-build.txt
-          python -m unittest discover -s tests -v
-          python -m compileall -q src launcher.py scripts/build_release.py
-
-      - name: Resolve version tag
-        id: meta
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-          else
-            TAG="${{ github.ref_name }}"
-          fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-
-      - name: Build Linux (${{ matrix.arch }}) release package
-        run: python scripts/build_release.py --version ${{ steps.meta.outputs.tag }}
-
-      - name: Smoke-test Linux (${{ matrix.arch }}) binary
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          TMP_DIR=$(mktemp -d)
-          tar -xzf release/LanBridge-${{ steps.meta.outputs.tag }}-linux-${{ matrix.arch }}.tar.gz -C "$TMP_DIR"
-          LANBRIDGE_DATA_DIR="$TMP_DIR/data" "$TMP_DIR/LanBridge/LanBridge" --self-test-updater
-          "$TMP_DIR/LanBridge/LanBridge" --cli --port 18787 >"$TMP_DIR/smoke.log" 2>&1 &
-          PID=$!
-          cleanup() {
-            kill "$PID" 2>/dev/null || true
-            wait "$PID" 2>/dev/null || true
-            rm -rf "$TMP_DIR"
-          }
-          trap cleanup EXIT
-          READY=0
-          for i in $(seq 1 25); do
-            INFO_JSON=$(curl -fsS --max-time 3 http://127.0.0.1:18787/api/info 2>/dev/null || true)
-            if printf '%s' "$INFO_JSON" | grep -Eq '"port":[[:space:]]*18787'; then
-              READY=1
-              break
-            fi
-            sleep 1
-          done
-          test "$READY" -eq 1
-          curl -fsS --max-time 10 http://127.0.0.1:18787/api/ai/capabilities | \
-            python -c 'import sys,json; assert json.load(sys.stdin)["capabilities"]["playwright"]["driver"]'
-          curl -fsS --max-time 5 http://127.0.0.1:18787/ -o "$TMP_DIR/index.html"
-          grep -q 'LanBridge' "$TMP_DIR/index.html"
-
-      - name: Upload Linux (${{ matrix.arch }}) artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-linux-${{ matrix.arch }}
-          path: |
-            release/LanBridge-*-linux-${{ matrix.arch }}.tar.gz
-            release/SHA256SUMS-linux-${{ matrix.arch }}.txt
-
   publish-release:
-    needs: [build-windows, build-macos, build-linux]
+    needs: [build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -377,26 +143,23 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Download all artifacts
+      - name: Download Windows artifact
         uses: actions/download-artifact@v4
         with:
+          name: release-win64
           path: dist-release
-          merge-multiple: true
 
-      - name: Verify all five packages and prepare release notes
+      - name: Verify checksum and prepare release notes
         shell: bash
         env:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           awk -v heading="[$TAG]" '/^## / { selected = ($2 == heading); next } selected' CHANGELOG.md > release-notes.md
           cd dist-release
-          cat SHA256SUMS-*.txt | tr -d '\r' | sort -k2 > SHA256SUMS.txt
-          for target in win64.zip macos-{arm64,x86_64}.dmg linux-{arm64,x86_64}.tar.gz; do
-            file="LanBridge-$TAG-$target"
-            test -s "$file"
-            awk '{print $2}' SHA256SUMS.txt | grep -Fxq "$file"
-          done
-          test "$(wc -l < SHA256SUMS.txt)" -eq 5
+          tr -d '\r' < SHA256SUMS-win64.txt > SHA256SUMS.txt
+          file="LanBridge-$TAG-win64.zip"
+          test -s "$file"
+          awk '{print $2}' SHA256SUMS.txt | grep -Fxq "$file"
           sha256sum --strict -c SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -409,100 +172,4 @@ jobs:
           generate_release_notes: true
           files: |
             dist-release/LanBridge-*-win64.zip
-            dist-release/LanBridge-*-macos-*.dmg
-            dist-release/LanBridge-*-linux-*.tar.gz
             dist-release/SHA256SUMS.txt
-  mirror-r2:
-    name: Mirror release to Cloudflare R2
-    needs: publish-release
-    if: ${{ needs.publish-release.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 18
-    steps:
-      - name: Resolve release metadata
-        id: meta
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-          else
-            TAG="${{ github.ref_name }}"
-          fi
-          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
-
-      - name: Build verified mirror manifest
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.meta.outputs.tag }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          curl --fail-with-body --retry 4 --retry-all-errors \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" \
-            -o "$RUNNER_TEMP/release.json"
-          python3 - "$RUNNER_TEMP/release.json" "$RUNNER_TEMP/mirror.json" "$TAG" <<'PY'
-          import json, pathlib, re, sys
-          source, target, expected_tag = sys.argv[1:]
-          release = json.loads(pathlib.Path(source).read_text())
-          if release.get("tag_name") != expected_tag or release.get("draft") or release.get("prerelease"):
-              raise SystemExit("release is not a stable published release")
-          names = [
-              "SHA256SUMS.txt",
-              f"LanBridge-{expected_tag}-win64.zip",
-              f"LanBridge-{expected_tag}-macos-arm64.dmg",
-              f"LanBridge-{expected_tag}-macos-x86_64.dmg",
-              f"LanBridge-{expected_tag}-linux-x86_64.tar.gz",
-              f"LanBridge-{expected_tag}-linux-arm64.tar.gz",
-          ]
-          assets = release.get("assets", [])
-          selected = []
-          for name in names:
-              found = [a for a in assets if a.get("name") == name and a.get("state") == "uploaded"]
-              if len(found) != 1:
-                  raise SystemExit(f"missing or duplicated release asset: {name}")
-              asset = found[0]
-              digest = asset.get("digest", "")
-              if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-                  raise SystemExit(f"missing SHA-256 digest: {name}")
-              size = asset.get("size")
-              if not isinstance(size, int) or size <= 0:
-                  raise SystemExit(f"invalid asset size: {name}")
-              selected.append({"name": name, "size": size, "digest": digest})
-          if sum(a["size"] for a in selected) > 1_000_000_000:
-              raise SystemExit("release mirror is limited to 1 GB")
-          pathlib.Path(target).write_text(json.dumps({"tag": expected_tag, "assets": selected}))
-          PY
-
-      - name: Upload release files to R2 through Pages
-        env:
-          MIRROR_KEY: ${{ secrets.LANBRIDGE_MIRROR_KEY }}
-          TAG: ${{ steps.meta.outputs.tag }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -n "$MIRROR_KEY"
-          endpoint="https://lanbridge.cc.cd/downloads/sync"
-          for attempt in $(seq 1 12); do
-            response="$(curl --fail-with-body --retry 2 --retry-all-errors --silent --show-error \
-              --connect-timeout 15 --max-time 90 \
-              -X POST "$endpoint" \
-              -H "Authorization: Bearer $MIRROR_KEY" \
-              -H "Content-Type: application/json" \
-              --data-binary "@$RUNNER_TEMP/mirror.json")" || {
-                echo "R2 mirror request failed on attempt $attempt" >&2
-                sleep 5
-                continue
-              }
-            echo "$response" | python3 -c 'import json,sys; d=json.load(sys.stdin); print({"ready":d.get("ready"),"tag":d.get("tag"),"copied":d.get("copied"),"count":d.get("count"),"error":d.get("error")})'
-            ready="$(echo "$response" | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("ready", False)).lower())')"
-            if [ "$ready" = true ]; then
-              test "$(curl --fail --silent --show-error --retry 3 "https://lanbridge.cc.cd/downloads/latest.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag"])')" = "$TAG"
-              exit 0
-            fi
-            sleep 5
-          done
-          echo "R2 mirror did not become ready" >&2
-          exit 1

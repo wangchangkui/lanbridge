@@ -1,0 +1,885 @@
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const tauri = window.__TAURI__;
+  if (!tauri || !tauri.core || typeof tauri.core.invoke !== "function") {
+    $("railStatus").textContent = "IPC 未就绪";
+    $("liveDot").style.background = "#dc2626";
+    return;
+  }
+  const { invoke } = tauri.core;
+
+  let data = null;
+  let pinVisible = false;
+  let selectedBackend = "auto";
+  let qrKind = "http";
+  let toastTimer = null;
+  let editingProfileId = null;
+  let aiDraftProfile = null;
+  let pendingDeleteId = null;
+  let pendingDeleteTimer = null;
+  let aiFormInitialized = false;
+  let aiSysPromptInitialized = false;
+
+  const TAB_TITLES = {
+    overview: "概览",
+    remote: "远程桌面",
+    ai: "AI 操控",
+    settings: "偏好设置",
+  };
+
+  function toast(msg) {
+    const el = $("toastBadge");
+    el.textContent = msg;
+    el.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.hidden = true; }, 2800);
+  }
+
+  async function copyValue(text, label) {
+    try {
+      await invoke("copy_text", { text });
+      toast(`已复制${label}`);
+      return true;
+    } catch (_) {
+      try {
+        await navigator.clipboard.writeText(text);
+        toast(`已复制${label}`);
+        return true;
+      } catch (__) {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        ta.remove();
+        toast(ok ? `已复制${label}` : "复制失败");
+        return ok;
+      }
+    }
+  }
+
+  function switchTab(tab) {
+    $("pageTitle").textContent = TAB_TITLES[tab] || TAB_TITLES.overview;
+    document.querySelectorAll(".nav-item").forEach((btn) => {
+      const on = btn.dataset.tab === tab;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-pressed", String(on));
+    });
+    $("paneOverview").hidden = tab !== "overview";
+    $("paneRemote").hidden = tab !== "remote";
+    $("paneAi").hidden = tab !== "ai";
+    $("paneSettings").hidden = tab !== "settings";
+  }
+
+  function renderQr() {
+    if (!data) return;
+    const ts = data.tailscale || {};
+    let url = data.primary_url;
+    if (qrKind === "https") url = data.primary_https_url || "";
+    if (qrKind === "ts") url = ts.url || "";
+    document.querySelectorAll("#qrSeg button").forEach((b) => {
+      b.classList.toggle("active", b.dataset.kind === qrKind);
+    });
+    if (!url) {
+      $("qrSvgWrap").innerHTML = `<span class="muted-text">当前通道不可用</span>`;
+      $("qrUrlText").textContent = "—";
+      return;
+    }
+    $("qrSvgWrap").innerHTML = window.LanQRCode ? window.LanQRCode.toSVG(url) : "";
+    $("qrUrlText").textContent = url;
+  }
+
+  function render() {
+    if (!data) return;
+    const s = data.settings || {};
+    const rm = data.remote || {};
+    const mons = Array.isArray(rm.monitors) ? rm.monitors : [];
+    const ts = data.tailscale || {};
+
+    $("lanUrl").textContent = data.primary_url;
+    $("portPill").textContent = `HTTP ${data.port}`;
+    $("railStatus").textContent = `运行中 · ${data.port}`;
+    if (data.primary_https_url) {
+      $("httpsPill").hidden = false;
+      $("httpsPill").textContent = `HTTPS ${data.https_port}`;
+    } else {
+      $("httpsPill").hidden = true;
+    }
+
+    // Remote desktop overview + tab
+    const rmOn = !!rm.enabled;
+    $("remoteNavDot").classList.toggle("off", !rmOn);
+    $("rmEnabledToggle").checked = rmOn;
+    $("ovRemoteBadge").textContent = rmOn ? (rm.webrtc_available ? "WebRTC 就绪" : "启动中") : "已关闭";
+    $("ovRemoteBadge").className = rmOn && rm.webrtc_available ? "pill pill-ok" : "pill pill-warn";
+    if (mons.length > 0) {
+      const m0 = mons[0];
+      const suffix = mons.length > 1 ? `（${mons.length} 屏）` : "";
+      $("ovRemoteMeta").textContent = `${m0.w}×${m0.h} ${m0.hz}Hz${suffix}`;
+    } else {
+      $("ovRemoteMeta").textContent = rmOn ? "等待显示器" : "已关闭";
+    }
+    $("ovRemoteEngine").textContent = `${rm.engine || "rust-webrtc-h264"} (${rm.active_sessions || 0} 在线)`;
+    $("rmMonCount").textContent = `${mons.length} 屏`;
+    $("rmMonList").innerHTML = mons
+      .map(
+        (m) => `
+      <div class="mon-item">
+        <div>
+          <div class="mon-name">${m.name || `显示器 ${m.id + 1}`}</div>
+          <div class="mon-spec">${m.w}×${m.h} ${m.hz}Hz · (${m.x}, ${m.y})</div>
+        </div>
+        <span class="pill ${m.primary ? "pill-ok" : "pill-neutral"}">${m.primary ? "主屏" : "副屏"}</span>
+      </div>`
+      )
+      .join("");
+
+    // PIN
+    $("pinValue").textContent = pinVisible ? (data.remote_pin || "无") : "••••";
+
+    // Tailscale
+    if (ts.state === "running") {
+      $("tsDesc").textContent = `已连接 · ${ts.ip}`;
+      $("tsUrl").hidden = false;
+      $("tsUrl").textContent = ts.url || "";
+    } else if (ts.state === "needs_login") {
+      $("tsDesc").textContent = "已安装，等待登录";
+      $("tsUrl").hidden = true;
+    } else if (ts.state === "stopped") {
+      $("tsDesc").textContent = "已安装，未运行";
+      $("tsUrl").hidden = true;
+    } else {
+      $("tsDesc").textContent = "未安装";
+      $("tsUrl").hidden = true;
+    }
+
+    // Save dir & Settings
+    $("saveDirPreview").textContent = s.save_dir || "—";
+    $("chkAutoSync").checked = !!s.auto_sync_to_windows;
+    $("chkWatcher").checked = !!s.watcher_enabled;
+    $("chkHotkey").checked = !!s.screenshot_hotkey_enabled;
+    $("inputSaveDir").value = s.save_dir || "";
+    $("inputPort").value = s.server_port || data.port;
+    selectedBackend = s.capture_backend || "auto";
+    document.querySelectorAll("#backendSeg button").forEach((b) => {
+      const on = b.dataset.val === selectedBackend;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
+    if (data.hotkey_ok === false && data.hotkey_error) {
+      $("hotkeyStatusHint").textContent = data.hotkey_error;
+      $("hotkeyStatusHint").hidden = false;
+    } else {
+      $("hotkeyStatusHint").textContent = "";
+      $("hotkeyStatusHint").hidden = true;
+    }
+
+    // AI
+    const aiLabel = data.ai_active_label || "未配置模型";
+    $("ovAiLabel").textContent = aiLabel;
+    const profiles = getSavedProfiles();
+    if (!aiFormInitialized) {
+      const activeId = (data.ai_config && data.ai_config.active_profile_id) || "";
+      const initial = profiles.find((p) => p.id === activeId) || profiles[0] || null;
+      if (initial) {
+        editingProfileId = initial.id;
+        loadAiFormFromProfile(initial);
+      }
+      aiFormInitialized = true;
+    } else if (aiDraftProfile && editingProfileId === aiDraftProfile.id) {
+      renderCodexAccounts(getCodexAccounts(), $("aiCodexAccount").value || "");
+    } else if (!profiles.some((p) => p.id === editingProfileId)) {
+      const fallback = profiles[0] || null;
+      if (fallback) {
+        editingProfileId = fallback.id;
+        loadAiFormFromProfile(fallback);
+      }
+    }
+    renderAiProfiles();
+    if (!aiSysPromptInitialized) {
+      $("aiSystemPrompt").value = (data.ai_config && typeof data.ai_config.system_prompt === "string")
+        ? data.ai_config.system_prompt
+        : "";
+      aiSysPromptInitialized = true;
+    }
+    syncSysPromptBadge();
+    const versionEl = $("versionLabel");
+    if (versionEl) versionEl.textContent = `LanBridge ${data.version}`;
+  }
+
+  function syncSysPromptBadge() {
+    const cfg = (data && data.ai_config) || {};
+    const cur = ($("aiSystemPrompt").value || "").trim();
+    const def = (cfg.default_system_prompt || "").trim();
+    const badge = $("aiSysPromptState");
+    if (!cur) {
+      badge.textContent = "已清空";
+      badge.className = "pill pill-warn";
+    } else if (def && cur === def) {
+      badge.textContent = "默认";
+      badge.className = "pill pill-neutral";
+    } else {
+      badge.textContent = "已自定义";
+      badge.className = "pill pill-ok";
+    }
+  }
+
+  async function saveSystemPrompt(text, okMsg) {
+    try {
+      const updatedCfg = await invoke("save_ai_config", {
+        payload: { system_prompt: text },
+      });
+      if (data) data.ai_config = updatedCfg;
+      $("aiSystemPrompt").value = updatedCfg.system_prompt || "";
+      syncSysPromptBadge();
+      $("aiSysPromptFeedback").textContent = okMsg;
+      toast(okMsg);
+    } catch (e) {
+      $("aiSysPromptFeedback").textContent = String(e);
+    }
+  }
+
+  function getSavedProfiles() {
+    return (data && data.ai_config && Array.isArray(data.ai_config.profiles))
+      ? data.ai_config.profiles
+      : [];
+  }
+
+  function getCodexAccounts() {
+    return (data && data.ai_config && Array.isArray(data.ai_config.codex_accounts))
+      ? data.ai_config.codex_accounts
+      : [];
+  }
+
+  function normalizeProto(proto) {
+    if (proto === "anthropic") return "anthropic";
+    if (proto === "openai_codex") return "openai_codex";
+    return "openai_chat";
+  }
+
+  function shortHost(url) {
+    const raw = (url || "").trim();
+    if (!raw) return "";
+    try {
+      return new URL(raw).host;
+    } catch (_) {
+      return raw.replace(/^https?:\/\//i, "").split("/")[0];
+    }
+  }
+
+  function genProfileId() {
+    const hex = Array.from({ length: 8 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+    return `prof_${hex}`;
+  }
+
+  function loadAiFormFromProfile(prof) {
+    const p = prof || {};
+    const proto = normalizeProto(p.protocol);
+    $("aiProfileName").value = p.name || "";
+    $("aiProto").value = proto;
+    $("aiBaseUrl").value = p.base_url || (proto === "openai_chat" ? "https://api.openai.com/v1" : "");
+    $("aiModel").value = p.model || "";
+    $("aiKey").value = p.api_key_masked || "";
+    $("aiKey").placeholder = p.has_key
+      ? "留空保留已存密钥；输入新密钥可覆盖"
+      : "可选，本地模型留空";
+    $("aiModelSelect").hidden = true;
+    renderCodexAccounts(getCodexAccounts(), p.codex_account || "");
+    syncAiProtoVisibility();
+    syncAiEditorButtons();
+  }
+
+  function syncAiEditorButtons() {
+    const activeId = (data && data.ai_config && data.ai_config.active_profile_id) || "";
+    const isDraft = !!(aiDraftProfile && editingProfileId === aiDraftProfile.id);
+    const isActive = !isDraft && editingProfileId === activeId;
+    $("aiEditorTitle").textContent = isDraft ? "新建配置" : (isActive ? "编辑配置（当前启用）" : "编辑配置");
+    $("btnSaveAi").className = isActive ? "btn-primary" : "btn-outline";
+    $("btnSaveAndEnableAi").hidden = isActive;
+  }
+
+  function clearPendingDelete() {
+    pendingDeleteId = null;
+    clearTimeout(pendingDeleteTimer);
+    pendingDeleteTimer = null;
+  }
+
+  function renderAiProfiles() {
+    const listEl = $("aiProfileList");
+    const saved = getSavedProfiles();
+    const activeId = (data && data.ai_config && data.ai_config.active_profile_id) || "";
+    const all = aiDraftProfile ? [...saved, aiDraftProfile] : saved;
+    $("aiProfileCount").textContent = `${saved.length} 个`;
+    listEl.innerHTML = "";
+
+    all.forEach((p) => {
+      const isDraft = !!(aiDraftProfile && p.id === aiDraftProfile.id);
+      const isActive = !isDraft && p.id === activeId;
+      const isSelected = p.id === editingProfileId;
+
+      const row = document.createElement("div");
+      row.className = "profile-row";
+      if (isSelected) row.classList.add("is-selected");
+      if (isActive) row.classList.add("is-active");
+      row.onclick = () => {
+        if (editingProfileId === p.id) return;
+        clearPendingDelete();
+        editingProfileId = p.id;
+        loadAiFormFromProfile(p);
+        $("aiFeedback").textContent = "";
+        renderAiProfiles();
+      };
+
+      const info = document.createElement("div");
+      info.className = "profile-info";
+
+      const titleRow = document.createElement("div");
+      titleRow.className = "profile-title-row";
+
+      const name = document.createElement("span");
+      name.className = "profile-name";
+      name.textContent = (p.name || "").trim() || (isDraft ? "未命名新配置" : (p.model || protoDisplayName(normalizeProto(p.protocol))));
+      titleRow.appendChild(name);
+
+      if (isActive) {
+        const badge = document.createElement("span");
+        badge.className = "pill pill-ok";
+        badge.textContent = "当前启用";
+        titleRow.appendChild(badge);
+      } else if (isDraft) {
+        const badge = document.createElement("span");
+        badge.className = "pill pill-warn";
+        badge.textContent = "未保存";
+        titleRow.appendChild(badge);
+      }
+
+      const meta = document.createElement("div");
+      meta.className = "profile-meta";
+      const proto = normalizeProto(p.protocol);
+      const parts = [protoDisplayName(proto)];
+      parts.push(p.model || "未设模型");
+      if (proto !== "openai_codex") {
+        const host = shortHost(p.base_url);
+        if (host) parts.push(host);
+      } else if (p.codex_account) {
+        parts.push("OAuth");
+      }
+      meta.textContent = parts.join(" · ");
+
+      info.appendChild(titleRow);
+      info.appendChild(meta);
+      row.appendChild(info);
+
+      const actions = document.createElement("div");
+      actions.className = "profile-actions";
+
+      if (!isDraft && !isActive) {
+        const actBtn = document.createElement("button");
+        actBtn.type = "button";
+        actBtn.className = "btn-outline btn-xs";
+        actBtn.textContent = "启用";
+        actBtn.onclick = async (e) => {
+          e.stopPropagation();
+          await activateAiProfile(p.id, p.name || p.model || "该配置");
+        };
+        actions.appendChild(actBtn);
+      }
+
+      if (isDraft) {
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "btn-outline btn-xs";
+        cancelBtn.textContent = "取消";
+        cancelBtn.onclick = (e) => {
+          e.stopPropagation();
+          aiDraftProfile = null;
+          const fallback = saved.find((x) => x.id === activeId) || saved[0] || null;
+          editingProfileId = fallback ? fallback.id : null;
+          if (fallback) loadAiFormFromProfile(fallback);
+          $("aiFeedback").textContent = "";
+          renderAiProfiles();
+        };
+        actions.appendChild(cancelBtn);
+      } else if (saved.length > 1) {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        const confirming = pendingDeleteId === p.id;
+        delBtn.className = confirming ? "btn-danger-xs" : "btn-outline btn-xs btn-danger-hover";
+        delBtn.textContent = confirming ? "确认删除" : "删除";
+        delBtn.onclick = async (e) => {
+          e.stopPropagation();
+          if (pendingDeleteId !== p.id) {
+            clearPendingDelete();
+            pendingDeleteId = p.id;
+            pendingDeleteTimer = setTimeout(() => {
+              clearPendingDelete();
+              renderAiProfiles();
+            }, 3000);
+            renderAiProfiles();
+            return;
+          }
+          clearPendingDelete();
+          await deleteAiProfile(p.id);
+        };
+        actions.appendChild(delBtn);
+      }
+
+      row.appendChild(actions);
+      listEl.appendChild(row);
+    });
+
+    syncAiEditorButtons();
+  }
+
+  function toPayloadProfile(p) {
+    return {
+      id: p.id,
+      name: p.name || "",
+      protocol: normalizeProto(p.protocol),
+      base_url: p.base_url || "",
+      model: p.model || "",
+      api_key: p.api_key_masked || "",
+      codex_account: p.codex_account || "",
+      coord_mode: p.coord_mode || "auto",
+    };
+  }
+
+  async function activateAiProfile(profileId, label) {
+    try {
+      await invoke("save_ai_config", {
+        payload: { active_profile_id: profileId },
+      });
+      data = await invoke("get_dashboard");
+      render();
+      $("aiFeedback").textContent = `已启用配置：${label}`;
+      toast(`已启用：${label}`);
+    } catch (e) {
+      $("aiFeedback").textContent = String(e);
+    }
+  }
+
+  async function deleteAiProfile(profileId) {
+    const saved = getSavedProfiles();
+    if (saved.length <= 1) {
+      toast("至少保留一个配置");
+      return;
+    }
+    const remaining = saved.filter((p) => p.id !== profileId);
+    const activeId = (data && data.ai_config && data.ai_config.active_profile_id) || "";
+    const nextActiveId = activeId === profileId ? remaining[0].id : activeId;
+    try {
+      await invoke("save_ai_config", {
+        payload: {
+          active_profile_id: nextActiveId,
+          profiles: remaining.map(toPayloadProfile),
+        },
+      });
+      data = await invoke("get_dashboard");
+      if (editingProfileId === profileId) {
+        const nextEdit = getSavedProfiles().find((p) => p.id === nextActiveId) || getSavedProfiles()[0];
+        editingProfileId = nextEdit ? nextEdit.id : null;
+        if (nextEdit) loadAiFormFromProfile(nextEdit);
+      }
+      render();
+      $("aiFeedback").textContent = "已删除配置";
+      toast("已删除配置");
+    } catch (e) {
+      $("aiFeedback").textContent = String(e);
+    }
+  }
+
+  async function saveCurrentAiProfile(activate) {
+    const proto = normalizeProto($("aiProto").value);
+    const modelName = $("aiModel").value.trim();
+    const baseUrl = $("aiBaseUrl").value.trim();
+    const nameInput = $("aiProfileName").value.trim();
+    const finalName = nameInput || modelName || protoDisplayName(proto);
+    const saved = getSavedProfiles();
+    const pid = editingProfileId || genProfileId();
+    const edited = {
+      id: pid,
+      name: finalName,
+      protocol: proto,
+      base_url: baseUrl,
+      model: modelName,
+      api_key: $("aiKey").value.trim(),
+      codex_account: $("aiCodexAccount").value || "",
+      coord_mode: (saved.find((p) => p.id === pid) || {}).coord_mode || "auto",
+    };
+
+    const list = saved.map(toPayloadProfile);
+    const idx = list.findIndex((p) => p.id === pid);
+    if (idx >= 0) {
+      list[idx] = edited;
+    } else {
+      list.push(edited);
+    }
+    const prevActive = (data && data.ai_config && data.ai_config.active_profile_id) || "";
+    const nextActive = activate || !prevActive ? pid : prevActive;
+
+    try {
+      await invoke("save_ai_config", {
+        payload: {
+          active_profile_id: nextActive,
+          profiles: list,
+        },
+      });
+      aiDraftProfile = null;
+      editingProfileId = pid;
+      data = await invoke("get_dashboard");
+      const updated = getSavedProfiles().find((p) => p.id === pid) || getSavedProfiles()[0];
+      if (updated) loadAiFormFromProfile(updated);
+      render();
+      const msg = activate ? `已保存并启用：${finalName}` : `已保存配置：${finalName}`;
+      $("aiFeedback").textContent = msg;
+      toast(msg);
+    } catch (e) {
+      $("aiFeedback").textContent = String(e);
+    }
+  }
+
+  function protoDisplayName(proto) {
+    if (proto === "anthropic") return "Anthropic";
+    if (proto === "openai_codex") return "OpenAI Codex";
+    return "OpenAI Compatible";
+  }
+
+  function syncAiProtoVisibility() {
+    const proto = $("aiProto").value;
+    const isCodex = proto === "openai_codex";
+    $("aiTabProtoPill").textContent = protoDisplayName(proto);
+    $("aiApiKeyFields").hidden = isCodex;
+    $("aiCodexBox").hidden = !isCodex;
+  }
+
+  function renderCodexAccounts(accounts, selectedId) {
+    const sel = $("aiCodexAccount");
+    sel.innerHTML = "";
+    if (!accounts || !accounts.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "尚未登录，请点击右侧「登录」";
+      sel.appendChild(opt);
+      $("btnCodexLogout").disabled = true;
+      return;
+    }
+    accounts.forEach((a) => {
+      const opt = document.createElement("option");
+      opt.value = a.id;
+      opt.textContent = `${a.label}${a.plan ? ` (${a.plan})` : ""}`;
+      sel.appendChild(opt);
+    });
+    if (selectedId && accounts.some((a) => a.id === selectedId)) {
+      sel.value = selectedId;
+    } else {
+      sel.value = accounts[0].id;
+    }
+    $("btnCodexLogout").disabled = false;
+  }
+
+  function populateModelDropdown(list) {
+    const sel = $("aiModelSelect");
+    const cur = $("aiModel").value.trim();
+    sel.innerHTML = "";
+    if (!list || !list.length) {
+      sel.hidden = true;
+      return;
+    }
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = `— 请选择模型（共 ${list.length} 个）—`;
+    sel.appendChild(placeholder);
+    list.forEach((id) => {
+      const opt = document.createElement("option");
+      opt.value = id;
+      opt.textContent = id;
+      sel.appendChild(opt);
+    });
+    if (cur && list.includes(cur)) {
+      sel.value = cur;
+    } else {
+      sel.value = list[0];
+      $("aiModel").value = list[0];
+    }
+    sel.hidden = false;
+  }
+
+  async function savePartialSettings(patch, toastMsg) {
+    try {
+      data.settings = await invoke("update_settings", { payload: patch });
+      data = await invoke("get_dashboard");
+      render();
+      if (toastMsg) toast(toastMsg);
+    } catch (e) {
+      toast(String(e));
+    }
+  }
+
+  async function loadDashboard() {
+    try {
+      data = await invoke("get_dashboard");
+      render();
+    } catch (e) {
+      $("railStatus").textContent = "加载失败";
+      $("liveDot").style.background = "#dc2626";
+      toast(String(e));
+    }
+  }
+
+  // Nav bindings
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.onclick = () => switchTab(btn.dataset.tab);
+  });
+  $("btnOpenRemoteFromOv").onclick = () => switchTab("remote");
+  $("btnJumpAi").onclick = () => switchTab("ai");
+
+  // Header & hero actions
+  $("btnOpenWeb").onclick = () => data && invoke("open_browser", { url: data.primary_url });
+  $("btnRmOpenWeb").onclick = () => data && invoke("open_browser", { url: `${data.primary_url}/#remote` });
+  $("btnCopyUrl").onclick = async () => {
+    if (!data) return;
+    const ok = await copyValue(data.primary_url, "地址");
+    if (ok) {
+      $("copyUrlText").textContent = "已复制";
+      setTimeout(() => { $("copyUrlText").textContent = "复制地址"; }, 1400);
+    }
+  };
+
+  // QR modal
+  function openQr() { qrKind = "http"; renderQr(); $("qrModal").hidden = false; }
+  $("btnShowQr").onclick = openQr;
+  $("btnRmQr").onclick = openQr;
+  $("btnCloseQr").onclick = () => { $("qrModal").hidden = true; };
+  $("qrModal").onclick = (e) => { if (e.target === $("qrModal")) $("qrModal").hidden = true; };
+  document.querySelectorAll("#qrSeg button").forEach((b) => {
+    b.onclick = () => { qrKind = b.dataset.kind; renderQr(); };
+  });
+
+  // PIN / Tailscale / Dir
+  $("btnTogglePin").onclick = () => { pinVisible = !pinVisible; render(); };
+  $("btnCopyPin").onclick = () => data && data.remote_pin && copyValue(data.remote_pin, " PIN");
+  $("btnRegenPin").onclick = async () => {
+    data.remote_pin = await invoke("regenerate_pin");
+    pinVisible = true;
+    render();
+    toast("已生成新 PIN");
+  };
+  $("btnRefreshTs").onclick = async () => {
+    data.tailscale = await invoke("refresh_tailscale");
+    render();
+    toast("已刷新组网状态");
+  };
+  $("btnOpenDir").onclick = () => invoke("open_save_dir");
+
+  // Remote toggles & backend pills (instant save)
+  $("rmEnabledToggle").onchange = () =>
+    savePartialSettings({ remote_control_enabled: $("rmEnabledToggle").checked }, "已更新远控开关");
+  document.querySelectorAll("#backendSeg button").forEach((btn) => {
+    btn.onclick = () => {
+      selectedBackend = btn.dataset.val;
+      savePartialSettings({ capture_backend: selectedBackend }, `采集后端：${selectedBackend.toUpperCase()}`);
+    };
+  });
+
+  // Settings instant switches + save port/dir
+  $("chkAutoSync").onchange = () => savePartialSettings({ auto_sync_to_windows: $("chkAutoSync").checked });
+  $("chkWatcher").onchange = () => savePartialSettings({ watcher_enabled: $("chkWatcher").checked });
+  $("chkHotkey").onchange = () => savePartialSettings({ screenshot_hotkey_enabled: $("chkHotkey").checked });
+  $("btnSaveSettings").onclick = () => {
+    const prevPort = data && data.settings ? Number(data.settings.server_port || data.port) : Number(data && data.port);
+    const nextPort = Number($("inputPort").value) || 8787;
+    const msg = prevPort && nextPort !== prevPort ? "设置已保存，端口重启后生效" : "设置已保存";
+    savePartialSettings(
+      {
+        save_dir: $("inputSaveDir").value.trim(),
+        server_port: nextPort,
+      },
+      msg
+    );
+  };
+
+  // AI form
+  $("btnNewAiProfile").onclick = () => {
+    clearPendingDelete();
+    const id = genProfileId();
+    aiDraftProfile = {
+      id,
+      name: "",
+      protocol: "openai_chat",
+      base_url: "https://api.openai.com/v1",
+      model: "",
+      api_key_masked: "",
+      has_key: false,
+      codex_account: "",
+      coord_mode: "auto",
+    };
+    editingProfileId = id;
+    loadAiFormFromProfile(aiDraftProfile);
+    $("aiFeedback").textContent = "填写新配置后点击「保存配置」或「保存并启用」";
+    renderAiProfiles();
+    $("aiProfileName").focus();
+  };
+  $("aiProto").onchange = () => {
+    syncAiProtoVisibility();
+    $("aiModelSelect").hidden = true;
+    $("aiFeedback").textContent = "";
+  };
+  $("aiModelSelect").onchange = () => {
+    const val = $("aiModelSelect").value;
+    if (val) {
+      $("aiModel").value = val;
+      $("aiFeedback").textContent = `已选择模型：${val}`;
+    }
+  };
+  $("btnCodexLogin").onclick = async () => {
+    $("btnCodexLogin").disabled = true;
+    $("btnCodexCancel").hidden = false;
+    $("aiCodexHint").textContent = "已打开浏览器，请在页面中完成 OpenAI / ChatGPT 授权…";
+    $("aiFeedback").textContent = "等待浏览器完成 Codex 登录…";
+    try {
+      const res = await invoke("codex_auth_login");
+      const accounts = res.accounts || [];
+      const newId = (res.account && res.account.id) || "";
+      if (data && data.ai_config) data.ai_config.codex_accounts = accounts;
+      renderCodexAccounts(accounts, newId);
+      $("aiCodexHint").textContent = `已登录：${(res.account && res.account.label) || "Codex 账号"}`;
+      $("aiFeedback").textContent = "Codex 登录成功，正在拉取可用模型…";
+      try {
+        const models = await invoke("fetch_ai_models", {
+          payload: { protocol: "openai_codex", codex_account: newId },
+        });
+        if (models && models.length) {
+          populateModelDropdown(models);
+          $("aiFeedback").textContent = `Codex 登录成功，已拉取 ${models.length} 个模型`;
+        }
+      } catch (me) {
+        $("aiFeedback").textContent = `登录成功，但拉取模型失败：${me}`;
+      }
+      toast("Codex 登录成功");
+    } catch (e) {
+      $("aiCodexHint").textContent = String(e);
+      $("aiFeedback").textContent = String(e);
+    } finally {
+      $("btnCodexLogin").disabled = false;
+      $("btnCodexCancel").hidden = true;
+    }
+  };
+  $("btnCodexCancel").onclick = async () => {
+    await invoke("codex_auth_cancel").catch(() => {});
+    $("aiCodexHint").textContent = "正在取消登录…";
+  };
+  $("btnCodexLogout").onclick = async () => {
+    const id = $("aiCodexAccount").value;
+    if (!id) return;
+    try {
+      const res = await invoke("codex_auth_logout", { id });
+      const accounts = res.accounts || [];
+      if (data && data.ai_config) data.ai_config.codex_accounts = accounts;
+      renderCodexAccounts(accounts, "");
+      $("aiModelSelect").hidden = true;
+      $("aiCodexHint").textContent = "已退出该 Codex 账号。";
+      $("aiFeedback").textContent = "已退出 Codex 账号";
+    } catch (e) {
+      $("aiFeedback").textContent = String(e);
+    }
+  };
+  $("btnFetchModels").onclick = async () => {
+    $("aiFeedback").textContent = "正在拉取模型列表…";
+    try {
+      const proto = $("aiProto").value;
+      const list = await invoke("fetch_ai_models", {
+        payload: {
+          id: editingProfileId || "",
+          protocol: proto,
+          base_url: $("aiBaseUrl").value.trim(),
+          api_key: $("aiKey").value.trim(),
+          codex_account: $("aiCodexAccount").value || "",
+        },
+      });
+      if (list && list.length) {
+        populateModelDropdown(list);
+        $("aiFeedback").textContent = `已拉取 ${list.length} 个模型，请在下方下拉框选择（当前：${$("aiModel").value}）`;
+      } else {
+        $("aiModelSelect").hidden = true;
+        $("aiFeedback").textContent = "未返回可用模型";
+      }
+    } catch (e) {
+      $("aiFeedback").textContent = String(e);
+    }
+  };
+  $("btnTestAi").onclick = async () => {
+    $("aiFeedback").textContent = "正在测试连接…";
+    try {
+      const res = await invoke("test_ai_connection", {
+        payload: {
+          id: editingProfileId || "",
+          protocol: $("aiProto").value,
+          base_url: $("aiBaseUrl").value.trim(),
+          model: $("aiModel").value.trim(),
+          api_key: $("aiKey").value.trim(),
+          codex_account: $("aiCodexAccount").value || "",
+        },
+      });
+      $("aiFeedback").textContent = `连接成功（${res.latency_ms} ms）`;
+    } catch (e) {
+      $("aiFeedback").textContent = String(e);
+    }
+  };
+  $("btnSaveAi").onclick = () => saveCurrentAiProfile(false);
+  $("btnSaveAndEnableAi").onclick = () => saveCurrentAiProfile(true);
+  $("aiSystemPrompt").oninput = () => {
+    syncSysPromptBadge();
+    $("aiSysPromptFeedback").textContent = "";
+  };
+  $("btnResetSysPrompt").onclick = () => {
+    const def = (data && data.ai_config && data.ai_config.default_system_prompt) || "";
+    saveSystemPrompt(def, "已恢复默认系统提示词");
+  };
+  $("btnSaveSysPrompt").onclick = () => {
+    saveSystemPrompt($("aiSystemPrompt").value || "", "系统提示词已保存");
+  };
+
+  // OCR Preview Modal
+  function updateOcrMeta() {
+    const len = ($("ocrTextArea").value || "").length;
+    $("ocrMeta").textContent = `${len} 字符`;
+  }
+  $("ocrTextArea").oninput = updateOcrMeta;
+  function closeOcr() { $("ocrModal").hidden = true; }
+  $("btnCloseOcr").onclick = closeOcr;
+  $("btnOcrCancel").onclick = closeOcr;
+  $("ocrModal").onclick = (e) => { if (e.target === $("ocrModal")) closeOcr(); };
+  $("btnOcrCopy").onclick = async () => {
+    const txt = ($("ocrTextArea").value || "").trim();
+    if (!txt) {
+      toast("没有可复制的文字");
+      return;
+    }
+    try {
+      await invoke("commit_ocr_text", { text: txt });
+      toast("OCR 文字已复制并同步");
+      closeOcr();
+    } catch (e) {
+      toast(String(e));
+    }
+  };
+
+  // Listen for screenshot & OCR events from Rust overlay thread
+  if (tauri.event && typeof tauri.event.listen === "function") {
+    tauri.event.listen("shot-status", (ev) => {
+      const p = ev.payload || {};
+      if (p.message) toast(p.message);
+    });
+    tauri.event.listen("ocr-result", (ev) => {
+      const p = ev.payload || {};
+      $("ocrTextArea").value = p.text || "";
+      updateOcrMeta();
+      $("ocrModal").hidden = false;
+      $("ocrTextArea").focus();
+    });
+  }
+
+  loadDashboard();
+})();
