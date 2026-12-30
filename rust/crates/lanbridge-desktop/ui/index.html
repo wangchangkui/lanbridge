@@ -7,235 +7,300 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <div class="shell">
-    <!-- Sticky Header -->
-    <header class="topbar">
-      <div class="brand" id="mainHeaderLeft">
+  <div class="app-shell">
+    <!-- Left Navigation Rail -->
+    <aside class="rail">
+      <div class="rail-brand">
         <div class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
-            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
           </svg>
         </div>
-        <div class="brand-text">
+        <div>
           <div class="brand-name">LanBridge</div>
-          <div class="brand-sub" id="statusSub">
+          <div class="brand-state">
             <span class="live-dot" id="liveDot"></span>
-            <span id="statusText">正在启动服务</span>
+            <span id="railStatus">运行中</span>
           </div>
         </div>
       </div>
 
-      <div class="settings-head" id="settingsHeaderLeft" hidden>
-        <button class="icon-chip" id="btnBack" aria-label="返回">
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
-          <span>返回</span>
+      <nav class="rail-nav" aria-label="主导航">
+        <button type="button" class="nav-item active" data-tab="overview" aria-pressed="true">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span>概览</span>
         </button>
-        <span class="settings-head-title">偏好设置</span>
+        <button type="button" class="nav-item" data-tab="remote" aria-pressed="false">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+          <span>远程桌面</span>
+          <span class="nav-dot" id="remoteNavDot"></span>
+        </button>
+        <button type="button" class="nav-item" data-tab="ai" aria-pressed="false">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z"/></svg>
+          <span>AI 操控</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="settings" aria-pressed="false">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>偏好设置</span>
+        </button>
+      </nav>
+
+      <div class="rail-footer">
+        <button type="button" class="shot-cta" id="btnRailShot">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7V5a1 1 0 0 1 1-1h2"/><path d="M17 4h2a1 1 0 0 1 1 1v2"/><path d="M20 17v2a1 1 0 0 1-1 1h-2"/><path d="M7 20H5a1 1 0 0 1-1-1v-2"/><circle cx="12" cy="12" r="3"/></svg>
+          <span>框选截图</span>
+          <kbd>Ctrl+1</kbd>
+        </button>
+        <div class="rail-ver" id="versionLabel">v2.0.0-alpha.1</div>
       </div>
+    </aside>
 
-      <button class="icon-chip" id="btnSettings" aria-label="偏好设置">
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="12" cy="12" r="3"/>
-          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
-        </svg>
-        <span>设置</span>
-      </button>
-    </header>
-
-    <!-- Main Dashboard -->
-    <main class="body" id="viewMain">
-      <section class="hero-card">
-        <div class="hero-label">局域网连接地址</div>
-        <div class="hero-url-row">
-          <div class="hero-url" id="lanUrl">http://127.0.0.1:8787</div>
-          <button class="copy-pill" id="btnCopyUrl" title="复制地址">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-            <span id="copyUrlText">复制</span>
+    <!-- Main Content Workspace -->
+    <section class="workspace">
+      <!-- Top Context Strip -->
+      <header class="ws-header">
+        <div>
+          <h1 class="ws-title" id="pageTitle">概览</h1>
+          <p class="ws-sub" id="pageSub">局域网剪贴板、大文件续传与远程桌面已就绪</p>
+        </div>
+        <div class="ws-header-actions">
+          <span class="toast-badge" id="toastBadge" role="status" aria-live="polite" hidden></span>
+          <button type="button" class="btn-outline btn-sm" id="btnShowQr">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM17 17h4v4h-4zM21 14v.01"/></svg>
+            <span>扫码连接</span>
           </button>
-        </div>
-        <div class="https-strip" id="httpsNote" hidden>
-          <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-          <span id="httpsUrlText"></span>
-        </div>
-        <div class="hero-actions">
-          <button class="btn-primary" id="btnOpenWeb">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+          <button type="button" class="btn-primary btn-sm" id="btnOpenWeb">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
             <span>打开工作台</span>
           </button>
-          <button class="btn-secondary" id="btnQuickShot">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7V5a1 1 0 0 1 1-1h2"/><path d="M17 4h2a1 1 0 0 1 1 1v2"/><path d="M20 17v2a1 1 0 0 1-1 1h-2"/><path d="M7 20H5a1 1 0 0 1-1-1v-2"/><circle cx="12" cy="12" r="3"/></svg>
-            <span>框选截图</span>
-            <kbd>Ctrl+1</kbd>
-          </button>
         </div>
-      </section>
+      </header>
 
-      <!-- Grouped Utility Surface -->
-      <section class="group-card">
-        <div class="group-row">
-          <div class="group-meta">
-            <div class="row-title">远控连接 PIN</div>
-            <div class="row-desc">手机操作远程桌面与 AI 时验证</div>
+      <!-- TAB: Overview -->
+      <div class="ws-body" id="paneOverview">
+        <div class="hero-strip">
+          <div class="hero-left">
+            <span class="card-kicker">局域网访问地址</span>
+            <div class="hero-url" id="lanUrl">http://127.0.0.1:8787</div>
+            <div class="hero-badges">
+              <span class="pill pill-ok" id="httpsPill" hidden>HTTPS 已启用</span>
+              <span class="pill pill-neutral" id="portPill">HTTP 8787</span>
+            </div>
           </div>
-          <div class="pin-controls">
-            <span class="pin-digits" id="pinValue">••••</span>
-            <button class="mini-icon-btn" id="btnTogglePin" title="显示或隐藏 PIN">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-            </button>
-            <button class="mini-icon-btn" id="btnCopyPin" title="复制 PIN">
+          <div class="hero-right">
+            <button type="button" class="btn-outline" id="btnCopyUrl">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-            </button>
-            <button class="mini-icon-btn" id="btnRegenPin" title="重新生成 PIN">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+              <span id="copyUrlText">复制地址</span>
             </button>
           </div>
         </div>
 
-        <div class="group-row">
-          <div class="group-meta">
-            <div class="row-title">外网组网（Tailscale）</div>
-            <div class="row-desc" id="tsDesc">检测中</div>
-            <div class="ts-link" id="tsUrl" hidden></div>
+        <div class="grid-2">
+          <!-- Remote Desktop Card -->
+          <div class="card card-accent-amber">
+            <div class="card-head">
+              <span class="card-title">远程桌面</span>
+              <span class="pill pill-ok" id="ovRemoteBadge">WebRTC</span>
+            </div>
+            <div class="metric-main" id="ovRemoteMeta">—</div>
+            <div class="card-foot-row">
+              <span class="muted-text" id="ovRemoteEngine">rust-webrtc-h264</span>
+              <button type="button" class="text-btn" id="btnOpenRemoteFromOv">打开远控</button>
+            </div>
           </div>
-          <button class="btn-outline btn-xs" id="btnRefreshTs">刷新</button>
+
+          <!-- Remote PIN Card -->
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title">远控连接 PIN</span>
+              <div class="pin-btn-row">
+                <button type="button" class="icon-only-btn" id="btnTogglePin" aria-label="显示或隐藏 PIN" title="显示/隐藏">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                </button>
+                <button type="button" class="icon-only-btn" id="btnCopyPin" aria-label="复制 PIN" title="复制 PIN">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                </button>
+                <button type="button" class="icon-only-btn" id="btnRegenPin" aria-label="重新生成 PIN" title="换一个">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="pin-display" id="pinValue">••••</div>
+            <div class="muted-text">手机操控桌面与 AI 前需要输入</div>
+          </div>
+
+          <!-- Tailscale Card -->
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title">外网组网（Tailscale）</span>
+              <button type="button" class="text-btn" id="btnRefreshTs">刷新</button>
+            </div>
+            <div class="metric-main" id="tsDesc">检测中</div>
+            <div class="ts-url" id="tsUrl" hidden></div>
+          </div>
+
+          <!-- Save Directory Card -->
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title">接收文件目录</span>
+              <button type="button" class="text-btn" id="btnOpenDir">打开目录</button>
+            </div>
+            <div class="path-value" id="saveDirPreview">—</div>
+            <div class="muted-text">支持 33GB+ 零缓冲直写续传</div>
+          </div>
         </div>
 
-        <div class="group-row">
-          <div class="group-meta">
-            <div class="row-title">接收文件目录</div>
-            <div class="row-desc path-trunc" id="saveDirPreview">—</div>
+        <!-- AI Shortcut Row -->
+        <div class="slim-card">
+          <div class="slim-left">
+            <span class="card-title">AI 操控模型</span>
+            <span class="pill pill-neutral" id="ovAiLabel">未配置模型</span>
           </div>
-          <button class="btn-outline btn-xs" id="btnOpenDir">打开目录</button>
+          <button type="button" class="text-btn" id="btnJumpAi">管理配置</button>
         </div>
-      </section>
+      </div>
 
-      <!-- AI Model Shortcut Strip -->
-      <section class="ai-strip" id="btnQuickAi">
-        <div class="ai-strip-left">
-          <div class="ai-icon">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z"/></svg>
+      <!-- TAB: Remote Desktop -->
+      <div class="ws-body" id="paneRemote" hidden>
+        <div class="card">
+          <div class="card-head-lg">
+            <div>
+              <div class="card-title">WebRTC 高帧率远控引擎</div>
+              <div class="muted-text" id="rmEngineText">检测中…</div>
+            </div>
+            <label class="switch" title="允许远程桌面与 AI 操控">
+              <input type="checkbox" id="rmEnabledToggle" />
+              <span class="slider"></span>
+            </label>
           </div>
-          <div>
-            <div class="row-title">AI 操控模型</div>
-            <div class="row-desc" id="aiMainLabel">未配置模型</div>
+          <div class="divider"></div>
+          <div class="card-section">
+            <div class="field-label">Windows 屏幕采集后端</div>
+            <div class="seg-control" id="backendSeg">
+              <button type="button" data-val="auto" aria-pressed="false">自动（推荐）</button>
+              <button type="button" data-val="wgc" aria-pressed="false">WGC / DWM</button>
+              <button type="button" data-val="dxgi" aria-pressed="false">DXGI 桌面复制</button>
+            </div>
+            <p class="field-hint">自动模式优先 WGC，不支持或异常时自动回退 DXGI；切换后立即写入设置。</p>
+          </div>
+          <div class="divider"></div>
+          <div class="card-actions-bar">
+            <button type="button" class="btn-outline" id="btnRmQr">连接二维码</button>
+            <button type="button" class="btn-primary" id="btnRmOpenWeb">在浏览器打开远控</button>
           </div>
         </div>
-        <span class="strip-action">配置</span>
-      </section>
-    </main>
 
-    <!-- Scrollable Settings View -->
-    <main class="body" id="viewSettings" hidden>
-      <section class="group-card">
-        <div class="section-cap">同步与操控</div>
-        <div class="switch-row">
-          <div class="group-meta">
-            <div class="row-title">网页内容自动写入剪贴板</div>
-            <div class="row-desc">收到手机文本或截图后立即同步到本机</div>
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">检测到的显示器</span>
+            <span class="pill pill-neutral" id="rmMonCount">0 屏</span>
           </div>
-          <label class="switch"><input type="checkbox" id="chkAutoSync" /><span class="slider"></span></label>
+          <div class="mon-list" id="rmMonList"></div>
         </div>
-        <div class="switch-row">
-          <div class="group-meta">
-            <div class="row-title">监听本机剪贴板变化</div>
-            <div class="row-desc">复制后自动推送至已连接的网页</div>
-          </div>
-          <label class="switch"><input type="checkbox" id="chkWatcher" /><span class="slider"></span></label>
-        </div>
-        <div class="switch-row">
-          <div class="group-meta">
-            <div class="row-title">全局框选截图热键（Ctrl+1）</div>
-            <div class="row-desc">随时拉起原生窗口吸附截图与标注</div>
-          </div>
-          <label class="switch"><input type="checkbox" id="chkHotkey" /><span class="slider"></span></label>
-        </div>
-        <div class="switch-row">
-          <div class="group-meta">
-            <div class="row-title">允许远程桌面与 AI 操控</div>
-            <div class="row-desc">关闭后拒绝所有远控连接</div>
-          </div>
-          <label class="switch"><input type="checkbox" id="chkRemote" /><span class="slider"></span></label>
-        </div>
-      </section>
+      </div>
 
-      <section class="group-card pad-card">
-        <div class="section-cap-plain">Windows 屏幕采集后端</div>
-        <div class="seg-group" id="backendSeg">
-          <button type="button" data-val="auto">自动</button>
-          <button type="button" data-val="wgc">WGC</button>
-          <button type="button" data-val="dxgi">DXGI</button>
-        </div>
-        <div class="field-hint">自动模式优先使用 WGC，遇到不支持时回退 DXGI。</div>
-      </section>
-
-      <section class="group-card pad-card">
-        <div class="section-cap-plain">存储与端口</div>
-        <label class="field-label" for="inputSaveDir">文件接收目录</label>
-        <input class="input" id="inputSaveDir" type="text" placeholder="例如 D:\Downloads\LanBridge" />
-        <label class="field-label" for="inputPort">HTTP 服务端口（重启生效）</label>
-        <input class="input input-port" id="inputPort" type="number" min="1024" max="65535" />
-      </section>
-
-      <section class="group-card">
-        <div class="group-row">
-          <div class="group-meta">
-            <div class="row-title">AI 远程操控模型</div>
-            <div class="row-desc" id="aiModelBadge">未配置模型</div>
+      <!-- TAB: AI Agent -->
+      <div class="ws-body" id="paneAi" hidden>
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">模型接口配置</span>
+            <span class="pill pill-neutral" id="aiTabProtoPill">OpenAI Compatible</span>
           </div>
-          <button class="btn-outline btn-xs" id="btnOpenAiModal">配置模型</button>
-        </div>
-      </section>
-    </main>
+          <div class="form-grid">
+            <div>
+              <label class="field-label" for="aiProto">接口协议</label>
+              <select class="input" id="aiProto">
+                <option value="openai_chat">OpenAI Compatible</option>
+                <option value="anthropic">Anthropic</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="aiModel">模型名称</label>
+              <div class="inline-group">
+                <input class="input" id="aiModel" type="text" placeholder="gpt-4o-mini" />
+                <button type="button" class="btn-outline btn-sm" id="btnFetchModels">拉取</button>
+              </div>
+            </div>
+          </div>
+          <label class="field-label" for="aiBaseUrl">Base URL</label>
+          <input class="input" id="aiBaseUrl" type="text" placeholder="https://api.openai.com/v1" />
 
-    <!-- Sticky Footer -->
-    <footer class="footer" id="mainFooter">
-      <span class="ver-text" id="versionLabel">LanBridge v2.0.0-alpha.1</span>
-      <span class="toast-msg" id="toastText"></span>
-    </footer>
-    <footer class="footer footer-settings" id="settingsFooter" hidden>
-      <span class="toast-msg" id="settingsToast"></span>
-      <button class="btn-primary btn-sm-solid" id="btnSaveSettings">保存设置</button>
-    </footer>
+          <label class="field-label" for="aiKey">API Key（Ollama / Strata 等本地模型可留空）</label>
+          <input class="input" id="aiKey" type="password" placeholder="sk-..." />
+
+          <div class="feedback-line" id="aiFeedback"></div>
+          <div class="card-actions-bar">
+            <button type="button" class="btn-outline" id="btnTestAi">测试连接</button>
+            <button type="button" class="btn-primary" id="btnSaveAi">保存模型配置</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB: Settings -->
+      <div class="ws-body" id="paneSettings" hidden>
+        <div class="card flush-card">
+          <div class="setting-row">
+            <div>
+              <div class="row-title">网页内容自动写入本机剪贴板</div>
+              <div class="muted-text">收到手机发送的文本或截图后立即同步</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="chkAutoSync" /><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="row-title">监听本机剪贴板变化</div>
+              <div class="muted-text">复制文本或截图后自动推送给网页端</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="chkWatcher" /><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="row-title">全局框选截图快捷键（Ctrl+1）</div>
+              <div class="muted-text" id="hotkeyStatusHint">含窗口吸附、矩形/椭圆/箭头/马赛克/序号/文字、OCR 与保存</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="chkHotkey" /><span class="slider"></span></label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><span class="card-title">存储与端口</span></div>
+          <label class="field-label" for="inputSaveDir">文件接收目录</label>
+          <input class="input" id="inputSaveDir" type="text" placeholder="例如 D:\Downloads\LanBridge" />
+          <div class="port-row">
+            <div>
+              <label class="field-label" for="inputPort">HTTP 服务端口（重启生效）</label>
+              <input class="input input-port" id="inputPort" type="number" min="1024" max="65535" />
+            </div>
+            <button type="button" class="btn-primary" id="btnSaveSettings">保存设置</button>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
 
-  <!-- AI Config Modal (OpenAI / Anthropic only) -->
-  <div class="modal-backdrop" id="aiModal" hidden>
-    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="aiModalTitle">
+  <!-- Offline Vector QR Modal -->
+  <div class="modal-backdrop" id="qrModal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="qrTitle">
       <div class="modal-head">
-        <span id="aiModalTitle">配置 AI 模型</span>
-        <button class="mini-icon-btn" id="btnCloseAi" aria-label="关闭">
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        <span id="qrTitle">手机扫码连接</span>
+        <button type="button" class="icon-only-btn" id="btnCloseQr" aria-label="关闭二维码">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
-      <div class="modal-body">
-        <label class="field-label" for="aiProto">接口协议</label>
-        <select class="input" id="aiProto">
-          <option value="openai_chat">OpenAI Compatible</option>
-          <option value="anthropic">Anthropic</option>
-        </select>
-
-        <label class="field-label" for="aiBaseUrl">Base URL</label>
-        <input class="input" id="aiBaseUrl" type="text" placeholder="https://api.openai.com/v1" />
-
-        <label class="field-label" for="aiModel">模型名称</label>
-        <div class="inline-field">
-          <input class="input" id="aiModel" type="text" placeholder="gpt-4o-mini" />
-          <button class="btn-outline btn-xs" id="btnFetchModels">拉取</button>
+      <div class="modal-body qr-body">
+        <div class="seg-control qr-seg" id="qrSeg">
+          <button type="button" data-kind="http" class="active">局域网 HTTP</button>
+          <button type="button" data-kind="https">HTTPS</button>
+          <button type="button" data-kind="ts">Tailscale</button>
         </div>
-
-        <label class="field-label" for="aiKey">API Key（本地模型可留空）</label>
-        <input class="input" id="aiKey" type="password" placeholder="sk-..." />
-
-        <div class="modal-feedback" id="aiFeedback"></div>
-      </div>
-      <div class="modal-foot">
-        <button class="btn-outline" id="btnTestAi">测试连接</button>
-        <button class="btn-primary" id="btnSaveAi">保存配置</button>
+        <div class="qr-box" id="qrSvgWrap"></div>
+        <div class="qr-url" id="qrUrlText">—</div>
       </div>
     </div>
   </div>
 
+  <script src="qrcode.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

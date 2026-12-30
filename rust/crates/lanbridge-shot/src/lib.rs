@@ -1,4 +1,6 @@
 #[cfg(windows)]
+pub mod ocr_win;
+#[cfg(windows)]
 pub mod overlay_win;
 
 use std::io::Cursor;
@@ -138,24 +140,53 @@ pub fn save_rgba_and_sync(
 }
 
 /// Launch the interactive native screenshot overlay on a dedicated OS thread.
-/// When the user confirms, saves PNG, copies to OS clipboard, and broadcasts `clipboard_added`.
+/// Supports Copy, Save-as-PNG, and native Windows WinRT OCR text extraction.
 pub fn launch_interactive_capture(
     db: Database,
     bus: EventBus,
     clipboard: ClipboardService,
-    on_done: Option<Box<dyn FnOnce(Result<Option<ClipboardItem>, String>) + Send>>,
+    on_done: Option<Box<dyn FnOnce(Result<Option<String>, String>) + Send>>,
 ) {
     let _ = std::thread::Builder::new()
         .name("lanbridge-shot-overlay".to_string())
         .spawn(move || {
             #[cfg(windows)]
             let outcome = match overlay_win::run_interactive_capture() {
-                Ok(Some(rgba)) => save_rgba_and_sync(&db, &bus, &clipboard, &rgba).map(Some),
-                Ok(None) => Ok(None),
+                Ok(overlay_win::OverlayOutcome::CopyImage(rgba)) => {
+                    save_rgba_and_sync(&db, &bus, &clipboard, &rgba)
+                        .map(|_| Some("截图已复制并同步".to_string()))
+                }
+                Ok(overlay_win::OverlayOutcome::SavedFile(path)) => {
+                    Ok(Some(format!("已保存：{path}")))
+                }
+                Ok(overlay_win::OverlayOutcome::OcrImage(rgba)) => {
+                    match ocr_win::recognize_rgba(&rgba) {
+                        Ok(text) if !text.trim().is_empty() => {
+                            let h = Database::hash_text(&text);
+                            let _ = clipboard.write_text(&text);
+                            if let Ok(item) = db.add_clipboard_item(
+                                "text",
+                                &text,
+                                &h,
+                                "windows",
+                                "OCR 识别",
+                                None,
+                                0,
+                                0,
+                            ) {
+                                bus.publish("clipboard_added", &item);
+                            }
+                            Ok(Some("OCR 文字已复制并同步至剪贴板".to_string()))
+                        }
+                        Ok(_) => Ok(Some("未识别出文字内容".to_string())),
+                        Err(e) => Err(e),
+                    }
+                }
+                Ok(overlay_win::OverlayOutcome::Cancelled) => Ok(None),
                 Err(e) => Err(e),
             };
             #[cfg(not(windows))]
-            let outcome: Result<Option<ClipboardItem>, String> = {
+            let outcome: Result<Option<String>, String> = {
                 let _ = (db, bus, clipboard);
                 Err("当前平台交互式原生截图覆盖层尚未实现".to_string())
             };

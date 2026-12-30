@@ -11,10 +11,10 @@
     "windows": [
       {
         "title": "LanBridge",
-        "width": 440,
-        "height": 600,
-        "minWidth": 380,
-        "minHeight": 500,
+        "width": 760,
+        "height": 560,
+        "minWidth": 660,
+        "minHeight": 490,
         "resizable": true,
         "center": true
       }

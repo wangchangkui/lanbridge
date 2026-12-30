@@ -9,11 +9,13 @@ use rand::Rng;
 use serde_json::{json, Value};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 struct DesktopState {
     server: Mutex<Option<Arc<ServerHandle>>>,
+    hotkey_ok: Mutex<bool>,
+    hotkey_error: Mutex<String>,
 }
 
 fn get_handle(state: &State<'_, DesktopState>) -> Result<Arc<ServerHandle>, String> {
@@ -57,11 +59,20 @@ fn launch_shot_overlay(handle: &Arc<ServerHandle>, app: Option<AppHandle>, hide_
         handle.state.db.clone(),
         handle.state.bus.clone(),
         handle.state.clipboard.clone(),
-        Some(Box::new(move |_res| {
+        Some(Box::new(move |res| {
             if let Some(a) = restore_app {
                 if let Some(w) = a.get_webview_window("main") {
                     let _ = w.show();
                     let _ = w.set_focus();
+                }
+                match res {
+                    Ok(Some(msg)) => {
+                        let _ = a.emit("shot-status", json!({ "ok": true, "message": msg }));
+                    }
+                    Err(err) => {
+                        let _ = a.emit("shot-status", json!({ "ok": false, "message": err }));
+                    }
+                    Ok(None) => {}
                 }
             }
         })),
@@ -69,7 +80,7 @@ fn launch_shot_overlay(handle: &Arc<ServerHandle>, app: Option<AppHandle>, hide_
 }
 
 #[tauri::command]
-fn get_dashboard(state: State<'_, DesktopState>) -> Result<Value, String> {
+async fn get_dashboard(state: State<'_, DesktopState>) -> Result<Value, String> {
     let handle = get_handle(&state)?;
     let port = handle.port;
     let addrs = get_lan_addresses();
@@ -87,6 +98,9 @@ fn get_dashboard(state: State<'_, DesktopState>) -> Result<Value, String> {
     let pin = handle.state.db.get_remote_pin();
     let prof = handle.state.ai.get_active_profile();
     let ai_cfg = handle.state.ai.get_public_config();
+    let remote_status = handle.state.remote.get_public_status("").await;
+    let hotkey_ok = *state.hotkey_ok.lock().unwrap();
+    let hotkey_error = state.hotkey_error.lock().unwrap().clone();
     Ok(json!({
         "version": APP_VERSION,
         "port": port,
@@ -97,6 +111,9 @@ fn get_dashboard(state: State<'_, DesktopState>) -> Result<Value, String> {
         "tailscale": ts,
         "clipboard_backend": handle.clipboard_backend,
         "remote_pin": pin,
+        "remote": remote_status,
+        "hotkey_ok": hotkey_ok,
+        "hotkey_error": hotkey_error,
         "settings": settings,
         "ai_active_label": if prof.model.is_empty() { "未配置模型".to_string() } else { prof.model },
         "ai_config": ai_cfg,
@@ -245,6 +262,8 @@ fn main() {
 
     let state = DesktopState {
         server: Mutex::new(handle_opt.clone()),
+        hotkey_ok: Mutex::new(false),
+        hotkey_error: Mutex::new(String::new()),
     };
 
     let hk_mods = if cfg!(target_os = "macos") {
@@ -276,7 +295,15 @@ fn main() {
         )
         .setup(move |app| {
             // Register Ctrl+1 (Windows/Linux) / Control+1 (macOS) global screenshot shortcut.
-            let _ = app.global_shortcut().register(hk_shortcut);
+            match app.global_shortcut().register(hk_shortcut) {
+                Ok(()) => {
+                    *app.state::<DesktopState>().hotkey_ok.lock().unwrap() = true;
+                }
+                Err(err) => {
+                    *app.state::<DesktopState>().hotkey_ok.lock().unwrap() = false;
+                    *app.state::<DesktopState>().hotkey_error.lock().unwrap() = format!("快捷键已被占用：{err}");
+                }
+            }
 
             let open_i = MenuItem::with_id(app, "open", "打开主面板", true, None::<&str>)?;
             let web_i = MenuItem::with_id(app, "web", "在浏览器打开", true, None::<&str>)?;
