@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>LanBridge · 局域网剪贴板、传文件与 AI 远程桌面</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=45">
+  <link rel="stylesheet" href="/static/css/style.css?v=47">
 </head>
 <body>
   <!-- Top Utility Bar -->
@@ -282,40 +282,39 @@
     <div id="remoteGate" class="remote-gate-wrap">
       <form id="remoteAuthForm" class="remote-gate-card">
         <div class="remote-gate-icon" aria-hidden="true">
-          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
             <rect x="2" y="3" width="20" height="14" rx="2"/>
             <line x1="8" y1="21" x2="16" y2="21"/>
             <line x1="12" y1="17" x2="12" y2="21"/>
           </svg>
         </div>
-        <h2 id="remoteHostTitle" class="remote-gate-title">局域网远程桌面</h2>
-        <p id="remoteHostMeta" class="remote-gate-sub">正在检测宿主机显示器与远控状态...</p>
+        <h2 id="remoteHostTitle" class="remote-gate-title">远程桌面控制台</h2>
+        <div class="remote-gate-status">
+          <span class="remote-gate-dot" aria-hidden="true"></span>
+          <p id="remoteHostMeta" class="remote-gate-sub">正在检测宿主机显示器与远控状态...</p>
+        </div>
 
         <div id="remotePinGroup" class="remote-pin-field" hidden>
-          <label for="remotePinInput" class="remote-pin-label">访问 PIN 码（见电脑端 LanBridge 面板底部或偏好设置）</label>
+          <label for="remotePinInput" class="remote-pin-label">访问 PIN 码</label>
           <input
             id="remotePinInput"
             type="password"
             inputmode="numeric"
             autocomplete="current-password"
             class="remote-pin-input"
-            placeholder="输入远控 PIN 码"
+            placeholder="输入电脑端面板显示的 PIN 码"
           >
         </div>
 
         <div id="remoteAuthError" class="remote-auth-error" role="alert" hidden></div>
 
         <button id="remoteConnectBtn" type="submit" class="remote-connect-btn">立即连接远程桌面</button>
-
-        <div class="remote-gate-tips">
-          <span>iPhone / iPad 支持虚拟触控板、双指缩放滚轮与中文软键盘直输</span>
-        </div>
       </form>
     </div>
 
     <!-- 2. Live Interactive Remote Desktop Stage -->
     <div id="remoteStageWrap" class="remote-stage-wrap" hidden>
-      <!-- Single-Row Progressive Top Bar (Never wraps into multi-row clutter on mobile) -->
+      <!-- Single-Row Progressive Studio Header -->
       <div class="remote-topbar">
         <div class="remote-topbar-left">
           <div id="remoteLivePill" class="remote-live-pill" role="status" aria-live="polite">
@@ -327,14 +326,26 @@
         </div>
 
         <div class="remote-topbar-right">
-          <!-- Primary Mode Switch: Manual Touchpad vs Clean AI Teleoperation -->
+          <!-- Primary Mode Switch: Manual Pointer vs AI Copilot -->
           <div class="remote-seg-group mode-switch-group" role="tablist" aria-label="操控模式">
-            <button id="ctrlModeManualBtn" type="button" class="r-pill active" role="tab" aria-selected="true">手动</button>
-            <button id="ctrlModeAiBtn" type="button" class="r-pill ai-mode-pill" role="tab" aria-selected="false">AI</button>
+            <button id="ctrlModeManualBtn" type="button" class="r-pill active" role="tab" aria-selected="true">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m4 3 7.07 17 2.51-7.39L21 10.1 4 3Z"/>
+              </svg>
+              <span>手动</span>
+            </button>
+            <button id="ctrlModeAiBtn" type="button" class="r-pill ai-mode-pill" role="tab" aria-selected="false">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3v3m0 12v3M3 12h3m12 0h3M6.3 6.3l2.1 2.1m7.2 7.2 2.1 2.1m0-11.4-2.1 2.1m-7.2 7.2-2.1 2.1"/>
+              </svg>
+              <span>AI</span>
+            </button>
           </div>
 
           <!-- Manual-Only Controls (Completely hidden in AI Mode) -->
           <div id="remoteManualTopTools" class="manual-only-tools">
+            <span class="r-bar-sep desktop-inline-tool" aria-hidden="true"></span>
+
             <div class="remote-seg-group desktop-inline-tool" role="group" aria-label="画质档位">
               <button type="button" class="r-pill" data-remote-quality="smooth" aria-pressed="false">流畅</button>
               <button type="button" class="r-pill active" data-remote-quality="hd" aria-pressed="true">高清</button>
@@ -347,14 +358,14 @@
             </div>
 
             <button id="remoteShortcutsToggleBtn" type="button" class="r-ctrl-btn desktop-inline-tool" aria-expanded="false" aria-controls="remoteShortcutsBar" title="展开系统快捷键栏">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
               </svg>
               <span>快捷指令</span>
             </button>
 
             <button id="remoteKeyboardToggleBtn" type="button" class="r-ctrl-btn desktop-inline-tool" aria-expanded="false" aria-controls="remoteKeyDrawer" title="打开文字与功能键输入栏">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="2" y="4" width="20" height="16" rx="2"/>
                 <path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"/>
               </svg>
@@ -363,7 +374,7 @@
 
             <!-- Compact Mobile Manual Tools Drawer Trigger -->
             <button id="remoteMobileToolsBtn" type="button" class="r-ctrl-btn mobile-only-tool" aria-expanded="false" aria-controls="remoteMobileToolsDrawer" aria-label="展开画质与快捷键选项" title="画质、触控模式与快捷键">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
                 <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
                 <line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/>
@@ -372,8 +383,10 @@
             </button>
           </div>
 
+          <span class="r-bar-sep" aria-hidden="true"></span>
+
           <button id="remoteFullscreenBtn" type="button" class="r-ctrl-btn icon-compact" aria-pressed="false" aria-label="全屏显示" title="进入沉浸全屏模式">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="15 3 21 3 21 9"/>
               <polyline points="9 21 3 21 3 15"/>
               <line x1="21" y1="3" x2="14" y2="10"/>
@@ -383,7 +396,7 @@
           </button>
 
           <button id="remoteDisconnectBtn" type="button" class="r-ctrl-btn danger icon-compact" aria-label="断开远程连接" title="断开远程连接">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
               <line x1="12" y1="2" x2="12" y2="12"/>
             </svg>
@@ -484,35 +497,42 @@
 
       <div id="remoteAiDrawer" class="remote-ai-drawer" hidden>
         <div class="ai-chat-tools">
-          <button type="button" id="aiChatTab" aria-controls="aiChat" aria-pressed="true">对话</button>
-          <button type="button" id="aiLogTab" aria-controls="aiOperationLog" aria-pressed="false">记录</button>
-          <button type="button" id="aiScheduleTab" aria-controls="aiSchedulesPane" aria-pressed="false">
-            <span>定时</span>
-            <span id="aiScheduleCount" class="ai-sched-tab-badge" hidden>0</span>
-          </button>
-          <button type="button" id="aiHistoryBtn" aria-haspopup="dialog" aria-label="历史对话" title="历史对话">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M3 4v5h5M3 9a9 9 0 1 1 0 6M12 7v5l3 2"/>
-            </svg>
-          </button>
-          <span id="aiChatState" role="status">就绪</span>
-          <button type="button" id="aiFramesOpen" aria-haspopup="dialog" hidden>截图</button>
-          <button type="button" id="aiQuickBtn" aria-haspopup="dialog">快捷</button>
-          <button type="button" id="aiGuideBtn" aria-haspopup="dialog">经验</button>
-          <button type="button" id="aiPauseBtn" hidden>暂停</button>
-          <button type="button" id="aiStopBtn" hidden>停止</button>
-          <button type="button" id="aiOptionsBtn" aria-haspopup="dialog" aria-label="对话设置" title="对话设置">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-              <path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>
-            </svg>
-          </button>
+          <div class="ai-view-tabs" role="group" aria-label="AI 视图切换">
+            <button type="button" id="aiChatTab" aria-controls="aiChat" aria-pressed="true">对话</button>
+            <button type="button" id="aiLogTab" aria-controls="aiOperationLog" aria-pressed="false">步骤</button>
+            <button type="button" id="aiScheduleTab" aria-controls="aiSchedulesPane" aria-pressed="false">
+              <span>定时</span>
+              <span id="aiScheduleCount" class="ai-sched-tab-badge" hidden>0</span>
+            </button>
+          </div>
+          <span id="aiChatState" role="status" data-state="idle">就绪</span>
+          <div class="ai-tool-actions">
+            <button type="button" id="aiFramesOpen" class="ai-chip-btn" aria-haspopup="dialog" hidden>画面</button>
+            <button type="button" id="aiQuickBtn" class="ai-chip-btn" aria-haspopup="dialog">快捷</button>
+            <button type="button" id="aiGuideBtn" class="ai-chip-btn" aria-haspopup="dialog">经验</button>
+            <button type="button" id="aiPauseBtn" class="ai-chip-btn is-warn" hidden>暂停</button>
+            <button type="button" id="aiStopBtn" class="ai-chip-btn is-stop" hidden>停止</button>
+            <button type="button" id="aiHistoryBtn" class="ai-icon-btn" aria-haspopup="dialog" aria-label="历史对话" title="历史对话">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 4v5h5M3 9a9 9 0 1 1 0 6M12 7v5l3 2"/>
+              </svg>
+            </button>
+            <button type="button" id="aiOptionsBtn" class="ai-icon-btn" aria-haspopup="dialog" aria-label="对话设置" title="对话设置">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                <path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>
+              </svg>
+            </button>
+          </div>
         </div>
         <section id="aiChat" role="log" aria-label="当前对话" tabindex="0">
           <div id="aiWelcome">
-            <strong>想让电脑做什么？</strong>
-            <span>输入指令或按住说话，执行中也能补充。</span>
-            <div><button type="button" data-quick="往下滚">↓ 往下滚</button>
-              <button type="button" data-quick="下一个标签页">下一个标签页 →</button></div>
+            <strong>直接输入要让电脑执行的操作</strong>
+            <span>支持语音与追问补充</span>
+            <div class="ai-welcome-chips">
+              <button type="button" data-quick="往下滚">往下滚</button>
+              <button type="button" data-quick="下一个标签页">下一个标签页</button>
+              <button type="button" data-quick="刷新网页">刷新网页</button>
+            </div>
           </div>
           <div id="aiMessages" class="ai-messages"></div>
           <div id="aiLiveReply" hidden></div>
@@ -540,6 +560,25 @@
             </div>
           </div>
           <div id="aiSchedulesList" class="ai-sched-list" hidden></div>
+        </section>
+        <section id="aiOperationLog" class="ai-operation-log" aria-label="AI 操作与模型输出" hidden>
+          <button id="aiOperationLogToggle" type="button" class="ai-operation-log-head" aria-expanded="true" aria-controls="aiOperationLogList aiModelLogList">
+            <span class="ai-operation-log-dot" aria-hidden="true"></span>
+            <span>操作记录</span>
+            <span id="aiOperationLogCount" class="ai-operation-log-count">等待指令</span>
+            <span id="aiOperationLogToggleLabel" class="ai-operation-log-toggle">收起</span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="m6 9 6 6 6-6"/>
+            </svg>
+          </button>
+          <button id="aiModelOpen" class="ai-operation-log-head ai-model-head" type="button" aria-haspopup="dialog" disabled>
+            <span>模型输出</span><span>查看详情</span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M7 17 17 7M7 7h10v10" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <ol id="aiOperationLogList" class="ai-operation-log-list" role="log" aria-label="AI 操作步骤" aria-live="polite" tabindex="0"></ol>
+          <ol id="aiModelLogList" class="ai-operation-log-list ai-model-list" aria-label="模型逐步输出" tabindex="0"></ol>
         </section>
         <div class="ai-command-row" role="group" aria-label="AI 指令">
           <button id="aiHoldTalkBtn" type="button" class="ai-mic-btn" aria-pressed="false" title="按住说话松手即执行，或轻点开始/结束语音">
@@ -755,25 +794,6 @@
           </button>
           <p class="ai-permission-footnote">系统和网站自身的授权提示仍然有效。</p>
         </dialog>
-        <section id="aiOperationLog" class="ai-operation-log" aria-label="AI 操作与模型输出" hidden>
-          <button id="aiOperationLogToggle" type="button" class="ai-operation-log-head" aria-expanded="true" aria-controls="aiOperationLogList aiModelLogList">
-            <span class="ai-operation-log-dot" aria-hidden="true"></span>
-            <span>操作记录</span>
-            <span id="aiOperationLogCount" class="ai-operation-log-count">等待指令</span>
-            <span id="aiOperationLogToggleLabel" class="ai-operation-log-toggle">收起</span>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <path d="m6 9 6 6 6-6"/>
-            </svg>
-          </button>
-          <button id="aiModelOpen" class="ai-operation-log-head ai-model-head" type="button" aria-haspopup="dialog" disabled>
-            <span>模型输出</span><span>查看详情</span>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <path d="M7 17 17 7M7 7h10v10" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-          </button>
-          <ol id="aiOperationLogList" class="ai-operation-log-list" role="log" aria-label="AI 操作步骤" aria-live="polite" tabindex="0"></ol>
-          <ol id="aiModelLogList" class="ai-operation-log-list ai-model-list" aria-label="模型逐步输出" tabindex="0"></ol>
-        </section>
         <dialog id="aiModelDialog" class="ai-model-dialog" aria-labelledby="aiModelTitle">
           <header>
             <strong id="aiModelTitle">模型输出</strong>
