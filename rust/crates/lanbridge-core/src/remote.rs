@@ -150,7 +150,11 @@ impl RemoteDesktopService {
     pub async fn get_public_status(&self, token: &str) -> Value {
         let settings = self.db.get_settings();
         let pin = self.db.get_remote_pin();
-        let health = self.rtc_health().await;
+        let mut health = self.rtc_health().await;
+        if health.is_none() && self.rtc_started.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            health = self.rtc_health().await;
+        }
         let rtc_ok = health.is_some();
         let engine = if rtc_ok {
             if cfg!(target_os = "macos") {
@@ -333,11 +337,12 @@ impl RemoteDesktopService {
 #[cfg(windows)]
 mod win_os_input {
     use std::io::Cursor;
-    use image::{ExtendedColorType, ImageEncoder, RgbaImage};
+    use image::{ExtendedColorType, ImageEncoder};
     use serde_json::Value;
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+        SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        COLORONCOLOR, DIB_RGB_COLORS, SRCCOPY,
     };
     use windows_sys::Win32::System::Shutdown::LockWorkStation;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -718,6 +723,17 @@ mod win_os_input {
     ) -> Option<(u32, u32, u64, Option<Vec<u8>>)> {
         let sw = mon_w.max(2) as i32;
         let sh = mon_h.max(2) as i32;
+        let (tw, th) = if mon_w > max_width {
+            let scale = (max_width as f64) / (mon_w as f64);
+            (
+                (((mon_w as f64) * scale).round() as u32 & !1).max(64),
+                (((mon_h as f64) * scale).round() as u32 & !1).max(64),
+            )
+        } else {
+            ((mon_w & !1).max(64), (mon_h & !1).max(64))
+        };
+        let dw = tw as i32;
+        let dh = th as i32;
         unsafe {
             let hdc_scr = GetDC(std::ptr::null_mut());
             if hdc_scr.is_null() {
@@ -731,8 +747,8 @@ mod win_os_input {
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: sw,
-                    biHeight: -sh, // top-down DIB
+                    biWidth: dw,
+                    biHeight: -dh, // top-down DIB at target stream resolution
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB,
@@ -752,14 +768,19 @@ mod win_os_input {
                 return None;
             }
             let old = SelectObject(hdc_mem, hbm);
-            let ok = BitBlt(hdc_mem, 0, 0, sw, sh, hdc_scr, mon_x, mon_y, SRCCOPY);
-            let total = (sw as usize) * (sh as usize) * 4;
+            let ok = if dw == sw && dh == sh {
+                BitBlt(hdc_mem, 0, 0, dw, dh, hdc_scr, mon_x, mon_y, SRCCOPY)
+            } else {
+                SetStretchBltMode(hdc_mem, COLORONCOLOR as i32);
+                StretchBlt(hdc_mem, 0, 0, dw, dh, hdc_scr, mon_x, mon_y, sw, sh, SRCCOPY)
+            };
+            let total = (dw as usize) * (dh as usize) * 4;
             let mut sig = 0xcbf29ce484222325u64;
-            let mut rgba = Vec::new();
+            let mut rgb = Vec::new();
             if ok != 0 {
                 let src = std::slice::from_raw_parts(bits as *const u8, total);
-                // Sample every ~4KB with FNV-1a for fast duplicate-frame skipping
-                let stride = 4096usize;
+                // Sample every ~2KB with FNV-1a for fast duplicate-frame skipping
+                let stride = 2048usize;
                 let mut i = 0usize;
                 while i + 3 < total {
                     sig ^= src[i] as u64;
@@ -771,12 +792,12 @@ mod win_os_input {
                     i += stride;
                 }
                 if force_encode || prev_sig != Some(sig) {
-                    rgba.resize(total, 255);
-                    for (dst_px, src_px) in rgba.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-                        dst_px[0] = src_px[2];
-                        dst_px[1] = src_px[1];
-                        dst_px[2] = src_px[0];
-                        dst_px[3] = 255;
+                    let px_count = (dw as usize) * (dh as usize);
+                    rgb.reserve_exact(px_count * 3);
+                    for src_px in src.chunks_exact(4) {
+                        rgb.push(src_px[2]);
+                        rgb.push(src_px[1]);
+                        rgb.push(src_px[0]);
                     }
                 }
             }
@@ -788,34 +809,16 @@ mod win_os_input {
             if ok == 0 {
                 return None;
             }
-            let (tw, th) = if mon_w > max_width {
-                let scale = (max_width as f64) / (mon_w as f64);
-                (
-                    (((mon_w as f64) * scale).round() as u32 & !1).max(64),
-                    (((mon_h as f64) * scale).round() as u32 & !1).max(64),
-                )
-            } else {
-                ((mon_w & !1).max(64), (mon_h & !1).max(64))
-            };
-            if rgba.is_empty() {
+            if rgb.is_empty() {
                 return Some((tw, th, sig, None));
             }
-            let img = RgbaImage::from_raw(mon_w.max(2), mon_h.max(2), rgba)?;
-            let dyn_img = image::DynamicImage::ImageRgba8(img);
-            let out_img = if dyn_img.width() != tw || dyn_img.height() != th {
-                dyn_img.resize_exact(tw, th, image::imageops::FilterType::Nearest)
-            } else {
-                dyn_img
-            };
-            let rgb = out_img.to_rgb8();
-            let mut out = Vec::with_capacity(128 * 1024);
+            let mut out = Vec::with_capacity(96 * 1024);
             let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
                 Cursor::new(&mut out),
                 jpeg_quality.clamp(35, 95),
             );
-            enc.write_image(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8)
-                .ok()?;
-            Some((rgb.width(), rgb.height(), sig, Some(out)))
+            enc.write_image(&rgb, tw, th, ExtendedColorType::Rgb8).ok()?;
+            Some((tw, th, sig, Some(out)))
         }
     }
 }

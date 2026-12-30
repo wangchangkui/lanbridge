@@ -28,6 +28,9 @@
     dcFast: null,
     dcReliable: null,
     webrtcConnectTimer: null,
+    wsUpgradeTimer: null,
+    wsUpgradeAttempts: 0,
+    wsUpgradePc: null,
     token: localStorage.getItem(TOKEN_STORAGE_KEY) || "",
     status: null,
 
@@ -522,6 +525,7 @@
       clearTimeout(rState.webrtcDisconnectGraceTimer);
       rState.webrtcDisconnectGraceTimer = null;
     }
+    stopWsUpgradeLoop();
     if (rState.dcFast) {
       try {
         rState.dcFast.onopen = null;
@@ -582,6 +586,216 @@
     }
   }
 
+  function stopWsUpgradeLoop() {
+    if (rState.wsUpgradeTimer) {
+      clearTimeout(rState.wsUpgradeTimer);
+      rState.wsUpgradeTimer = null;
+    }
+    if (rState.wsUpgradePc) {
+      try {
+        rState.wsUpgradePc.ontrack = null;
+        rState.wsUpgradePc.onconnectionstatechange = null;
+        rState.wsUpgradePc.oniceconnectionstatechange = null;
+        rState.wsUpgradePc.close();
+      } catch (_) {}
+      rState.wsUpgradePc = null;
+    }
+  }
+
+  function scheduleWsUpgradeToWebRtc() {
+    if (rState.wsUpgradeTimer) {
+      clearTimeout(rState.wsUpgradeTimer);
+      rState.wsUpgradeTimer = null;
+    }
+    if (!rState.wantConnected || !rState.connected || rState.transport !== "ws") return;
+    if (typeof window.RTCPeerConnection !== "function") return;
+    const delays = [2500, 6000, 12000, 25000];
+    const delay = delays[Math.min(rState.wsUpgradeAttempts, delays.length - 1)];
+    rState.wsUpgradeTimer = setTimeout(trySilentUpgradeToWebRtc, delay);
+  }
+
+  async function trySilentUpgradeToWebRtc() {
+    rState.wsUpgradeTimer = null;
+    if (!rState.wantConnected || !rState.connected || rState.transport !== "ws") return;
+    if (document.visibilityState === "hidden") {
+      scheduleWsUpgradeToWebRtc();
+      return;
+    }
+    rState.wsUpgradeAttempts += 1;
+    const st = await refreshRemoteStatus({ quiet: true, silentGate: true });
+    if (!rState.wantConnected || !rState.connected || rState.transport !== "ws") return;
+    if (!st || !st.enabled || !st.webrtc_available) {
+      scheduleWsUpgradeToWebRtc();
+      return;
+    }
+
+    let upPc = null;
+    let settled = false;
+    let upStream = null;
+    let upTimer = null;
+    const abortUpgrade = () => {
+      if (settled) return;
+      settled = true;
+      if (upTimer) clearTimeout(upTimer);
+      if (rState.wsUpgradePc === upPc) rState.wsUpgradePc = null;
+      if (upPc) {
+        try {
+          upPc.ontrack = null;
+          upPc.onconnectionstatechange = null;
+          upPc.oniceconnectionstatechange = null;
+          upPc.close();
+        } catch (_) {}
+      }
+      scheduleWsUpgradeToWebRtc();
+    };
+
+    try {
+      upPc = new RTCPeerConnection({ iceServers: [] });
+      rState.wsUpgradePc = upPc;
+      const tr = upPc.addTransceiver("video", { direction: "recvonly" });
+      try {
+        if (tr && tr.receiver && "playoutDelayHint" in tr.receiver) {
+          tr.receiver.playoutDelayHint = 0;
+        }
+      } catch (_) {}
+      const upFast = upPc.createDataChannel("fast", { ordered: false, maxRetransmits: 0 });
+      const upRel = upPc.createDataChannel("reliable", { ordered: true });
+      upPc.ontrack = (ev) => {
+        upStream = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track]);
+      };
+      upFast.onmessage = (ev) => {
+        if (rState.dcFast === upFast && typeof ev.data === "string") handleServerJson(ev.data);
+      };
+      upRel.onmessage = (ev) => {
+        if (rState.dcReliable === upRel && typeof ev.data === "string") handleServerJson(ev.data);
+      };
+      upRel.onopen = () => {
+        if (settled || !rState.wantConnected || rState.transport !== "ws") {
+          abortUpgrade();
+          return;
+        }
+        settled = true;
+        if (upTimer) clearTimeout(upTimer);
+        rState.wsUpgradePc = null;
+        rState.wsUpgradeAttempts = 0;
+
+        // Tear down old WS cleanly once WebRTC DataChannel is actually live
+        const oldWs = rState.ws;
+        rState.ws = null;
+        if (oldWs) {
+          try {
+            oldWs.onopen = null;
+            oldWs.onmessage = null;
+            oldWs.onerror = null;
+            oldWs.onclose = null;
+            oldWs.close();
+          } catch (_) {}
+        }
+
+        rState.pc = upPc;
+        rState.dcFast = upFast;
+        rState.dcReliable = upRel;
+        upPc.ontrack = (ev) => {
+          if (rState.pc !== upPc || !dom.remoteVideo) return;
+          const s = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track]);
+          dom.remoteVideo.srcObject = s;
+          dom.remoteVideo.hidden = false;
+          if (dom.remoteCanvas) dom.remoteCanvas.hidden = true;
+          dom.remoteVideo.play().catch(() => {});
+          startVideoFpsMonitor();
+        };
+        upRel.onclose = () => {
+          if (rState.pc === upPc && rState.wantConnected) handleUnexpectedDrop();
+        };
+        const onUpState = () => {
+          if (rState.pc !== upPc) return;
+          const s = upPc.connectionState || upPc.iceConnectionState;
+          if (s === "failed" || s === "closed") {
+            handleUnexpectedDrop();
+          } else if (s === "disconnected" && !rState.webrtcDisconnectGraceTimer) {
+            rState.webrtcDisconnectGraceTimer = setTimeout(() => {
+              rState.webrtcDisconnectGraceTimer = null;
+              if (rState.pc === upPc && rState.wantConnected) {
+                const cur = upPc.connectionState || upPc.iceConnectionState;
+                if (cur !== "connected" && cur !== "completed") handleUnexpectedDrop();
+              }
+            }, 2200);
+          }
+        };
+        upPc.onconnectionstatechange = onUpState;
+        upPc.oniceconnectionstatechange = onUpState;
+
+        if (upStream && dom.remoteVideo) {
+          dom.remoteVideo.srcObject = upStream;
+          dom.remoteVideo.hidden = false;
+          if (dom.remoteCanvas) dom.remoteCanvas.hidden = true;
+          dom.remoteVideo.play().catch(() => {});
+        }
+        enterConnectedStage("webrtc");
+        startVideoFpsMonitor();
+        sendWsJson({
+          t: "cfg",
+          quality: rState.quality,
+          monitor: rState.activeMonitor,
+          max_fps: getDesiredMaxFps(),
+        });
+        startPingLoop();
+        notifyToast("已自动升级至高刷 WebRTC 直连");
+      };
+      upPc.onconnectionstatechange = () => {
+        if (!settled && (upPc.connectionState === "failed" || upPc.connectionState === "closed")) {
+          abortUpgrade();
+        }
+      };
+
+      const offer = await upPc.createOffer();
+      await upPc.setLocalDescription(offer);
+      if (upPc.iceGatheringState !== "complete") {
+        await new Promise((res) => {
+          const t = setTimeout(res, 300);
+          const chk = () => {
+            if (upPc.iceGatheringState === "complete") {
+              clearTimeout(t);
+              upPc.removeEventListener("icegatheringstatechange", chk);
+              res();
+            }
+          };
+          upPc.addEventListener("icegatheringstatechange", chk);
+        });
+      }
+      const res = await fetchWithTimeout(
+        "/api/remote/webrtc/offer",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer " + rState.token,
+          },
+          body: JSON.stringify({
+            sdp: (upPc.localDescription && upPc.localDescription.sdp) || offer.sdp,
+            quality: rState.quality,
+            monitor: rState.activeMonitor,
+            max_fps: getDesiredMaxFps(),
+          }),
+        },
+        5000
+      );
+      if (!res.ok) {
+        abortUpgrade();
+        return;
+      }
+      const ans = await res.json();
+      if (!ans || !ans.ok || !ans.sdp) {
+        abortUpgrade();
+        return;
+      }
+      upTimer = setTimeout(abortUpgrade, 6500);
+      await upPc.setRemoteDescription({ type: "answer", sdp: ans.sdp });
+    } catch (_) {
+      abortUpgrade();
+    }
+  }
+
   function enterConnectedStage(transportMode) {
     if (rState.webrtcConnectTimer) {
       clearTimeout(rState.webrtcConnectTimer);
@@ -590,6 +804,10 @@
     if (rState.webrtcDisconnectGraceTimer) {
       clearTimeout(rState.webrtcDisconnectGraceTimer);
       rState.webrtcDisconnectGraceTimer = null;
+    }
+    if (transportMode === "webrtc") {
+      rState.wsUpgradeAttempts = 0;
+      stopWsUpgradeLoop();
     }
     stopAutoReconnect();
     const wasReconnecting = rState.reconnecting;
@@ -938,6 +1156,7 @@
       enterConnectedStage("ws");
       sendWsJson({ t: "cfg", quality: rState.quality });
       startPingLoop();
+      scheduleWsUpgradeToWebRtc();
     };
 
     ws.onmessage = function (ev) {
@@ -1246,7 +1465,12 @@
       return;
     }
     const fpsTxt = rState.fps > 0 ? `${rState.fps} FPS` : "实时";
-    const protoTxt = rState.transport === "webrtc" ? " · WebRTC" : "";
+    const protoTxt =
+      rState.transport === "webrtc"
+        ? " · WebRTC"
+        : rState.transport === "ws"
+        ? " · WS"
+        : "";
     const rttTxt = rState.rttMs > 0 ? ` · ${rState.rttMs} ms` : "";
     if (vw <= 1024) {
       dom.remoteFpsBadge.textContent = `${fpsTxt}${protoTxt}${rttTxt}`;
