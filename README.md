@@ -14,7 +14,7 @@
 
 只在被连接的电脑上安装 LanBridge。**传文件、同步剪贴板和手动远控都不需要配置 AI。**
 
-> **[v1.12.12](https://github.com/wangchangkui/lanbridge/releases/tag/v1.12.12) 新增 macOS 原生窗口吸附截图，优化悬停内描边、防遮挡角标与 Retina 像素尺寸显示**。升级后请重启电脑端。
+> **[v2.3.2](https://github.com/wangchangkui/lanbridge/releases/tag/v2.3.2) 纯 Rust 跨平台桌面端与操控引擎，新增桌面端网页访问密码门禁与公网穿透安全加固**。升级后请重启电脑端。
 
 [安装与连接](#安装与连接) · [手机 AI 操控](#手机-ai-操控) · [常用功能](#常用功能) · [数据与权限](#数据与权限) · [常见问题](#常见问题) · [开发与部署](#开发与部署)
 
@@ -95,7 +95,7 @@ Mac 用户可在苹果菜单的「关于本机」中查看芯片类型。如需�
 - **任务进度**　精简模式和经典模式默认都不限制总步数（`agent.max_steps` 为 `0`）。长任务可以持续执行，保留重复操作检测和 120 秒确认超时，你也可以随时手动停止。经典模式下，模型可通过 `find_control` 查找控件，`inspect` 查看局部，`recall` 回看同一任务中的步骤。
 - **断线恢复**　主模型临时掉线后，每次等待 30 秒再重试，最多重试 5 次。重新规划时会刷新截图，重试不占用任务步数。手机端会显示重试进度，等待期间也可以停止任务。
 
-详见 [任务执行](./ai_agent.py)、[计划与复查](./agent_workflow.py)、[网页控制](./playwright_bridge.py)、[桌面控件](./ui_automation.py)、[自动校准](./coordinate_calibration.py)、[坐标复核](./click_grounding.py) 和 [任务上下文](./agent_context.py)。控件编号与网页文档优先的设计参考了 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP)。
+详见 [`ai_agent.rs`](./rust/crates/lanbridge-core/src/ai_agent.rs)、[`native_cu.rs`](./rust/crates/lanbridge-core/src/native_cu.rs) 与 [`skyshot-engine`](./rust/crates/skyshot-engine/src/lib.rs)。控件编号与桌面无障碍树优先的设计参考了 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP)。
 
 </details>
 
@@ -175,23 +175,22 @@ Windows 电脑端「设置」显示 LanBridge 当前的系统权限。控制以�
 <details>
 <summary><strong>从源码启动、运行测试和打包</strong></summary>
 
-发布工作流使用 Python 3.13。以下命令以 macOS 和 Linux 为例。
+LanBridge v2 采用纯 Rust 工作区（`rust/` + `native/` + `web/`）构建，需安装稳定版 Rust 工具链（`rustup`）。
 
 ```sh
 git clone https://github.com/wangchangkui/lanbridge.git
-cd lanbridge
-python -m venv .venv
-# macOS / Linux
-source .venv/bin/activate
-# Windows PowerShell 中改用 .\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-python launcher.py
+cd lanbridge/rust
+
+# 启动桌面端（含托盘、全局截图与内置服务）
+cargo run -p lanbridge-desktop
+
+# 纯命令行/无头模式启动服务端
+cargo run -p lanbridge-server -- --port 8787
 ```
 
-- 无界面启动使用 `python launcher.py --cli --port 8787`。
-- 运行测试使用 `python -m unittest discover -s tests -v`。网页集成测试使用独立的本地浏览器实例。
-- 构建当前平台安装包，先运行 `python -m pip install -r requirements-build.txt`，再执行 `python scripts/build_release.py --version v1.12.12`。Windows 和 macOS 原生远控组件还需要对应平台的构建工具链。
-- 推送 `v*` 标签会触发 [GitHub Actions](./.github/workflows/release.yml) 的多平台构建、测试和发布流程。产物包括五个安装包和 `SHA256SUMS.txt`。
+- 运行全量单元与集成测试：`cd rust && cargo test --workspace`。
+- 构建当前平台优化版二进制：`cd rust && cargo build --release -p lanbridge-desktop -p lanbridge-server`（macOS 构建前需先用 `swiftc` 编译 `native/mac_sck.swift` 生成 `liblanbridge_sck.dylib`，详见 [`release.yml`](./.github/workflows/release.yml)）。
+- 推送 `v*` 标签会触发 [GitHub Actions](./.github/workflows/release.yml) 的多平台构建、冒烟测试与发布流程，产物包含 Windows / macOS / Linux 五个安装包及 `SHA256SUMS.txt`。
 
 </details>
 
