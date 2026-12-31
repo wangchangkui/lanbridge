@@ -83,6 +83,7 @@
             <div class="hero-badges">
               <span class="pill pill-ok" id="httpsPill" hidden>HTTPS 已启用</span>
               <span class="pill pill-neutral" id="portPill">HTTP 8787</span>
+              <span class="pill pill-ok" id="webPwOverviewPill" hidden>密码门禁已开启</span>
             </div>
           </div>
           <div class="hero-right">
@@ -327,6 +328,24 @@
               <div class="hotkey-error" id="hotkeyStatusHint" hidden></div>
             </div>
             <label class="switch"><input type="checkbox" id="chkHotkey" /><span class="slider"></span></label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">网页访问密码</span>
+            <span class="pill pill-neutral" id="webPwBadge">未启用</span>
+          </div>
+          <div class="sys-prompt-hint">开启后，局域网或公网（如 frp 穿透）打开网页均需先输入密码。密码仅以随机盐哈希保存在本机数据库，不会写入程序代码。</div>
+          <label class="field-label" for="inputWebPassword">访问密码</label>
+          <div class="port-row">
+            <input class="input" id="inputWebPassword" type="password" placeholder="输入新访问密码（至少 4 位）" autocomplete="new-password" />
+            <button type="button" class="btn-primary" id="btnSaveWebPassword">保存并启用</button>
+          </div>
+          <div class="feedback-line" id="webPwFeedback"></div>
+          <div class="card-actions-bar" id="webPwActiveActions" hidden>
+            <button type="button" class="btn-outline btn-sm" id="btnRevokeWebSessions">踢出已登录设备</button>
+            <button type="button" class="btn-outline btn-sm" id="btnClearWebPassword">关闭密码保护</button>
           </div>
         </div>
 

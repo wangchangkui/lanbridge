@@ -38,6 +38,7 @@
     lanUrlText: document.getElementById("lanUrlText"),
     copyUrlBtn: document.getElementById("copyUrlBtn"),
     openQrBtn: document.getElementById("openQrBtn"),
+    lockSessionBtn: document.getElementById("lockSessionBtn"),
     alertBar: document.getElementById("alertBar"),
     alertText: document.getElementById("alertText"),
     alertDismissBtn: document.getElementById("alertDismissBtn"),
@@ -246,6 +247,10 @@
   async function apiJson(url, options = {}) {
     const res = await fetch(url, options);
     const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && data && data.auth_required) {
+      window.location.reload();
+      throw new Error("登录会话已过期，正在跳转验证页面...");
+    }
     if (!res.ok) {
       throw new Error(data.error || `请求失败 (${res.status})`);
     }
@@ -268,16 +273,39 @@
     return second >= 64 && second <= 127;
   }
 
+  function isLocalOrPrivateLanHost(hostname) {
+    const h = String(hostname || "").toLowerCase();
+    if (!h || h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h.endsWith(".local")) {
+      return true;
+    }
+    if (/^10\./.test(h) || /^192\.168\./.test(h)) return true;
+    const m172 = h.match(/^172\.(\d{1,3})\./);
+    if (m172) {
+      const second = Number(m172[1]);
+      if (second >= 16 && second <= 31) return true;
+    }
+    return false;
+  }
+
+  function isPublicTunnelHost(hostname) {
+    return !isLocalOrPrivateLanHost(hostname) && !isTailscaleHost(hostname);
+  }
+
   function activeSyncLabel() {
-    return isTailscaleHost(window.location.hostname) ? "P2P 外网直连中" : "实时同步中";
+    if (isTailscaleHost(window.location.hostname)) return "P2P 外网直连中";
+    if (isPublicTunnelHost(window.location.hostname)) return "外网穿透连接中";
+    return "实时同步中";
   }
 
   async function loadInfo() {
     try {
       const info = await apiJson("/api/info");
       state.info = info;
-      const viaTs = isTailscaleHost(window.location.hostname);
-      const displayUrl = viaTs ? window.location.origin : info.primary_url;
+      if (el.lockSessionBtn) {
+        el.lockSessionBtn.hidden = !info.web_password_enabled;
+      }
+      const viaExternal = isTailscaleHost(window.location.hostname) || isPublicTunnelHost(window.location.hostname);
+      const displayUrl = viaExternal ? window.location.origin : info.primary_url;
       state.activeUrl = displayUrl;
       el.lanUrlText.textContent = displayUrl;
       if (!el.liveStatus.classList.contains("disconnected")) {
@@ -1492,6 +1520,15 @@
     });
 
     el.openQrBtn.addEventListener("click", openQrModal);
+    if (el.lockSessionBtn) {
+      el.lockSessionBtn.addEventListener("click", async () => {
+        el.lockSessionBtn.disabled = true;
+        try {
+          await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+        } catch (_) {}
+        window.location.reload();
+      });
+    }
     el.closeQrModalBtn.addEventListener("click", closeQrModal);
     el.qrModal.addEventListener("click", (e) => {
       if (e.target === el.qrModal) closeQrModal();

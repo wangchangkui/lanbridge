@@ -37,6 +37,7 @@ use crate::events::EventBus;
 use crate::net::{get_lan_addresses, get_tailscale_info};
 use crate::remote::RemoteDesktopService;
 use crate::uploads::ResumableUploadManager;
+use crate::web_auth::WebAuthService;
 
 #[derive(RustEmbed)]
 #[folder = "../../../web"]
@@ -51,10 +52,28 @@ pub struct AppState {
     pub remote: RemoteDesktopService,
     pub ai: AiAgentService,
     pub scheduler: AiSchedulerService,
+    pub web_auth: WebAuthService,
+    pub proxy_peers: Arc<std::sync::Mutex<HashMap<SocketAddr, SocketAddr>>>,
     pub port: u16,
     pub https_port: Option<u16>,
     pub ca_cert_path: Option<PathBuf>,
     pub web_dir_override: Option<PathBuf>,
+}
+
+impl AppState {
+    pub fn resolve_client_ip(&self, ext: &axum::http::Extensions) -> String {
+        if let Some(ConnectInfo(raw_addr)) = ext.get::<ConnectInfo<SocketAddr>>() {
+            if raw_addr.ip().is_loopback() {
+                if let Ok(guard) = self.proxy_peers.lock() {
+                    if let Some(real_addr) = guard.get(raw_addr) {
+                        return real_addr.ip().to_string();
+                    }
+                }
+            }
+            return raw_addr.ip().to_string();
+        }
+        "127.0.0.1".to_string()
+    }
 }
 
 fn detect_client_label(user_agent: &str) -> &'static str {
@@ -109,12 +128,26 @@ fn read_web_asset(state: &AppState, rel: &str) -> Option<Vec<u8>> {
 async fn no_cache_middleware(req: Request<Body>, next: Next) -> Response {
     let path = req.uri().path().to_string();
     let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("frame-ancestors 'none'"),
+    );
     if path == "/"
         || path.starts_with("/static/")
+        || path.starts_with("/api/auth/")
         || path.starts_with("/api/ai/")
         || path.starts_with("/api/info")
     {
-        let h = resp.headers_mut();
         h.insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store, no-cache, must-revalidate, max-age=0"),
@@ -125,12 +158,166 @@ async fn no_cache_middleware(req: Request<Body>, next: Next) -> Response {
     resp
 }
 
+fn extract_url_authority(raw_url: &str) -> Option<&str> {
+    let trimmed = raw_url.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .or_else(|| trimmed.strip_prefix("wss://"))?;
+    let host_port = rest.split('/').next()?.trim();
+    if host_port.is_empty() {
+        None
+    } else {
+        Some(host_port)
+    }
+}
+
+fn verify_same_origin_request(req: &Request<Body>) -> bool {
+    let is_ws_upgrade = header_str(req.headers(), header::UPGRADE).eq_ignore_ascii_case("websocket");
+    let is_safe_method = matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    );
+    if is_safe_method && !is_ws_upgrade {
+        return true;
+    }
+
+    let sec_fetch_site = req
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !sec_fetch_site.is_empty() && sec_fetch_site != "same-origin" && sec_fetch_site != "none" {
+        return false;
+    }
+
+    let host = header_str(req.headers(), header::HOST).trim();
+    let origin = header_str(req.headers(), header::ORIGIN).trim();
+    if !origin.is_empty() {
+        if origin.eq_ignore_ascii_case("null") {
+            return false;
+        }
+        let Some(origin_auth) = extract_url_authority(origin) else {
+            return false;
+        };
+        if !host.is_empty() && !origin_auth.eq_ignore_ascii_case(host) {
+            return false;
+        }
+        return true;
+    }
+
+    let referer = header_str(req.headers(), header::REFERER).trim();
+    if !referer.is_empty() && !host.is_empty() {
+        let Some(ref_auth) = extract_url_authority(referer) else {
+            return false;
+        };
+        if !ref_auth.eq_ignore_ascii_case(host) {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn request_is_https(headers: &HeaderMap) -> bool {
+    if let Some(proto) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+    {
+        if proto
+            .split(',')
+            .next()
+            .map(|s| s.trim().eq_ignore_ascii_case("https"))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    header_str(headers, header::ORIGIN)
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("https://")
+}
+
+fn is_public_unauthed_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/"
+            | "/favicon.ico"
+            | "/static/lanbridge.ico"
+            | "/api/auth/login"
+            | "/api/auth/logout"
+            | "/api/auth/status"
+    )
+}
+
+async fn web_auth_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if !verify_same_origin_request(&req) {
+        return (
+            StatusCode::FORBIDDEN,
+            [(
+                header::CACHE_CONTROL,
+                "no-store, no-cache, must-revalidate, max-age=0",
+            )],
+            Json(json!({
+                "ok": false,
+                "error": "跨源请求已被安全策略拦截 (CSRF Protection)",
+            })),
+        )
+            .into_response();
+    }
+
+    let path = req.uri().path();
+    if is_public_unauthed_path(path) || state.web_auth.is_authenticated(req.headers()) {
+        return next.run(req).await;
+    }
+
+    if !path.starts_with("/api/")
+        && header_str(req.headers(), header::ACCEPT).contains("text/html")
+    {
+        return Response::builder()
+            .status(StatusCode::FOUND)
+            .header(header::LOCATION, "/")
+            .header(
+                header::CACHE_CONTROL,
+                "no-store, no-cache, must-revalidate, max-age=0",
+            )
+            .body(Body::empty())
+            .unwrap();
+    }
+
+    (
+        StatusCode::UNAUTHORIZED,
+        [(
+            header::CACHE_CONTROL,
+            "no-store, no-cache, must-revalidate, max-age=0",
+        )],
+        Json(json!({
+            "ok": false,
+            "error": "未授权访问，请先输入访问密码",
+            "auth_required": true,
+        })),
+    )
+        .into_response()
+}
+
 pub fn build_router(state: AppState) -> Router {
     let state = Arc::new(state);
     Router::new()
         // Pages & embedded web/static assets
         .route("/", get(index_handler))
+        .route("/favicon.ico", get(favicon_handler))
         .route("/static/*path", get(static_handler))
+        // Web page entry authentication
+        .route("/api/auth/status", get(api_auth_status))
+        .route("/api/auth/login", post(api_auth_login))
+        .route("/api/auth/logout", post(api_auth_logout))
         // Info & settings
         .route("/api/info", get(api_info))
         .route("/api/tls/root-ca.crt", get(api_tls_root_ca))
@@ -206,16 +393,121 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/files/:file_id/download", get(api_download_file))
         .route("/api/files/:file_id", delete(api_delete_file))
         .layer(middleware::from_fn(no_cache_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            web_auth_middleware,
+        ))
         .with_state(state)
 }
 
 // ==================== Pages & Static ====================
 
-async fn index_handler(State(state): State<Arc<AppState>>) -> Response {
+async fn index_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !state.web_auth.is_authenticated(&headers) {
+        return match read_web_asset(&state, "templates/login.html") {
+            Some(bytes) => ok_no_cache_html(bytes),
+            None => err_json(StatusCode::NOT_FOUND, "Missing templates/login.html"),
+        };
+    }
     match read_web_asset(&state, "templates/index.html") {
         Some(bytes) => ok_no_cache_html(bytes),
         None => err_json(StatusCode::NOT_FOUND, "Missing templates/index.html"),
     }
+}
+
+async fn favicon_handler(State(state): State<Arc<AppState>>) -> Response {
+    match read_web_asset(&state, "static/lanbridge.ico") {
+        Some(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/x-icon")
+            .body(Body::from(bytes))
+            .unwrap(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn api_auth_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "enabled": state.web_auth.is_enabled(),
+        "authenticated": state.web_auth.is_authenticated(&headers),
+    }))
+}
+
+async fn api_auth_login(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    req_ext: axum::http::Extensions,
+    Json(data): Json<Value>,
+) -> Response {
+    let ip = state.resolve_client_ip(&req_ext);
+
+    if let Err(wait_secs) = state.web_auth.check_rate_limit(&ip) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "ok": false,
+                "error": format!("密码错误次数过多，请等待 {wait_secs} 秒后再试"),
+                "retry_after": wait_secs,
+            })),
+        )
+            .into_response();
+    }
+
+    let password = data.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    let remember = data
+        .get("remember")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    if !state.web_auth.verify_password(password) {
+        state.web_auth.record_failure(&ip);
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "error": "访问密码错误",
+            })),
+        )
+            .into_response();
+    }
+
+    state.web_auth.clear_failures(&ip);
+    let is_https = request_is_https(&headers);
+    let (token, expires_at, max_age) = state.web_auth.issue_session_token(remember);
+    let cookie = WebAuthService::build_set_cookie_header(&token, max_age, is_https);
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::SET_COOKIE, cookie)
+        .body(Body::from(
+            json!({
+                "ok": true,
+                "expires_at": expires_at,
+            })
+            .to_string(),
+        ))
+        .unwrap()
+}
+
+async fn api_auth_logout(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    let all_devices = body
+        .and_then(|j| j.0.get("all_devices").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+    state.web_auth.revoke_request_token(&headers, all_devices);
+    let clear_cookie = WebAuthService::build_clear_cookie_header(request_is_https(&headers));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::SET_COOKIE, clear_cookie)
+        .body(Body::from(json!({ "ok": true }).to_string()))
+        .unwrap()
 }
 
 async fn static_handler(
@@ -298,6 +590,7 @@ async fn api_info(State(state): State<Arc<AppState>>) -> Json<Value> {
         },
         "max_clipboard_items": MAX_CLIPBOARD_ITEMS,
         "chunk_size": DEFAULT_CHUNK_SIZE,
+        "web_password_enabled": state.web_auth.is_enabled(),
     }))
 }
 
@@ -327,16 +620,15 @@ async fn api_update_settings(
     State(state): State<Arc<AppState>>,
     Json(data): Json<Value>,
 ) -> Response {
+    if data.get("save_dir").is_some() {
+        return err_json(
+            StatusCode::FORBIDDEN,
+            "安全限制：文件保存目录仅限在宿主机桌面端设置中修改",
+        );
+    }
     for key in ["auto_sync_to_windows", "watcher_enabled"] {
         if let Some(val) = data.get(key).and_then(|v| v.as_bool()) {
             let _ = state.db.set_setting_bool(key, val);
-        }
-    }
-    if let Some(dir) = data.get("save_dir").and_then(|v| v.as_str()) {
-        if !dir.trim().is_empty() {
-            if let Err(e) = state.db.set_save_dir(dir) {
-                return err_json(StatusCode::BAD_REQUEST, format!("设置保存目录失败: {e}"));
-            }
         }
     }
     let settings = state.db.get_settings();
@@ -1027,23 +1319,12 @@ fn extract_bearer_or_query_token(headers: &HeaderMap, query_token: Option<&str>)
     String::new()
 }
 
-fn client_is_loopback(conn_info: Option<&ConnectInfo<SocketAddr>>) -> bool {
-    match conn_info {
-        Some(ConnectInfo(addr)) => addr.ip().is_loopback(),
-        // In tower::ServiceExt::oneshot tests without ConnectInfo, default to loopback.
-        None => true,
-    }
-}
-
 fn verify_ai_access(
     state: &AppState,
-    conn_info: Option<&ConnectInfo<SocketAddr>>,
+    _conn_info: Option<&ConnectInfo<SocketAddr>>,
     headers: &HeaderMap,
     query_token: Option<&str>,
 ) -> bool {
-    if client_is_loopback(conn_info) {
-        return true;
-    }
     let token = extract_bearer_or_query_token(headers, query_token);
     state.remote.verify_token(&token)
 }
@@ -1068,10 +1349,7 @@ async fn api_remote_auth(
     req_ext: axum::http::Extensions,
     Json(data): Json<Value>,
 ) -> Response {
-    let ip = req_ext
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip().to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let ip = state.resolve_client_ip(&req_ext);
     let pin = data.get("pin").and_then(|v| v.as_str()).unwrap_or("");
     match state.remote.authenticate_pin(&ip, pin) {
         Ok(token) => Json(json!({ "ok": true, "token": token })).into_response(),
@@ -1500,99 +1778,39 @@ async fn handle_remote_ws_session(socket: WebSocket, state: Arc<AppState>) {
 
 // ==================== Phase 4: AI Agent & Cron Scheduler ====================
 
-async fn api_ai_config_get(
-    State(state): State<Arc<AppState>>,
-    ext: axum::http::Extensions,
-) -> Response {
-    if !client_is_loopback(ext.get::<ConnectInfo<SocketAddr>>()) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "ok": false, "error": "AI 模型配置请在电脑端 LanBridge「设置」中管理" })),
-        )
-            .into_response();
-    }
-    Json(json!({ "ok": true, "config": state.ai.get_public_config() })).into_response()
+fn desktop_only_forbidden() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "ok": false,
+            "error": "安全限制：AI 模型配置与目录管理仅限在宿主机桌面端窗口操作",
+        })),
+    )
+        .into_response()
 }
 
-async fn api_ai_config_post(
-    State(state): State<Arc<AppState>>,
-    ext: axum::http::Extensions,
-    Json(data): Json<Value>,
-) -> Response {
-    if !client_is_loopback(ext.get::<ConnectInfo<SocketAddr>>()) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "ok": false, "error": "AI 模型配置请在电脑端 LanBridge「设置」中管理" })),
-        )
-            .into_response();
-    }
-    match state.ai.update_config(&data) {
-        Ok(cfg) => Json(json!({ "ok": true, "config": cfg })).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
-    }
+async fn api_ai_config_get() -> Response {
+    desktop_only_forbidden()
 }
 
-async fn api_ai_guides_get(
-    State(state): State<Arc<AppState>>,
-    ext: axum::http::Extensions,
-) -> Response {
-    if !client_is_loopback(ext.get::<ConnectInfo<SocketAddr>>()) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "ok": false, "error": "仅本机可用" })),
-        )
-            .into_response();
-    }
-    Json(json!({ "ok": true, "guides": state.ai.guides_summary() })).into_response()
+async fn api_ai_config_post() -> Response {
+    desktop_only_forbidden()
 }
 
-async fn api_ai_guides_open(
-    State(state): State<Arc<AppState>>,
-    ext: axum::http::Extensions,
-) -> Response {
-    if !client_is_loopback(ext.get::<ConnectInfo<SocketAddr>>()) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "ok": false, "error": "仅本机可用" })),
-        )
-            .into_response();
-    }
-    match state.ai.open_guides_dir() {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": e })),
-        )
-            .into_response(),
-    }
+async fn api_ai_guides_get() -> Response {
+    desktop_only_forbidden()
 }
 
-async fn api_ai_models(
-    State(state): State<Arc<AppState>>,
-    ext: axum::http::Extensions,
-    Json(data): Json<Value>,
-) -> Response {
-    if !client_is_loopback(ext.get::<ConnectInfo<SocketAddr>>()) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "仅本机可用" }))).into_response();
-    }
-    match state.ai.list_provider_models(&data).await {
-        Ok(models) => Json(json!({ "ok": true, "models": models })).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
-    }
+async fn api_ai_guides_open() -> Response {
+    desktop_only_forbidden()
 }
 
-async fn api_ai_test(
-    State(state): State<Arc<AppState>>,
-    ext: axum::http::Extensions,
-    Json(data): Json<Value>,
-) -> Response {
-    if !client_is_loopback(ext.get::<ConnectInfo<SocketAddr>>()) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "仅本机可用" }))).into_response();
-    }
-    match state.ai.test_profile_connection(&data).await {
-        Ok(res) => Json(res).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
-    }
+async fn api_ai_models() -> Response {
+    desktop_only_forbidden()
+}
+
+async fn api_ai_test() -> Response {
+    desktop_only_forbidden()
 }
 
 async fn api_ai_status(
@@ -1619,15 +1837,7 @@ async fn api_ai_history(
     Json(json!({ "ok": true, "runs": state.ai.get_history(20) })).into_response()
 }
 
-async fn api_ai_capabilities(
-    State(state): State<Arc<AppState>>,
-    ext: axum::http::Extensions,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-) -> Response {
-    if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, Some(&q.token)) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
-    }
+async fn api_ai_capabilities(State(state): State<Arc<AppState>>) -> Response {
     Json(json!({ "ok": true, "capabilities": state.ai.get_capabilities() })).into_response()
 }
 

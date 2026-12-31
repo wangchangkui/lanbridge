@@ -106,6 +106,7 @@ async fn get_dashboard(state: State<'_, DesktopState>) -> Result<Value, String> 
         "clipboard_backend": handle.clipboard_backend,
         "remote_pin": pin,
         "remote": remote_status,
+        "web_password_enabled": handle.state.web_auth.is_enabled(),
         "hotkey_ok": hotkey_ok,
         "hotkey_error": hotkey_error,
         "settings": settings,
@@ -157,6 +158,27 @@ fn regenerate_pin(state: State<'_, DesktopState>) -> Result<String, String> {
     let handle = get_handle(&state)?;
     let new_pin = format!("{}", rand::thread_rng().gen_range(1000..10000));
     Ok(handle.state.db.set_remote_pin(&new_pin))
+}
+
+#[tauri::command]
+fn set_web_password(state: State<'_, DesktopState>, password: String) -> Result<Value, String> {
+    let handle = get_handle(&state)?;
+    handle.state.web_auth.set_password(&password)?;
+    Ok(json!({ "ok": true, "enabled": true }))
+}
+
+#[tauri::command]
+fn clear_web_password(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let handle = get_handle(&state)?;
+    handle.state.web_auth.clear_password();
+    Ok(json!({ "ok": true, "enabled": false }))
+}
+
+#[tauri::command]
+fn revoke_web_sessions(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let handle = get_handle(&state)?;
+    handle.state.web_auth.revoke_all_sessions();
+    Ok(json!({ "ok": true }))
 }
 
 #[tauri::command]
@@ -462,6 +484,9 @@ fn main() {
             refresh_tailscale,
             update_settings,
             regenerate_pin,
+            set_web_password,
+            clear_web_password,
+            revoke_web_sessions,
             save_ai_config,
             refresh_ai_guides,
             open_ai_guides_dir,

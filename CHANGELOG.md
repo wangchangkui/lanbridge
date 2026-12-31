@@ -2,6 +2,17 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v2.3.2] - 2026-12-31
+
+### 网页访问密码门禁、桌面端本地安全管理与公网穿透（FRP / 反向代理）安全加固
+- **桌面端可配置网页访问密码门禁（`web_auth`）**：
+  - 在桌面端「偏好设置 → 网页访问密码」新增本地密码门禁开关（支持设置/修改密码、一键踢出所有已登录设备、随时关闭保护），密码仅以每机独立 16 字节随机盐 + 10,000 轮迭代 SHA-256 摘要存储于本机 SQLite（绝不保存明文）。
+  - 开启后未授权访问 `/` 返回独立轻量验证页（`login.html`），所有 `/api/*` 与内部脚本统一拦截返回 `401`；验证通过后签发 `HttpOnly; SameSite=Lax`（HTTPS 反代下自动附加 `Secure`）HMAC-SHA256 签名会话 Cookie（支持 7 天保持登录、顶栏一键「锁定」及服务端持久化吊销防重放）。
+- **公网穿透与反向代理深度安全加固**：
+  - **移除 `127.0.0.1` HTTP 回环免检特权**：修复经 `frpc` / 本机反代转发时 `127.0.0.1` 绕过远控二次 PIN 的问题，所有 `/api/ai/*` 操控与定时任务接口统一强制校验远控 PIN Token；AI 模型配置与目录管理接口以及 `save_dir` 修改严格锁定为仅限宿主机桌面端进程内 Tauri IPC 调用。
+  - **防跨站请求伪造（CSRF / CSWSH）与安全响应头**：对所有写接口及 WebSocket 升级强制校验 `Origin` / `Sec-Fetch-Site: same-origin`（阻断跨站及同主域跨端口请求），全局补充 `X-Frame-Options: DENY`、`Content-Security-Policy: frame-ancestors 'none'`、`X-Content-Type-Options: nosniff`。
+  - **支持回环 HAProxy PROXY Protocol v1 真实访客 IP 识别与外网穿透体验优化**：本机回环连接自动无损识别 `PROXY` v1 头还原真实访客 IP 以独立计数防爆破；公网穿透访问时自动展示外网地址并加速远程桌面 WebSocket 流畅回退。
+
 ## [v2.3.0] - 2026-12-31
 
 ### 纯 Rust 跨平台 AI 操控融合引擎、拟人贝塞尔曲线键鼠与物理接管保护

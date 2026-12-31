@@ -124,6 +124,25 @@
     } else {
       $("httpsPill").hidden = true;
     }
+    const webPwOn = !!data.web_password_enabled;
+    if ($("webPwOverviewPill")) {
+      $("webPwOverviewPill").hidden = !webPwOn;
+    }
+    if ($("webPwBadge")) {
+      $("webPwBadge").textContent = webPwOn ? "已启用" : "未启用";
+      $("webPwBadge").className = webPwOn ? "pill pill-ok" : "pill pill-neutral";
+    }
+    if ($("inputWebPassword")) {
+      $("inputWebPassword").placeholder = webPwOn
+        ? "已开启密码保护；输入新密码可修改"
+        : "输入新访问密码（至少 4 位）";
+    }
+    if ($("btnSaveWebPassword")) {
+      $("btnSaveWebPassword").textContent = webPwOn ? "更新密码" : "保存并启用";
+    }
+    if ($("webPwActiveActions")) {
+      $("webPwActiveActions").hidden = !webPwOn;
+    }
 
     // Remote desktop overview + tab
     const rmOn = !!rm.enabled;
@@ -781,6 +800,53 @@
       },
       msg
     );
+  };
+
+  // Web access password configuration (local SQLite salted hash only)
+  $("btnSaveWebPassword").onclick = async () => {
+    const pw = $("inputWebPassword").value || "";
+    if (pw.length < 4) {
+      $("webPwFeedback").textContent = "请输入至少 4 位访问密码";
+      $("inputWebPassword").focus();
+      return;
+    }
+    try {
+      await invoke("set_web_password", { password: pw });
+      if (data) data.web_password_enabled = true;
+      $("inputWebPassword").value = "";
+      $("webPwFeedback").textContent = "网页访问密码已生效，旧登录会话已自动失效";
+      render();
+      toast("已开启网页密码保护");
+    } catch (e) {
+      $("webPwFeedback").textContent = String(e);
+    }
+  };
+  $("inputWebPassword").onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      $("btnSaveWebPassword").click();
+    }
+  };
+  $("btnRevokeWebSessions").onclick = async () => {
+    try {
+      await invoke("revoke_web_sessions");
+      $("webPwFeedback").textContent = "已踢出所有已登录浏览器，下次访问需重新输入密码";
+      toast("已踢出所有已登录设备");
+    } catch (e) {
+      $("webPwFeedback").textContent = String(e);
+    }
+  };
+  $("btnClearWebPassword").onclick = async () => {
+    try {
+      await invoke("clear_web_password");
+      if (data) data.web_password_enabled = false;
+      $("inputWebPassword").value = "";
+      $("webPwFeedback").textContent = "已关闭网页访问密码保护";
+      render();
+      toast("已关闭网页密码保护");
+    } catch (e) {
+      $("webPwFeedback").textContent = String(e);
+    }
   };
 
   // AI form

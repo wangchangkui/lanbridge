@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>访问验证 · LanBridge</title>
+  <link rel="icon" href="/static/lanbridge.ico">
+  <style>
+    :root {
+      --bg-canvas: #F4F6F9;
+      --bg-surface: #FFFFFF;
+      --bg-well: #EDF1F7;
+      --ink-primary: #0F172A;
+      --ink-secondary: #475569;
+      --ink-tertiary: #64748B;
+      --border-subtle: #E2E8F0;
+      --border-strong: #CBD5E1;
+      --color-primary: #2563EB;
+      --color-primary-hover: #1D4ED8;
+      --color-destructive: #DC2626;
+      --color-destructive-soft: #FEF2F2;
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100dvh;
+      background-color: var(--bg-canvas);
+      background-image:
+        radial-gradient(circle at 50% 0%, rgba(37, 99, 235, 0.07), transparent 52%);
+      color: var(--ink-primary);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 16px;
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+
+    .auth-card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 16px;
+      padding: 32px 28px 28px;
+      box-shadow:
+        0 1px 2px rgba(15, 23, 42, 0.04),
+        0 12px 32px -8px rgba(15, 23, 42, 0.08);
+    }
+
+    .auth-brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 22px;
+    }
+
+    .brand-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: var(--ink-primary);
+      color: #FFFFFF;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .brand-text-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .brand-name {
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--ink-primary);
+      line-height: 1.2;
+    }
+
+    .brand-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-tertiary);
+    }
+
+    .auth-title {
+      margin: 0 0 6px;
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      color: var(--ink-primary);
+    }
+
+    .auth-desc {
+      margin: 0 0 22px;
+      font-size: 13.5px;
+      line-height: 1.55;
+      color: var(--ink-secondary);
+    }
+
+    .field-label {
+      display: block;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink-primary);
+      margin-bottom: 7px;
+    }
+
+    .pw-input-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .pw-input {
+      width: 100%;
+      height: 44px;
+      padding: 0 44px 0 13px;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface);
+      color: var(--ink-primary);
+      font-family: inherit;
+      font-size: 16px;
+      transition: border-color 150ms ease, box-shadow 150ms ease;
+    }
+
+    .pw-input:focus {
+      outline: none;
+      border-color: var(--color-primary);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+    }
+
+    .pw-toggle {
+      position: absolute;
+      right: 6px;
+      width: 34px;
+      height: 34px;
+      border: none;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--ink-tertiary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background-color 150ms ease, color 150ms ease;
+    }
+
+    .pw-toggle:hover {
+      background: var(--bg-well);
+      color: var(--ink-primary);
+    }
+
+    .remember-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin: 14px 0 20px;
+    }
+
+    .remember-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--ink-secondary);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .remember-label input {
+      width: 15px;
+      height: 15px;
+      margin: 0;
+      accent-color: var(--color-primary);
+      cursor: pointer;
+    }
+
+    .error-box {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 10px 12px;
+      margin-bottom: 16px;
+      border-radius: 9px;
+      background: var(--color-destructive-soft);
+      border: 1px solid rgba(220, 38, 38, 0.22);
+      color: var(--color-destructive);
+      font-size: 13px;
+      font-weight: 500;
+      line-height: 1.45;
+    }
+
+    .error-box svg {
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+
+    .submit-btn {
+      width: 100%;
+      height: 44px;
+      border: none;
+      border-radius: 10px;
+      background: var(--color-primary);
+      color: #FFFFFF;
+      font-family: inherit;
+      font-size: 14.5px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      cursor: pointer;
+      transition: background-color 150ms ease, opacity 150ms ease;
+    }
+
+    .submit-btn:hover:not(:disabled) {
+      background: var(--color-primary-hover);
+    }
+
+    .submit-btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    .auth-footer {
+      margin-top: 20px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--ink-tertiary);
+    }
+
+    @keyframes shake {
+      0%, 100% { transform: translateX(0); }
+      20%, 60% { transform: translateX(-5px); }
+      40%, 80% { transform: translateX(5px); }
+    }
+
+    .shake {
+      animation: shake 260ms ease-in-out;
+    }
+  </style>
+</head>
+<body>
+  <main class="auth-card" id="authCard">
+    <div class="auth-brand">
+      <span class="brand-icon" aria-hidden="true">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+          <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+        </svg>
+      </span>
+      <div class="brand-text-wrap">
+        <span class="brand-name">LanBridge</span>
+        <span class="brand-badge">安全访问门禁已开启</span>
+      </div>
+    </div>
+
+    <h1 class="auth-title">请输入访问密码</h1>
+    <p class="auth-desc">验证通过后即可访问剪贴板同步、文件传输与远程桌面控制台。</p>
+
+    <div id="errorBox" class="error-box" hidden role="alert">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="10"/>
+        <line x1="12" y1="8" x2="12" y2="12"/>
+        <line x1="12" y1="16" x2="12.01" y2="16"/>
+      </svg>
+      <span id="errorText"></span>
+    </div>
+
+    <form id="loginForm" novalidate>
+      <label for="passwordInput" class="field-label">访问密码</label>
+      <div class="pw-input-wrap">
+        <input
+          id="passwordInput"
+          name="password"
+          type="password"
+          class="pw-input"
+          placeholder="输入访问密码"
+          autocomplete="current-password"
+          autofocus
+          required
+        >
+        <button id="togglePwBtn" type="button" class="pw-toggle" aria-label="显示或隐藏密码" title="显示 / 隐藏密码">
+          <svg id="eyeOpenIcon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
+            <circle cx="12" cy="12" r="3"/>
+          </svg>
+          <svg id="eyeOffIcon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+            <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/>
+            <line x1="1" y1="1" x2="23" y2="23"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="remember-row">
+        <label class="remember-label">
+          <input id="rememberInput" type="checkbox" checked>
+          <span>在此设备保持登录（7 天）</span>
+        </label>
+      </div>
+
+      <button id="submitBtn" type="submit" class="submit-btn">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+          <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+        </svg>
+        <span id="submitBtnText">验证并进入</span>
+      </button>
+    </form>
+
+    <div class="auth-footer">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+      </svg>
+      <span>HttpOnly 签名会话保护 · 未授权禁止访问接口与页面</span>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+      const form = document.getElementById("loginForm");
+      const card = document.getElementById("authCard");
+      const pwInput = document.getElementById("passwordInput");
+      const rememberInput = document.getElementById("rememberInput");
+      const toggleBtn = document.getElementById("togglePwBtn");
+      const eyeOpen = document.getElementById("eyeOpenIcon");
+      const eyeOff = document.getElementById("eyeOffIcon");
+      const errorBox = document.getElementById("errorBox");
+      const errorText = document.getElementById("errorText");
+      const submitBtn = document.getElementById("submitBtn");
+      const submitBtnText = document.getElementById("submitBtnText");
+
+      function showError(msg) {
+        errorText.textContent = msg;
+        errorBox.hidden = false;
+        card.classList.remove("shake");
+        void card.offsetWidth;
+        card.classList.add("shake");
+      }
+
+      toggleBtn.addEventListener("click", function () {
+        const showing = pwInput.type === "text";
+        pwInput.type = showing ? "password" : "text";
+        eyeOpen.hidden = !showing;
+        eyeOff.hidden = showing;
+        pwInput.focus();
+      });
+
+      pwInput.addEventListener("input", function () {
+        if (!errorBox.hidden) {
+          errorBox.hidden = true;
+        }
+      });
+
+      form.addEventListener("submit", async function (e) {
+        e.preventDefault();
+        const password = pwInput.value;
+        if (!password) {
+          showError("请输入访问密码");
+          pwInput.focus();
+          return;
+        }
+        submitBtn.disabled = true;
+        submitBtnText.textContent = "正在验证...";
+        errorBox.hidden = true;
+
+        try {
+          const res = await fetch("/api/auth/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            credentials: "same-origin",
+            body: JSON.stringify({
+              password: password,
+              remember: Boolean(rememberInput.checked),
+            }),
+          });
+          const data = await res.json().catch(function () { return {}; });
+          if (!res.ok || !data.ok) {
+            showError(data.error || "访问密码错误，请重试");
+            submitBtn.disabled = false;
+            submitBtnText.textContent = "验证并进入";
+            pwInput.focus();
+            pwInput.select();
+            return;
+          }
+          submitBtnText.textContent = "验证成功，正在进入...";
+          const target = "/" + (window.location.search || "") + (window.location.hash || "");
+          window.location.replace(target);
+        } catch (err) {
+          showError("网络连接异常，请检查服务是否在线");
+          submitBtn.disabled = false;
+          submitBtnText.textContent = "验证并进入";
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

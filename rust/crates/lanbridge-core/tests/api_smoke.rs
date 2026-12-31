@@ -20,13 +20,30 @@ async fn body_json(resp: axum::response::Response) -> Value {
     serde_json::from_slice(&b).unwrap()
 }
 
+fn attach_session_cookie(router: axum::Router, token: String) -> axum::Router {
+    let cookie_val =
+        axum::http::HeaderValue::from_str(&format!("lanbridge_auth={token}")).unwrap();
+    router.layer(axum::middleware::from_fn(
+        move |mut req: Request<Body>, next: axum::middleware::Next| {
+            let cookie_val = cookie_val.clone();
+            async move {
+                if !req.headers().contains_key(header::COOKIE) {
+                    req.headers_mut().insert(header::COOKIE, cookie_val);
+                }
+                next.run(req).await
+            }
+        },
+    ))
+}
+
 fn setup_app() -> (tempfile::TempDir, axum::Router) {
     let dir = tempfile::tempdir().unwrap();
     let save = dir.path().join("downloads");
     std::fs::create_dir_all(&save).unwrap();
     let state = create_state(dir.path().to_path_buf(), 8787, false, None).unwrap();
     state.db.set_save_dir(save.to_str().unwrap()).unwrap();
-    (dir, build_router(state))
+    let (tok, _, _) = state.web_auth.issue_session_token(true);
+    (dir, attach_session_cookie(build_router(state), tok))
 }
 
 #[test]
@@ -357,7 +374,9 @@ async fn phase2_remote_auth_tls_and_phase4_ai_cron() {
     // 2. Remote PIN auth + rate limit + HMAC token validation
     let state = create_state(dir.path().to_path_buf(), 8787, false, None).unwrap();
     state.db.set_remote_pin("2468");
-    let app2 = build_router(state);
+    let ai_svc = state.ai.clone();
+    let (web_tok, _, _) = state.web_auth.issue_session_token(true);
+    let app2 = attach_session_cookie(build_router(state), web_tok);
 
     let bad = app2
         .clone()
@@ -406,39 +425,36 @@ async fn phase2_remote_auth_tls_and_phase4_ai_cron() {
     assert_eq!(st["pin_required"], true);
     assert!(st["monitors"].is_array());
 
-    // 3. AI config key masking & roundtrip
-    let cfg_post = body_json(
-        app2.clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/api/ai/config")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({
-                            "active_profile_id": "p1",
-                            "profiles": [{
-                                "id": "p1",
-                                "name": "Test OpenAI",
-                                "protocol": "openai_chat",
-                                "base_url": "http://127.0.0.1:8090/v1",
-                                "model": "qwen-vl",
-                                "api_key": "sk-secret12345678"
-                            }]
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(cfg_post["ok"], true);
-    assert_eq!(cfg_post["config"]["profiles"][0]["has_key"], true);
-    let masked = cfg_post["config"]["profiles"][0]["api_key_masked"]
-        .as_str()
+    // 3. AI config key masking & roundtrip (desktop IPC service layer; HTTP endpoint is locked 403)
+    let http_ai_cfg = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/ai/config")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"active_profile_id": "p1"}).to_string()))
+                .unwrap(),
+        )
+        .await
         .unwrap();
+    assert_eq!(http_ai_cfg.status(), StatusCode::FORBIDDEN);
+
+    let cfg = ai_svc
+        .update_config(&json!({
+            "active_profile_id": "p1",
+            "profiles": [{
+                "id": "p1",
+                "name": "Test OpenAI",
+                "protocol": "openai_chat",
+                "base_url": "http://127.0.0.1:8090/v1",
+                "model": "qwen-vl",
+                "api_key": "sk-secret12345678"
+            }]
+        }))
+        .unwrap();
+    assert_eq!(cfg["profiles"][0]["has_key"], true);
+    let masked = cfg["profiles"][0]["api_key_masked"].as_str().unwrap();
     assert!(masked.contains("••••"));
     assert!(!masked.contains("secret1234"));
 
@@ -454,4 +470,428 @@ async fn phase2_remote_auth_tls_and_phase4_ai_cron() {
 
     // Suppress unused variable warning for `app`
     let _ = app;
+}
+
+#[tokio::test]
+async fn web_password_gate_blocks_unauthed_and_allows_cookie_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = create_state(dir.path().to_path_buf(), 8787, false, None).unwrap();
+    let raw_app = build_router(state.clone());
+
+    // 0. Fresh install has no hardcoded password (open-source safe default)
+    assert!(!state.web_auth.is_enabled());
+    let st_fresh = body_json(
+        raw_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_fresh["enabled"], false);
+    assert_eq!(st_fresh["authenticated"], true);
+
+    // Enable password in local SQLite (simulating Desktop Settings configuration)
+    state.web_auth.set_custom_password("TestGate#2026");
+    assert!(state.web_auth.is_enabled());
+
+    // Reopening state from the same SQLite data_dir preserves the randomly-salted verifier
+    let reloaded = create_state(dir.path().to_path_buf(), 8787, false, None).unwrap();
+    assert!(reloaded.web_auth.is_enabled());
+    assert!(reloaded.web_auth.verify_password("TestGate#2026"));
+
+    // 1. Unauthenticated GET / serves login page instead of workbench
+    let root_resp = raw_app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(root_resp.status(), StatusCode::OK);
+    let login_html = String::from_utf8(body_bytes(root_resp).await).unwrap();
+    assert!(login_html.contains("请输入访问密码"));
+    assert!(!login_html.contains("clipboardPane"));
+
+    // 2. Favicon is public, but JS assets and all APIs are blocked with 401
+    let ico_resp = raw_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/static/lanbridge.ico")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ico_resp.status(), StatusCode::OK);
+
+    for protected_uri in [
+        "/static/js/app.js",
+        "/api/info",
+        "/api/clipboard",
+        "/api/files",
+        "/api/remote/status",
+        "/api/ai/config",
+        "/api/events",
+    ] {
+        let r = raw_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(protected_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::UNAUTHORIZED,
+            "expected 401 for {protected_uri}"
+        );
+    }
+
+    let st_unauthed = body_json(
+        raw_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_unauthed["enabled"], true);
+    assert_eq!(st_unauthed["authenticated"], false);
+
+    // 3. Verify login flow using the configured password
+
+    let bad_login = raw_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "password": "wrong-password" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_login.status(), StatusCode::UNAUTHORIZED);
+
+    let ok_login = raw_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "password": "TestGate#2026", "remember": true }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_login.status(), StatusCode::OK);
+    let set_cookie = ok_login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(set_cookie.contains("lanbridge_auth="));
+    assert!(set_cookie.contains("HttpOnly"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+    // 4. Subsequent requests with Cookie succeed
+    let authed_root = raw_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::COOKIE, &cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authed_root.status(), StatusCode::OK);
+    let index_html = String::from_utf8(body_bytes(authed_root).await).unwrap();
+    assert!(index_html.contains("clipboardPane"));
+    assert!(index_html.contains("lockSessionBtn"));
+
+    let authed_info = raw_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/info")
+                .header(header::COOKIE, &cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authed_info.status(), StatusCode::OK);
+
+    // 5. Logout clears session cookie AND revokes token server-side against replay
+    let logout_resp = raw_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/logout")
+                .header(header::COOKIE, &cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logout_resp.status(), StatusCode::OK);
+    let clear_hdr = logout_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(clear_hdr.contains("Max-Age=0"));
+
+    // Replaying the old captured cookie after logout must return 401
+    let replay_resp = raw_app
+        .oneshot(
+            Request::builder()
+                .uri("/api/info")
+                .header(header::COOKIE, &cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn security_hardening_csrf_pin_lockdown_headers_and_proxy_v1() {
+    use lanbridge_core::{accept_with_loopback_proxy_v1, parse_proxy_v1_line};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = create_state(dir.path().to_path_buf(), 8787, false, None).unwrap();
+    state.db.set_remote_pin("8642");
+    let pin_token = state.remote.issue_token("8642");
+    let (web_tok, _, _) = state.web_auth.issue_session_token(true);
+    let app = attach_session_cookie(build_router(state), web_tok);
+
+    // 1. Security headers present on responses
+    let info_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/info")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(info_resp.status(), StatusCode::OK);
+    assert_eq!(
+        info_resp.headers().get("x-frame-options").unwrap(),
+        "DENY"
+    );
+    assert_eq!(
+        info_resp.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        info_resp
+            .headers()
+            .get("content-security-policy")
+            .unwrap(),
+        "frame-ancestors 'none'"
+    );
+
+    // 2. CSRF / Cross-Origin & Same-Site Cross-Port rejection
+    let cross_port_post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/clipboard")
+                .header(header::HOST, "bridge.example.com:8787")
+                .header(header::ORIGIN, "http://bridge.example.com:8781")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "content": "csrf" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_port_post.status(), StatusCode::FORBIDDEN);
+
+    let sec_fetch_cross = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/clipboard")
+                .header("sec-fetch-site", "same-site")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "content": "csrf2" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sec_fetch_cross.status(), StatusCode::FORBIDDEN);
+
+    let ws_cross_origin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/remote/ws?token={pin_token}"))
+                .header(header::HOST, "bridge.example.com:8787")
+                .header(header::ORIGIN, "http://evil.example")
+                .header(header::UPGRADE, "websocket")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_cross_origin.status(), StatusCode::FORBIDDEN);
+
+    let same_origin_post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/clipboard")
+                .header(header::HOST, "bridge.example.com:8787")
+                .header(header::ORIGIN, "http://bridge.example.com:8787")
+                .header("sec-fetch-site", "same-origin")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "content": "legit" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same_origin_post.status(), StatusCode::CREATED);
+
+    // 3. save_dir modification and desktop-only AI config endpoints locked over HTTP
+    let save_dir_attempt = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "save_dir": "C:\\temp" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_dir_attempt.status(), StatusCode::FORBIDDEN);
+
+    for locked_ep in [
+        (Method::GET, "/api/ai/config"),
+        (Method::POST, "/api/ai/config"),
+        (Method::GET, "/api/ai/guides"),
+        (Method::POST, "/api/ai/guides/open"),
+        (Method::POST, "/api/ai/models"),
+        (Method::POST, "/api/ai/test"),
+    ] {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(locked_ep.0.clone())
+                    .uri(locked_ep.1)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for {:?}",
+            locked_ep
+        );
+    }
+
+    // 4. Loopback no longer bypasses 4-digit Remote Desktop PIN for /api/ai/* execution
+    let ai_no_pin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/ai/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ai_no_pin.status(), StatusCode::FORBIDDEN);
+
+    let ai_with_pin = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/ai/status")
+                .header(header::AUTHORIZATION, format!("Bearer {pin_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ai_with_pin.status(), StatusCode::OK);
+
+    // 5. HAProxy PROXY Protocol v1 real IP extraction on loopback
+    let parsed_addr =
+        parse_proxy_v1_line("PROXY TCP4 203.0.113.88 198.51.100.1 52400 8787").unwrap();
+    assert_eq!(parsed_addr.to_string(), "203.0.113.88:52400");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bind_addr = listener.local_addr().unwrap();
+
+    // Case A: tunnel client sends PROXY v1 header + HTTP payload
+    let client_a = tokio::spawn(async move {
+        let mut c = tokio::net::TcpStream::connect(bind_addr).await.unwrap();
+        c.write_all(b"PROXY TCP4 198.51.100.7 198.51.100.1 60123 8787\r\nGET / HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        c
+    });
+    let (srv_stream_a, raw_peer_a) = listener.accept().await.unwrap();
+    let _c_hold_a = client_a.await.unwrap();
+    let (mut clean_stream_a, real_peer_a) =
+        accept_with_loopback_proxy_v1(srv_stream_a, raw_peer_a)
+            .await
+            .unwrap();
+    assert_eq!(real_peer_a.to_string(), "198.51.100.7:60123");
+    let mut rem_a = [0u8; 16];
+    clean_stream_a.read_exact(&mut rem_a).await.unwrap();
+    assert_eq!(&rem_a, b"GET / HTTP/1.1\r\n");
+
+    // Case B: direct localhost browser sends plain HTTP without PROXY header
+    let client_b = tokio::spawn(async move {
+        let mut c = tokio::net::TcpStream::connect(bind_addr).await.unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        c
+    });
+    let (srv_stream_b, raw_peer_b) = listener.accept().await.unwrap();
+    let _c_hold_b = client_b.await.unwrap();
+    let (mut clean_stream_b, real_peer_b) =
+        accept_with_loopback_proxy_v1(srv_stream_b, raw_peer_b)
+            .await
+            .unwrap();
+    assert!(real_peer_b.ip().is_loopback());
+    let mut rem_b = [0u8; 16];
+    clean_stream_b.read_exact(&mut rem_b).await.unwrap();
+    assert_eq!(&rem_b, b"GET / HTTP/1.1\r\n");
 }

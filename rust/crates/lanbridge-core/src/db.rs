@@ -442,11 +442,19 @@ impl Database {
     }
 
     pub fn get_or_create_remote_secret(&self) -> Vec<u8> {
+        self.get_or_create_secret_by_key("remote_hmac_secret")
+    }
+
+    pub fn get_or_create_web_auth_secret(&self) -> Vec<u8> {
+        self.get_or_create_secret_by_key("web_auth_hmac_secret")
+    }
+
+    fn get_or_create_secret_by_key(&self, key: &str) -> Vec<u8> {
         let conn = self.conn.lock().unwrap();
         let existing = conn
             .query_row(
-                "SELECT value FROM settings WHERE key = 'remote_hmac_secret'",
-                [],
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
                 |r| r.get::<_, String>(0),
             )
             .optional()
@@ -463,8 +471,8 @@ impl Database {
         rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut raw);
         let hex_val = hex::encode(raw);
         let _ = conn.execute(
-            "INSERT OR REPLACE INTO settings(key, value) VALUES ('remote_hmac_secret', ?1)",
-            params![hex_val],
+            "INSERT OR REPLACE INTO settings(key, value) VALUES (?1, ?2)",
+            params![key, hex_val],
         );
         raw.to_vec()
     }

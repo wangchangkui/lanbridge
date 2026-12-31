@@ -153,6 +153,21 @@ fn is_masked_or_keep(submitted: Option<&str>, prev: &str) -> bool {
     s.contains("••••") || s == mask_secret(prev)
 }
 
+fn same_url_authority(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() || b.is_empty() {
+        return a.is_empty() && b.is_empty();
+    }
+    let (Ok(ua), Ok(ub)) = (reqwest::Url::parse(a), reqwest::Url::parse(b)) else {
+        return false;
+    };
+    ua.scheme().eq_ignore_ascii_case(ub.scheme())
+        && ua.host_str().map(|s| s.to_ascii_lowercase())
+            == ub.host_str().map(|s| s.to_ascii_lowercase())
+        && ua.port_or_known_default() == ub.port_or_known_default()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiProfile {
     pub id: String,
@@ -872,6 +887,7 @@ impl AiAgentService {
     pub async fn list_provider_models(&self, payload: &Value) -> Result<Vec<String>, String> {
         let orig = self.profile_for_request(payload.get("id").and_then(|v| v.as_str()));
         let prev_key = orig.as_ref().map(|p| p.api_key.as_str()).unwrap_or("");
+        let prev_base = orig.as_ref().map(|p| p.base_url.as_str()).unwrap_or("");
         let prev_codex = orig.as_ref().map(|p| p.codex_account.as_str()).unwrap_or("");
         let proto = normalize_protocol(
             payload
@@ -899,6 +915,9 @@ impl AiAgentService {
             .trim_end_matches('/');
         let submitted_key = payload.get("api_key").and_then(|v| v.as_str());
         let api_key = if is_masked_or_keep(submitted_key, prev_key) {
+            if !same_url_authority(base_url, prev_base) {
+                return Err("更换服务商地址后，请重新输入对应的 API Key".to_string());
+            }
             prev_key.to_string()
         } else {
             submitted_key.unwrap_or("").trim().to_string()
@@ -981,6 +1000,9 @@ impl AiAgentService {
             .trim_end_matches('/');
         let submitted_key = payload.get("api_key").and_then(|v| v.as_str());
         let api_key = if is_masked_or_keep(submitted_key, prev_key) {
+            if !same_url_authority(base_url, prev_base) {
+                return Err("更换服务商地址后，请重新输入对应的 API Key".to_string());
+            }
             prev_key.to_string()
         } else {
             submitted_key.unwrap_or("").trim().to_string()

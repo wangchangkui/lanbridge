@@ -233,9 +233,31 @@
     }
   }
 
+  function isPublicTunnelHost(hostname) {
+    const h = String(hostname || "").toLowerCase();
+    if (!h || h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h.endsWith(".local")) {
+      return false;
+    }
+    if (/^10\./.test(h) || /^192\.168\./.test(h)) return false;
+    const m172 = h.match(/^172\.(\d{1,3})\./);
+    if (m172) {
+      const second = Number(m172[1]);
+      if (second >= 16 && second <= 31) return false;
+    }
+    if (/^100\./.test(h) || /\.ts\.net$/i.test(h)) return false;
+    return true;
+  }
+
+  function isWanHost() {
+    return (
+      /^100\./.test(window.location.hostname) ||
+      /\.ts\.net$/i.test(window.location.hostname) ||
+      isPublicTunnelHost(window.location.hostname)
+    );
+  }
+
   function getDesiredMaxFps() {
-    const isWan = /^100\./.test(window.location.hostname) || /\.ts\.net$/i.test(window.location.hostname);
-    if (isWan && rState.quality === "smooth") {
+    if (isWanHost() && rState.quality === "smooth") {
       return 60;
     }
     return Math.max(30, Math.min(240, Number(rState.clientDisplayHz) || 60));
@@ -579,8 +601,7 @@
   }
 
   function applyDefaultWanQuality() {
-    const isWan = /^100\./.test(window.location.hostname) || /\.ts\.net$/i.test(window.location.hostname);
-    if (isWan && rState.quality === "hd" && !rState.userPickedQuality) {
+    if (isWanHost() && rState.quality === "hd" && !rState.userPickedQuality) {
       rState.quality = "smooth";
       syncQualityButtons();
     }
@@ -1120,11 +1141,12 @@
       if (rState.webrtcConnectTimer) {
         clearTimeout(rState.webrtcConnectTimer);
       }
+      const webrtcHandshakeTimeoutMs = isPublicTunnelHost(window.location.hostname) ? 2500 : 8000;
       rState.webrtcConnectTimer = setTimeout(() => {
         if (rState.pc === pc && !rState.connected && !fellBack) {
           fallbackToWs("WebRTC UDP 握手超时，已自动切换兼容模式");
         }
-      }, 8000);
+      }, webrtcHandshakeTimeoutMs);
 
       await pc.setRemoteDescription({ type: "answer", sdp: ans.sdp });
     } catch (_) {
