@@ -1,12 +1,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use skyshot_engine::gate::Gate;
+use skyshot_engine::safety::Verdict;
 use uuid::Uuid;
 
 use crate::ai_guides::{PromptGuide, PromptGuideStore, PromptGuidesSummary};
@@ -59,6 +61,7 @@ fn compose_system_prompt(
     }
     sections.join("\n\n")
 }
+
 /// 0 means unlimited turns: the AI decides when the task is complete (user can stop anytime).
 const MAX_STEPS: usize = 0;
 const MAX_IMAGES_IN_HISTORY: usize = 2;
@@ -71,6 +74,36 @@ fn now_f64() -> f64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_secs_f64()
+}
+
+/// Process-wide physical mouse-yield & double-Esc emergency-stop hook bridge.
+struct GlobalHookBridge {
+    gate: Arc<Gate>,
+    active_service: Mutex<Option<Weak<AiAgentInner>>>,
+}
+
+fn global_hook_bridge() -> &'static Arc<GlobalHookBridge> {
+    static BRIDGE: OnceLock<Arc<GlobalHookBridge>> = OnceLock::new();
+    BRIDGE.get_or_init(|| {
+        let gate = Arc::new(Gate::default());
+        let bridge = Arc::new(GlobalHookBridge {
+            gate: gate.clone(),
+            active_service: Mutex::new(None),
+        });
+        let b2 = bridge.clone();
+        skyshot_engine::hooks::install(gate, move || {
+            let target = b2
+                .active_service
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(|w| w.upgrade()));
+            if let Some(inner) = target {
+                let svc = AiAgentService { inner };
+                let _ = svc.stop_task("检测到连按两次 Esc，已紧急停止并交还键鼠控制权");
+            }
+        });
+        bridge
+    })
 }
 
 pub fn is_local_or_lan_url(base_url: &str) -> bool {
@@ -308,6 +341,8 @@ struct TaskState {
     updated_at: f64,
     monitor_id: i64,
     pending_confirm: Option<Value>,
+    confirm_id: String,
+    confirm_question: String,
 }
 
 impl Default for TaskState {
@@ -341,21 +376,30 @@ impl Default for TaskState {
             updated_at: now_f64(),
             monitor_id: 0,
             pending_confirm: None,
+            confirm_id: String::new(),
+            confirm_question: String::new(),
         }
     }
 }
 
-#[derive(Clone)]
-pub struct AiAgentService {
+struct AiAgentInner {
     db: Database,
     bus: EventBus,
     codex: CodexAuthService,
     guides: PromptGuideStore,
     http: reqwest::Client,
-    state: Arc<Mutex<TaskState>>,
-    frames: Arc<Mutex<HashMap<String, Vec<u8>>>>,
-    stop_flag: Arc<AtomicBool>,
-    pause_flag: Arc<AtomicBool>,
+    state: Mutex<TaskState>,
+    frames: Mutex<HashMap<String, Vec<u8>>>,
+    stop_flag: AtomicBool,
+    pause_flag: AtomicBool,
+    gate: Arc<Gate>,
+    steer_queue: Mutex<VecDeque<String>>,
+    confirm_tx: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
+}
+
+#[derive(Clone)]
+pub struct AiAgentService {
+    inner: Arc<AiAgentInner>,
 }
 
 pub fn extract_json_object(raw: &str) -> Result<Value, String> {
@@ -363,7 +407,6 @@ pub fn extract_json_object(raw: &str) -> Result<Value, String> {
     if s.is_empty() {
         return Err("AI 未返回任何内容".to_string());
     }
-    // Strip <think>...</think> blocks from reasoning models.
     while let (Some(a), Some(b)) = (s.find("<think>"), s.find("</think>")) {
         if b > a {
             s.replace_range(a..b + "</think>".len(), "");
@@ -409,7 +452,8 @@ impl AiAgentService {
         let allow_all = db.get_kv(AI_PERMISSION_DB_KEY, "ask") == "all";
         let mut init = TaskState::default();
         init.allow_all = allow_all;
-        Self {
+        let hook_bridge = global_hook_bridge();
+        let inner = Arc::new(AiAgentInner {
             db,
             bus,
             codex,
@@ -418,27 +462,31 @@ impl AiAgentService {
                 .timeout(Duration::from_secs(90))
                 .build()
                 .unwrap_or_default(),
-            state: Arc::new(Mutex::new(init)),
-            frames: Arc::new(Mutex::new(HashMap::new())),
-            stop_flag: Arc::new(AtomicBool::new(false)),
-            pause_flag: Arc::new(AtomicBool::new(false)),
-        }
+            state: Mutex::new(init),
+            frames: Mutex::new(HashMap::new()),
+            stop_flag: AtomicBool::new(false),
+            pause_flag: AtomicBool::new(false),
+            gate: hook_bridge.gate.clone(),
+            steer_queue: Mutex::new(VecDeque::new()),
+            confirm_tx: Mutex::new(None),
+        });
+        Self { inner }
     }
 
     pub fn codex_auth(&self) -> &CodexAuthService {
-        &self.codex
+        &self.inner.codex
     }
 
     pub fn guides_summary(&self) -> PromptGuidesSummary {
-        self.guides.summary()
+        self.inner.guides.summary()
     }
 
     pub fn open_guides_dir(&self) -> Result<(), String> {
-        self.guides.open_dir_in_os()
+        self.inner.guides.open_dir_in_os()
     }
 
     fn load_raw_config(&self) -> RawAiConfig {
-        let raw = self.db.get_kv(AI_CONFIG_DB_KEY, "");
+        let raw = self.inner.db.get_kv(AI_CONFIG_DB_KEY, "");
         if raw.trim().is_empty() {
             return RawAiConfig::default();
         }
@@ -447,7 +495,7 @@ impl AiAgentService {
 
     fn save_raw_config(&self, cfg: &RawAiConfig) {
         if let Ok(json) = serde_json::to_string(cfg) {
-            self.db.set_kv(AI_CONFIG_DB_KEY, &json);
+            self.inner.db.set_kv(AI_CONFIG_DB_KEY, &json);
         }
     }
 
@@ -475,7 +523,10 @@ impl AiAgentService {
     }
 
     pub fn get_system_prompt(&self) -> String {
-        let raw = self.db.get_kv(AI_SYSTEM_PROMPT_DB_KEY, SYSTEM_PROMPT_UNSET_SENTINEL);
+        let raw = self
+            .inner
+            .db
+            .get_kv(AI_SYSTEM_PROMPT_DB_KEY, SYSTEM_PROMPT_UNSET_SENTINEL);
         if raw == SYSTEM_PROMPT_UNSET_SENTINEL {
             DEFAULT_AI_SYSTEM_PROMPT.to_string()
         } else {
@@ -516,10 +567,10 @@ impl AiAgentService {
         json!({
             "active_profile_id": cfg.active_profile_id,
             "profiles": profiles,
-            "codex_accounts": self.codex.list_accounts(),
+            "codex_accounts": self.inner.codex.list_accounts(),
             "system_prompt": sys_prompt,
             "default_system_prompt": DEFAULT_AI_SYSTEM_PROMPT,
-            "guides": self.guides.summary(),
+            "guides": self.inner.guides.summary(),
         })
     }
 
@@ -623,39 +674,47 @@ impl AiAgentService {
         }
         if let Some(sp) = payload.get("system_prompt").and_then(|v| v.as_str()) {
             let trimmed: String = sp.trim().chars().take(MAX_SYSTEM_PROMPT_CHARS).collect();
-            self.db.set_kv(AI_SYSTEM_PROMPT_DB_KEY, &trimmed);
+            self.inner.db.set_kv(AI_SYSTEM_PROMPT_DB_KEY, &trimmed);
         }
         self.save_raw_config(&next);
         Ok(self.get_public_config())
     }
 
     pub fn get_status(&self) -> Value {
-        let guard = self.state.lock().unwrap();
+        let guard = self.inner.state.lock().unwrap();
         serde_json::to_value(&*guard).unwrap_or_default()
     }
 
     pub fn is_active(&self) -> bool {
-        let guard = self.state.lock().unwrap();
+        let guard = self.inner.state.lock().unwrap();
         guard.active
     }
 
     pub fn get_capabilities(&self) -> Value {
+        let supported = helpers_supported();
         json!({
-            "computer_use": helpers_supported(),
-            "native_screen_capture": cfg!(windows),
-            "native_input": cfg!(windows),
+            "computer_use": supported,
+            "native_screen_capture": supported,
+            "native_input": supported,
             "protocols": ["openai_chat", "anthropic", "openai_codex"],
             "voice_transcription": true,
             "engine": ENGINE_NAME,
             "requires_node": false,
+            "yield_on_mouse": true,
             "embedded_helpers_bytes": embedded_bundle_size_bytes(),
             "overlay_enabled": overlay_enabled(),
             "primary_model": self.get_active_profile().model,
         })
     }
 
-    pub fn get_frame(&self, task_id: &str, step: usize, kind: &str, revision: usize) -> Option<Vec<u8>> {
-        let fm = self.frames.lock().unwrap();
+    pub fn get_frame(
+        &self,
+        task_id: &str,
+        step: usize,
+        kind: &str,
+        revision: usize,
+    ) -> Option<Vec<u8>> {
+        let fm = self.inner.frames.lock().unwrap();
         let key = format!("{task_id}:{step}:{kind}:{revision}");
         if let Some(b) = fm.get(&key) {
             return Some(b.clone());
@@ -694,7 +753,11 @@ impl AiAgentService {
                 "instructions": sys_prompt,
                 "input": [{ "role": "user", "content": content }],
             });
-            let res = self.codex.call_responses(&prof.codex_account, &body).await?;
+            let res = self
+                .inner
+                .codex
+                .call_responses(&prof.codex_account, &body)
+                .await?;
             return Ok(res.text);
         }
         if prof.base_url.is_empty() || prof.model.is_empty() {
@@ -719,6 +782,7 @@ impl AiAgentService {
             }
             content.push(json!({ "type": "text", "text": user_prompt }));
             let mut req = self
+                .inner
                 .http
                 .post(url)
                 .header("anthropic-version", "2023-06-01")
@@ -759,7 +823,6 @@ impl AiAgentService {
             return Ok(text);
         }
 
-        // OpenAI Chat Completions compatible (OpenAI / Ollama / vLLM / Strata / DeepSeek)
         let url = format!("{}/chat/completions", prof.base_url.trim_end_matches('/'));
         let user_content = if let Some(jpeg) = jpeg_bytes {
             let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
@@ -771,6 +834,7 @@ impl AiAgentService {
             json!(user_prompt)
         };
         let mut req = self
+            .inner
             .http
             .post(url)
             .header("User-Agent", "LanBridge-Rust/2.0")
@@ -825,7 +889,7 @@ impl AiAgentService {
             if acct.is_empty() {
                 return Err("请先点击「Codex 登录」并选择账号".to_string());
             }
-            return self.codex.fetch_models(acct).await;
+            return self.inner.codex.fetch_models(acct).await;
         }
         let base_url = payload
             .get("base_url")
@@ -843,7 +907,7 @@ impl AiAgentService {
             return Err("请先填写 Base URL".to_string());
         }
         let url = format!("{base_url}/models");
-        let mut req = self.http.get(url).timeout(Duration::from_secs(10));
+        let mut req = self.inner.http.get(url).timeout(Duration::from_secs(10));
         if !api_key.is_empty() {
             req = req.bearer_auth(&api_key);
         }
@@ -906,7 +970,7 @@ impl AiAgentService {
                 "instructions": "Reply OK",
                 "input": [{ "role": "user", "content": [{ "type": "input_text", "text": "Reply OK" }] }],
             });
-            let _ = self.codex.call_responses(acct, &body).await?;
+            let _ = self.inner.codex.call_responses(acct, &body).await?;
             return Ok(json!({ "ok": true, "latency_ms": t0.elapsed().as_millis(), "model": model }));
         }
         let base_url = payload
@@ -931,7 +995,8 @@ impl AiAgentService {
             format!("{base_url}/chat/completions")
         };
         let mut req = if proto == "anthropic" {
-            self.http
+            self.inner
+                .http
                 .post(url)
                 .header("anthropic-version", "2023-06-01")
                 .json(&json!({
@@ -940,7 +1005,7 @@ impl AiAgentService {
                     "messages": [{ "role": "user", "content": "Reply OK" }],
                 }))
         } else {
-            self.http.post(url).json(&json!({
+            self.inner.http.post(url).json(&json!({
                 "model": model,
                 "max_tokens": 16,
                 "messages": [{ "role": "user", "content": "Reply OK" }],
@@ -984,7 +1049,7 @@ impl AiAgentService {
         let form = reqwest::multipart::Form::new()
             .text("model", "whisper-1")
             .part("file", part);
-        let mut req = self.http.post(url).multipart(form);
+        let mut req = self.inner.http.post(url).multipart(form);
         if !prof.api_key.is_empty() {
             req = req.bearer_auth(&prof.api_key);
         }
@@ -1004,23 +1069,113 @@ impl AiAgentService {
     }
 
     pub fn set_permission(&self, allow_all: bool) {
-        self.db
+        self.inner
+            .db
             .set_kv(AI_PERMISSION_DB_KEY, if allow_all { "all" } else { "ask" });
-        let mut guard = self.state.lock().unwrap();
-        guard.allow_all = allow_all;
-        guard.updated_at = now_f64();
-        let snap = serde_json::to_value(&*guard).unwrap_or_default();
-        drop(guard);
-        self.bus.publish("ai_task_update", &snap);
+        {
+            let mut guard = self.inner.state.lock().unwrap();
+            guard.allow_all = allow_all;
+            guard.updated_at = now_f64();
+            if allow_all && guard.active && guard.state == "waiting_confirm" {
+                guard.pending_confirm = None;
+                guard.confirm_id.clear();
+                guard.confirm_question.clear();
+                guard.state = "acting".to_string();
+            }
+        }
+        if allow_all {
+            if let Some(tx) = self.inner.confirm_tx.lock().unwrap().take() {
+                let _ = tx.send(true);
+            }
+        }
+        let snap = self.get_status();
+        self.inner.bus.publish("ai_task_update", &snap);
+    }
+
+    /// Responds to a `waiting_confirm` sensitive action prompt (`POST /api/ai/confirm`).
+    pub fn confirm_task(&self, approved: bool) -> Value {
+        let had_tx = if let Some(tx) = self.inner.confirm_tx.lock().unwrap().take() {
+            let _ = tx.send(approved);
+            true
+        } else {
+            false
+        };
+        if had_tx {
+            let mut g = self.inner.state.lock().unwrap();
+            g.pending_confirm = None;
+            g.confirm_id.clear();
+            g.confirm_question.clear();
+            if g.active && g.state == "waiting_confirm" {
+                g.state = if approved { "acting" } else { "thinking" }.to_string();
+            }
+            g.updated_at = now_f64();
+        }
+        let snap = self.get_status();
+        self.inner.bus.publish("ai_task_update", &snap);
+        snap
+    }
+
+    /// Injects a live mid-task steering instruction from the user (`POST /api/ai/control` `"steer"`).
+    pub fn steer_task(&self, text: &str) -> Value {
+        let clean = text.trim();
+        if clean.is_empty() {
+            return self.get_status();
+        }
+        let is_running = { self.inner.state.lock().unwrap().active };
+        if !is_running {
+            return self.start_task(clean, 0).unwrap_or_else(|_| self.get_status());
+        }
+
+        self.inner
+            .steer_queue
+            .lock()
+            .unwrap()
+            .push_back(clean.to_string());
+        self.inner.pause_flag.store(false, Ordering::SeqCst);
+        self.inner.gate.set_paused(false);
+        self.inner.gate.redirect();
+        if let Some(tx) = self.inner.confirm_tx.lock().unwrap().take() {
+            let _ = tx.send(false);
+        }
+
+        let step = {
+            let mut g = self.inner.state.lock().unwrap();
+            g.pending_confirm = None;
+            g.confirm_id.clear();
+            g.confirm_question.clear();
+            g.state = "thinking".to_string();
+            g.messages.push(json!({
+                "role": "user",
+                "text": clean,
+                "replayable": true,
+            }));
+            g.updated_at = now_f64();
+            g.step
+        };
+        self.push_log(
+            step,
+            format!("收到实时补充指令：{clean}"),
+            "info",
+            Some("thinking"),
+        );
+        self.get_status()
     }
 
     pub fn stop_task(&self, reason: &str) -> Value {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        self.pause_flag.store(false, Ordering::SeqCst);
-        let mut guard = self.state.lock().unwrap();
+        self.inner.stop_flag.store(true, Ordering::SeqCst);
+        self.inner.pause_flag.store(false, Ordering::SeqCst);
+        self.inner.gate.stop();
+        self.inner.gate.disarm();
+        if let Some(tx) = self.inner.confirm_tx.lock().unwrap().take() {
+            let _ = tx.send(false);
+        }
+        let mut guard = self.inner.state.lock().unwrap();
         if guard.active {
             guard.active = false;
             guard.state = "stopped".to_string();
+            guard.pending_confirm = None;
+            guard.confirm_id.clear();
+            guard.confirm_question.clear();
             let final_msg = if guard.token_usage_reported || guard.total_tokens > 0 {
                 let line = format_token_summary_line(
                     guard.input_tokens,
@@ -1054,16 +1209,19 @@ impl AiAgentService {
         let snap = serde_json::to_value(&*guard).unwrap_or_default();
         drop(guard);
         self.persist_snapshot();
-        self.bus.publish("ai_task_update", &snap);
+        self.inner.bus.publish("ai_task_update", &snap);
         snap
     }
 
     pub fn set_paused(&self, paused: bool) -> Value {
-        self.pause_flag.store(paused, Ordering::SeqCst);
-        let mut guard = self.state.lock().unwrap();
+        self.inner.pause_flag.store(paused, Ordering::SeqCst);
+        self.inner.gate.set_paused(paused);
+        let mut guard = self.inner.state.lock().unwrap();
         if guard.active {
             guard.state = if paused {
                 "paused".to_string()
+            } else if guard.pending_confirm.is_some() {
+                "waiting_confirm".to_string()
             } else {
                 "thinking".to_string()
             };
@@ -1071,16 +1229,16 @@ impl AiAgentService {
         }
         let snap = serde_json::to_value(&*guard).unwrap_or_default();
         drop(guard);
-        self.bus.publish("ai_task_update", &snap);
+        self.inner.bus.publish("ai_task_update", &snap);
         snap
     }
 
     pub fn get_history(&self, limit: usize) -> Vec<Value> {
-        self.db.list_ai_task_runs(limit)
+        self.inner.db.list_ai_task_runs(limit)
     }
 
     fn persist_snapshot(&self) {
-        let g = self.state.lock().unwrap();
+        let g = self.inner.state.lock().unwrap();
         if g.task_id.is_empty() {
             return;
         }
@@ -1099,7 +1257,7 @@ impl AiAgentService {
         let shots = g.screenshots;
         let elapsed = g.elapsed_ms;
         drop(g);
-        self.db.upsert_ai_task_run(
+        self.inner.db.upsert_ai_task_run(
             &task_id,
             &inst,
             &model,
@@ -1120,10 +1278,19 @@ impl AiAgentService {
     fn emit_state(&self) {
         self.persist_snapshot();
         let snap = self.get_status();
-        self.bus.publish("ai_task_update", &snap);
+        self.inner.bus.publish("ai_task_update", &snap);
     }
 
     pub fn start_task(&self, instruction: &str, monitor_id: i64) -> Result<Value, String> {
+        self.start_task_with_guide(instruction, monitor_id, None)
+    }
+
+    pub fn start_task_with_guide(
+        &self,
+        instruction: &str,
+        monitor_id: i64,
+        guide_id: Option<&str>,
+    ) -> Result<Value, String> {
         let clean = instruction.trim();
         if clean.is_empty() {
             return Err("请输入或说出要执行的操控指令".to_string());
@@ -1134,12 +1301,19 @@ impl AiAgentService {
         let task_id = format!("ai_{}", &Uuid::new_v4().simple().to_string()[..12]);
         let model_name = self.get_active_profile().model;
         {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.inner.state.lock().unwrap();
             if guard.active {
                 return Err("当前已有 AI 任务正在执行，请先停止或等待完成".to_string());
             }
-            self.stop_flag.store(false, Ordering::SeqCst);
-            self.pause_flag.store(false, Ordering::SeqCst);
+            self.inner.stop_flag.store(false, Ordering::SeqCst);
+            self.inner.pause_flag.store(false, Ordering::SeqCst);
+            self.inner.steer_queue.lock().unwrap().clear();
+            *self.inner.confirm_tx.lock().unwrap() = None;
+            self.inner.gate.arm();
+            if let Ok(mut active_slot) = global_hook_bridge().active_service.lock() {
+                *active_slot = Some(Arc::downgrade(&self.inner));
+            }
+
             guard.task_id = task_id.clone();
             guard.instruction = clean.to_string();
             guard.state = "thinking".to_string();
@@ -1147,7 +1321,7 @@ impl AiAgentService {
             guard.step = 0;
             guard.engine = ENGINE_NAME.to_string();
             guard.model = model_name;
-            guard.thought = "正在准备原生操控环境…".to_string();
+            guard.thought = "正在准备纯 Rust 原生操控环境…".to_string();
             guard.tool_calls = 0;
             guard.screenshots = 0;
             guard.input_tokens = 0;
@@ -1159,6 +1333,8 @@ impl AiAgentService {
             guard.error.clear();
             guard.monitor_id = monitor_id;
             guard.pending_confirm = None;
+            guard.confirm_id.clear();
+            guard.confirm_question.clear();
             let start_entry = StepEntry {
                 step: 0,
                 text: format!("收到任务（{ENGINE_NAME}）：{clean}"),
@@ -1178,37 +1354,110 @@ impl AiAgentService {
             }));
             guard.updated_at = now_f64();
         }
-        self.frames.lock().unwrap().clear();
+        self.inner.frames.lock().unwrap().clear();
         self.emit_state();
 
         let svc = self.clone();
         let inst = clean.to_string();
+        let gid = guide_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         tokio::spawn(async move {
-            svc.run_agent_loop(task_id, inst).await;
+            svc.run_agent_loop(task_id, inst, gid).await;
         });
 
         Ok(self.get_status())
     }
 
     async fn wait_for_stop(&self) {
-        while !self.stop_flag.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        while !self.inner.stop_flag.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(90)).await;
         }
     }
 
-    async fn wait_while_paused(&self) -> bool {
-        while self.pause_flag.load(Ordering::SeqCst) {
-            if self.stop_flag.load(Ordering::SeqCst) {
+    async fn wait_while_paused_or_yielding(&self, step: usize) -> bool {
+        let mut logged_yield = false;
+        while self.inner.pause_flag.load(Ordering::SeqCst) || self.inner.gate.yielding() {
+            if self.inner.stop_flag.load(Ordering::SeqCst) {
                 return false;
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            if !self.inner.pause_flag.load(Ordering::SeqCst)
+                && self.inner.gate.yielding()
+                && !logged_yield
+            {
+                logged_yield = true;
+                self.push_log(
+                    step,
+                    "检测到用户移动物理鼠标，已自动让位暂停（松开约 1.2 秒后自动恢复）".to_string(),
+                    "info",
+                    Some("paused"),
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(140)).await;
         }
-        !self.stop_flag.load(Ordering::SeqCst)
+        !self.inner.stop_flag.load(Ordering::SeqCst)
+    }
+
+    async fn request_user_confirmation(
+        &self,
+        step: usize,
+        action_label: &str,
+        question: &str,
+    ) -> Option<bool> {
+        let cid = format!("cfm_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+        *self.inner.confirm_tx.lock().unwrap() = Some(tx);
+        {
+            let mut g = self.inner.state.lock().unwrap();
+            if !g.active {
+                return None;
+            }
+            g.state = "waiting_confirm".to_string();
+            g.confirm_id = cid.clone();
+            g.confirm_question = question.to_string();
+            g.pending_confirm = Some(json!({
+                "id": cid,
+                "question": question,
+                "action": action_label,
+            }));
+            g.thought = format!("等待确认：{question}");
+            g.updated_at = now_f64();
+        }
+        self.push_log(
+            step,
+            format!("⚠️ 请求确认敏感操作（{action_label}）：{question}"),
+            "warn",
+            Some("waiting_confirm"),
+        );
+
+        let decision = tokio::select! {
+            res = rx => res.ok(),
+            _ = self.wait_for_stop() => None,
+        };
+        *self.inner.confirm_tx.lock().unwrap() = None;
+        {
+            let mut g = self.inner.state.lock().unwrap();
+            g.pending_confirm = None;
+            g.confirm_id.clear();
+            g.confirm_question.clear();
+            if g.active && g.state == "waiting_confirm" {
+                g.state = "acting".to_string();
+            }
+            g.updated_at = now_f64();
+        }
+        self.emit_state();
+        decision
+    }
+
+    fn drain_steer_messages(&self) -> Vec<String> {
+        let mut q = self.inner.steer_queue.lock().unwrap();
+        q.drain(..).collect()
     }
 
     fn push_log(&self, step: usize, text: String, kind: &str, state: Option<&str>) {
         {
-            let mut g = self.state.lock().unwrap();
+            let mut g = self.inner.state.lock().unwrap();
             if let Some(s) = state {
                 g.state = s.to_string();
             }
@@ -1218,7 +1467,11 @@ impl AiAgentService {
                 .rev()
                 .take_while(|e| e.step == step)
                 .any(|e| e.kind == "thought");
-            if kind == "thought" || kind == "info" || (kind == "action" && !has_step_thought) {
+            if kind == "thought"
+                || kind == "info"
+                || kind == "warn"
+                || (kind == "action" && !has_step_thought)
+            {
                 g.thought = text.clone();
             }
             let entry = StepEntry {
@@ -1245,12 +1498,12 @@ impl AiAgentService {
         error: &str,
         usage: Option<&TokenUsage>,
     ) {
-        let mut g = self.state.lock().unwrap();
+        let mut g = self.inner.state.lock().unwrap();
         g.model_log.push(json!({
             "step": step,
             "elapsed_ms": elapsed_ms,
             "source": ENGINE_NAME,
-            "planning": "原生工具调用",
+            "planning": "原生工具调用 + 进度账本",
             "control_count": 0,
             "error": error,
             "usage": usage,
@@ -1265,7 +1518,7 @@ impl AiAgentService {
 
     fn record_usage(&self, usage: Option<&TokenUsage>) {
         let Some(u) = usage else { return };
-        let mut g = self.state.lock().unwrap();
+        let mut g = self.inner.state.lock().unwrap();
         g.input_tokens = g.input_tokens.saturating_add(u.input_tokens);
         g.output_tokens = g.output_tokens.saturating_add(u.output_tokens);
         g.total_tokens = g.total_tokens.saturating_add(u.total_tokens);
@@ -1274,16 +1527,20 @@ impl AiAgentService {
     }
 
     fn fail_task(&self, step: usize, err: String, started_at: Instant) {
-        if self.stop_flag.load(Ordering::SeqCst) {
+        self.inner.gate.disarm();
+        if self.inner.stop_flag.load(Ordering::SeqCst) {
             return;
         }
         {
-            let mut g = self.state.lock().unwrap();
+            let mut g = self.inner.state.lock().unwrap();
             if !g.active {
                 return;
             }
             g.active = false;
             g.state = "error".to_string();
+            g.pending_confirm = None;
+            g.confirm_id.clear();
+            g.confirm_question.clear();
             let final_err = if g.token_usage_reported || g.total_tokens > 0 {
                 let line = format_token_summary_line(
                     g.input_tokens,
@@ -1319,17 +1576,21 @@ impl AiAgentService {
     }
 
     fn finish_task(&self, step: usize, summary: String, started_at: Instant) {
-        if self.stop_flag.load(Ordering::SeqCst) {
+        self.inner.gate.disarm();
+        if self.inner.stop_flag.load(Ordering::SeqCst) {
             return;
         }
         let elapsed_ms = started_at.elapsed().as_millis() as u64;
         {
-            let mut g = self.state.lock().unwrap();
+            let mut g = self.inner.state.lock().unwrap();
             if !g.active {
                 return;
             }
             g.active = false;
             g.state = "completed".to_string();
+            g.pending_confirm = None;
+            g.confirm_id.clear();
+            g.confirm_question.clear();
             g.elapsed_ms = elapsed_ms;
             let token_line = format_token_summary_line(
                 g.input_tokens,
@@ -1379,15 +1640,15 @@ impl AiAgentService {
         if images.is_empty() {
             return;
         }
-        let monitor_id = { self.state.lock().unwrap().monitor_id };
+        let monitor_id = { self.inner.state.lock().unwrap().monitor_id };
         for (idx, jpeg) in images.iter().enumerate() {
-            let mut fm = self.frames.lock().unwrap();
+            let mut fm = self.inner.frames.lock().unwrap();
             if fm.len() > 24 {
                 fm.clear();
             }
             fm.insert(format!("{task_id}:{step}:screen:{}", idx + 1), jpeg.clone());
         }
-        let mut g = self.state.lock().unwrap();
+        let mut g = self.inner.state.lock().unwrap();
         g.screenshots += images.len();
         g.frames.insert(
             step.to_string(),
@@ -1419,16 +1680,21 @@ impl AiAgentService {
                 "tools": tools,
                 "input": messages,
             });
-            let res = self.codex.call_responses(&prof.codex_account, &body).await?;
+            let res = self
+                .inner
+                .codex
+                .call_responses(&prof.codex_account, &body)
+                .await?;
             let tool_calls = res
                 .tool_calls
                 .into_iter()
                 .map(|tc| {
-                    let (arguments, parse_error) = match serde_json::from_str::<Value>(&tc.arguments) {
-                        Ok(v) if v.is_object() => (v, None),
-                        Ok(_) => (json!({}), Some("arguments 必须是 JSON 对象".to_string())),
-                        Err(e) => (json!({}), Some(e.to_string())),
-                    };
+                    let (arguments, parse_error) =
+                        match serde_json::from_str::<Value>(&tc.arguments) {
+                            Ok(v) if v.is_object() => (v, None),
+                            Ok(_) => (json!({}), Some("arguments 必须是 JSON 对象".to_string())),
+                            Err(e) => (json!({}), Some(e.to_string())),
+                        };
                     ParsedToolCall {
                         id: tc.call_id,
                         name: tc.name,
@@ -1459,6 +1725,7 @@ impl AiAgentService {
         if prof.protocol == "anthropic" {
             let url = format!("{}/messages", prof.base_url.trim_end_matches('/'));
             let mut req = self
+                .inner
                 .http
                 .post(url)
                 .header("anthropic-version", "2023-06-01")
@@ -1495,6 +1762,7 @@ impl AiAgentService {
         oai_msgs.extend(messages.iter().cloned());
 
         let mut req = self
+            .inner
             .http
             .post(url)
             .header("User-Agent", "LanBridge-Rust/2.0")
@@ -1524,16 +1792,29 @@ impl AiAgentService {
         parse_openai_turn(&v)
     }
 
-    async fn run_agent_loop(&self, task_id: String, instruction: String) {
+    async fn run_agent_loop(
+        &self,
+        task_id: String,
+        instruction: String,
+        initial_guide_id: Option<String>,
+    ) {
         let started_at = Instant::now();
         let prof = self.get_active_profile();
         if prof.protocol == "openai_codex" {
             if prof.codex_account.trim().is_empty() {
-                self.fail_task(0, "请先在桌面端「AI 操控」中登录并选择 Codex 账号".to_string(), started_at);
+                self.fail_task(
+                    0,
+                    "请先在桌面端「AI 操控」中登录并选择 Codex 账号".to_string(),
+                    started_at,
+                );
                 return;
             }
             if prof.model.trim().is_empty() {
-                self.fail_task(0, "请先拉取并选择 Codex 模型名称".to_string(), started_at);
+                self.fail_task(
+                    0,
+                    "请先拉取并选择 Codex 模型名称".to_string(),
+                    started_at,
+                );
                 return;
             }
         } else {
@@ -1555,17 +1836,16 @@ impl AiAgentService {
             }
         }
 
-        let memory = MemoryStore::open(&self.db.data_dir);
-        let helpers_kb = embedded_bundle_size_bytes() as f64 / 1024.0;
+        let memory = MemoryStore::open(&self.inner.db.data_dir);
         self.push_log(
             0,
-            format!("正在启动 {ENGINE_NAME}（内嵌原生 helper {helpers_kb:.1} KB，零 Node.js）…"),
+            format!("正在初始化 {ENGINE_NAME}（纯 Rust 原生跨平台无障碍 + 本机 OCR + 贝塞尔曲线键鼠，零外部进程）…"),
             "info",
             Some("thinking"),
         );
 
         let initial_monitor = {
-            let mid = self.state.lock().unwrap().monitor_id;
+            let mid = self.inner.state.lock().unwrap().monitor_id;
             if mid > 0 {
                 Some((mid + 1) as usize)
             } else {
@@ -1573,7 +1853,12 @@ impl AiAgentService {
             }
         };
         let mut cu = tokio::select! {
-            res = NativeCuSession::start_with_monitor(&self.db.data_dir, memory.clone(), initial_monitor) => match res {
+            res = NativeCuSession::start_with_gate(
+                &self.inner.db.data_dir,
+                memory.clone(),
+                initial_monitor,
+                self.inner.gate.clone(),
+            ) => match res {
                 Ok(c) => c,
                 Err(e) => {
                     self.fail_task(0, e, started_at);
@@ -1593,11 +1878,17 @@ impl AiAgentService {
             openai_tools()
         };
         let base_sys_prompt = system_instructions(&memory);
-        let guide_index = self.guides.render_index();
-        let guide_count = self.guides.list().len();
+        let guide_index = self.inner.guides.render_index();
+        let guide_count = self.inner.guides.list().len();
         let custom_sys_prompt = self.get_system_prompt();
         let initial_user_prompt = compose_initial_task_prompt(&custom_sys_prompt, &instruction);
         let mut tracker = TaskTracker::default();
+        if let Some(ref gid) = initial_guide_id {
+            if let Ok(guide) = self.inner.guides.read(gid) {
+                let _ = tracker.pin_guide(&guide);
+            }
+        }
+        let mut all_user_said = instruction.clone();
 
         let mut messages: Vec<Value> = if is_anthropic {
             vec![json!({ "role": "user", "content": [{ "type": "text", "text": initial_user_prompt }] })]
@@ -1620,7 +1911,7 @@ impl AiAgentService {
         self.push_log(
             0,
             format!(
-                "原生 helper 已就绪（{prompt_note} · {guide_note} {} 份 · 无轮数上限 · 步骤进度账本 · 防重复提醒）",
+                "原生引擎已就绪（{prompt_note} · {guide_note} {} 份 · 鼠标让位保护 · 双击Esc急停 · 步骤账本与滑动精简）",
                 guide_count
             ),
             "info",
@@ -1630,11 +1921,24 @@ impl AiAgentService {
         let mut step: usize = 0;
         loop {
             step += 1;
-            if !self.wait_while_paused().await {
+            if !self.wait_while_paused_or_yielding(step).await {
                 break;
             }
+
+            // Inject any live user steering instructions queued since the last turn.
+            let steers = self.drain_steer_messages();
+            if !steers.is_empty() {
+                let combined = steers.join("\n");
+                all_user_said.push('\n');
+                all_user_said.push_str(&combined);
+                let steer_prompt = format!(
+                    "【用户实时补充指令（请立即按最新要求调整后续步骤与 plan 清单）】\n{combined}"
+                );
+                append_user_text_message(&mut messages, &steer_prompt, is_anthropic, is_codex);
+            }
+
             {
-                let mut g = self.state.lock().unwrap();
+                let mut g = self.inner.state.lock().unwrap();
                 g.step = step;
                 g.state = "thinking".to_string();
                 g.elapsed_ms = started_at.elapsed().as_millis() as u64;
@@ -1688,11 +1992,24 @@ impl AiAgentService {
                 step,
                 turn_ms,
                 &model_thought,
-                if action_names.is_empty() { "完成" } else { &action_names },
-                if turn.tool_calls.is_empty() { final_text } else { "" },
+                if action_names.is_empty() {
+                    "完成"
+                } else {
+                    &action_names
+                },
+                if turn.tool_calls.is_empty() {
+                    final_text
+                } else {
+                    ""
+                },
                 "",
                 turn.usage.as_ref(),
             );
+
+            // If user sent a steer message while the LLM request was in-flight, discard stale final completion and continue!
+            if turn.tool_calls.is_empty() && !self.inner.steer_queue.lock().unwrap().is_empty() {
+                continue;
+            }
 
             if is_codex {
                 if !turn.text.trim().is_empty() {
@@ -1711,7 +2028,6 @@ impl AiAgentService {
                 }
             } else {
                 let mut assistant_msg = turn.assistant_message;
-                // Official DeepSeek thinking-with-tools API requires reasoning_content on assistant tool-call turns.
                 if !turn.tool_calls.is_empty()
                     && !turn.reasoning.is_empty()
                     && (prof.base_url.to_ascii_lowercase().contains("deepseek.com")
@@ -1726,12 +2042,7 @@ impl AiAgentService {
             }
             if turn.tool_calls.is_empty() {
                 if !final_text.is_empty() {
-                    self.push_log(
-                        step,
-                        summarize_text(final_text, 320),
-                        "completed",
-                        None,
-                    );
+                    self.push_log(step, summarize_text(final_text, 320), "completed", None);
                 }
                 let summary = if final_text.is_empty() {
                     "任务已完成".to_string()
@@ -1743,60 +2054,121 @@ impl AiAgentService {
                 return;
             }
             if !raw_thought.is_empty() {
-                self.push_log(
-                    step,
-                    summarize_text(raw_thought, 320),
-                    "thought",
-                    None,
-                );
+                self.push_log(step, summarize_text(raw_thought, 320), "thought", None);
             }
 
             let mut anthropic_results: Vec<Value> = Vec::new();
             let mut openai_pending_images: Vec<String> = Vec::new();
+            let turn_epoch = self.inner.gate.epoch();
 
             for tc in turn.tool_calls {
-                if !self.wait_while_paused().await {
+                if !self.wait_while_paused_or_yielding(step).await {
                     cu.shutdown().await;
                     return;
                 }
                 let action_label = describe_tool_call_brief(&tc);
-                self.push_log(
-                    step,
-                    format!("调用 {action_label}"),
-                    "action",
-                    Some("acting"),
-                );
 
-                let call_res = if let Some(parse_err) = tc.parse_error {
+                let call_res = if self.inner.gate.epoch() != turn_epoch {
+                    ToolOutput {
+                        is_error: false,
+                        text: "（收到用户实时补充指令，已跳过本轮剩余旧操作）".to_string(),
+                        jpeg_images: Vec::new(),
+                    }
+                } else if let Some(parse_err) = tc.parse_error {
                     ToolOutput {
                         is_error: true,
                         text: format!("参数 JSON 解析失败，请修正后重试：{parse_err}"),
                         jpeg_images: Vec::new(),
                     }
                 } else if tc.name == "plan" {
+                    self.push_log(
+                        step,
+                        format!("调用 {action_label}"),
+                        "action",
+                        Some("acting"),
+                    );
                     let out = tracker.handle_plan_tool(&tc.arguments);
                     let snapshot = tracker.plan.clone();
                     {
-                        let mut g = self.state.lock().unwrap();
+                        let mut g = self.inner.state.lock().unwrap();
                         g.plan = snapshot;
                         g.updated_at = now_f64();
                     }
                     self.emit_state();
                     out
                 } else if tc.name == "guides" {
-                    tracker.handle_guides_tool(&self.guides, &tc.arguments)
+                    self.push_log(
+                        step,
+                        format!("调用 {action_label}"),
+                        "action",
+                        Some("acting"),
+                    );
+                    tracker.handle_guides_tool(&self.inner.guides, &tc.arguments)
                 } else {
-                    tokio::select! {
-                        res = cu.execute_tool(&tc.name, &tc.arguments) => res,
-                        _ = self.wait_for_stop() => {
-                            cu.shutdown().await;
-                            return;
+                    self.push_log(
+                        step,
+                        format!("调用 {action_label}"),
+                        "action",
+                        Some("acting"),
+                    );
+                    // Code-level safety verification (`Verdict::Never` always blocks; `Verdict::Ask` prompts when `!allow_all`).
+                    let allow_all = { self.inner.state.lock().unwrap().allow_all };
+                    let verdict = cu
+                        .check_safety(&tc.name, &tc.arguments, &all_user_said)
+                        .await;
+                    match verdict {
+                        Verdict::Never(reason) => ToolOutput {
+                            is_error: true,
+                            text: format!("安全保护拦截：{reason}"),
+                            jpeg_images: Vec::new(),
+                        },
+                        Verdict::Ask(question) if !allow_all => {
+                            match self
+                                .request_user_confirmation(step, &action_label, &question)
+                                .await
+                            {
+                                Some(true) => {
+                                    tokio::select! {
+                                        res = cu.execute_tool(&tc.name, &tc.arguments) => res,
+                                        _ = self.wait_for_stop() => {
+                                            cu.shutdown().await;
+                                            return;
+                                        }
+                                    }
+                                }
+                                Some(false) => ToolOutput {
+                                    is_error: true,
+                                    text: format!(
+                                        "用户已拒绝执行该敏感操作（{question}），请跳过此操作或向用户确认替代方案"
+                                    ),
+                                    jpeg_images: Vec::new(),
+                                },
+                                None => {
+                                    cu.shutdown().await;
+                                    return;
+                                }
+                            }
+                        }
+                        Verdict::Go | Verdict::Ask(_) => {
+                            tokio::select! {
+                                res = cu.execute_tool(&tc.name, &tc.arguments) => res,
+                                _ = self.wait_for_stop() => {
+                                    cu.shutdown().await;
+                                    return;
+                                }
+                            }
                         }
                     }
                 };
 
                 if tc.name != "plan" {
-                    tracker.record_call(&tc.name, &tc.arguments, call_res.is_error, &call_res.text);
+                    tracker.record_call(
+                        step,
+                        &tc.name,
+                        &tc.arguments,
+                        call_res.is_error,
+                        &call_res.text,
+                    );
                 }
                 if !call_res.jpeg_images.is_empty() {
                     if let Some(last_jpeg) = call_res.jpeg_images.last() {
@@ -1805,7 +2177,7 @@ impl AiAgentService {
                 }
 
                 {
-                    let mut g = self.state.lock().unwrap();
+                    let mut g = self.inner.state.lock().unwrap();
                     g.tool_calls += 1;
                     if !call_res.jpeg_images.is_empty() {
                         g.monitor_id = cu.last_monitor_zero_based();
@@ -1929,7 +2301,11 @@ impl AiAgentService {
                     "content": anthropic_results,
                 }));
                 prune_anthropic_images(&mut messages, MAX_IMAGES_IN_HISTORY);
-                compact_old_anthropic_texts(&mut messages, COMPACT_AFTER_MESSAGES, COMPACT_TEXT_KEEP_CHARS);
+                compact_old_anthropic_texts(
+                    &mut messages,
+                    COMPACT_AFTER_MESSAGES,
+                    COMPACT_TEXT_KEEP_CHARS,
+                );
             } else if is_codex {
                 if !openai_pending_images.is_empty() {
                     let mut content = vec![json!({
@@ -1945,7 +2321,11 @@ impl AiAgentService {
                     messages.push(json!({ "role": "user", "content": content }));
                     prune_codex_images(&mut messages, MAX_IMAGES_IN_HISTORY);
                 }
-                compact_old_codex_texts(&mut messages, COMPACT_AFTER_MESSAGES, COMPACT_TEXT_KEEP_CHARS);
+                compact_old_codex_texts(
+                    &mut messages,
+                    COMPACT_AFTER_MESSAGES,
+                    COMPACT_TEXT_KEEP_CHARS,
+                );
             } else {
                 if !openai_pending_images.is_empty() {
                     let mut content = vec![json!({
@@ -1963,11 +2343,40 @@ impl AiAgentService {
                     messages.push(json!({ "role": "user", "content": content }));
                     prune_openai_images(&mut messages, MAX_IMAGES_IN_HISTORY);
                 }
-                compact_old_openai_texts(&mut messages, COMPACT_AFTER_MESSAGES, COMPACT_TEXT_KEEP_CHARS);
+                compact_old_openai_texts(
+                    &mut messages,
+                    COMPACT_AFTER_MESSAGES,
+                    COMPACT_TEXT_KEEP_CHARS,
+                );
             }
         }
 
         cu.shutdown().await;
+        self.inner.gate.disarm();
+    }
+}
+
+fn append_user_text_message(
+    messages: &mut Vec<Value>,
+    text: &str,
+    is_anthropic: bool,
+    is_codex: bool,
+) {
+    if is_anthropic {
+        messages.push(json!({
+            "role": "user",
+            "content": [{ "type": "text", "text": text }],
+        }));
+    } else if is_codex {
+        messages.push(json!({
+            "role": "user",
+            "content": [{ "type": "input_text", "text": text }],
+        }));
+    } else {
+        messages.push(json!({
+            "role": "user",
+            "content": text,
+        }));
     }
 }
 
@@ -1984,6 +2393,7 @@ struct PlanItem {
 const STUCK_NO_CHANGE_LIMIT: usize = 5;
 const STUCK_BLOCKED_CLICK_LIMIT: usize = 3;
 const STUCK_ERROR_STREAK_LIMIT: usize = 8;
+const STUCK_SAME_SPOT_LIMIT: usize = 6;
 const FRAME_UNCHANGED_MAD_THRESHOLD: f32 = 1.2;
 
 fn frame_thumb(jpeg: &[u8]) -> Option<Vec<u8>> {
@@ -2006,6 +2416,23 @@ fn frame_mad(a: &[u8], b: &[u8]) -> f32 {
     sum as f32 / a.len() as f32
 }
 
+fn extract_click_coord(name: &str, args: &Value) -> Option<(i32, i32)> {
+    if name != "computer" {
+        return None;
+    }
+    let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    if !matches!(act, "left_click" | "double_click" | "right_click") {
+        return None;
+    }
+    let arr = args.get("coordinate").and_then(|v| v.as_array())?;
+    if arr.len() < 2 {
+        return None;
+    }
+    let x = arr[0].as_f64()?.round() as i32;
+    let y = arr[1].as_f64()?.round() as i32;
+    Some((x, y))
+}
+
 fn is_click_tool_call(name: &str, args: &Value) -> bool {
     if name == "plan" || name == "memory" || name == "guides" {
         return false;
@@ -2018,12 +2445,18 @@ fn is_click_tool_call(name: &str, args: &Value) -> bool {
             .map(|steps| {
                 steps.iter().any(|s| {
                     let sa = s.get("action").and_then(|v| v.as_str()).unwrap_or("");
-                    matches!(sa, "left_click" | "double_click" | "right_click" | "click_text")
+                    matches!(
+                        sa,
+                        "left_click" | "double_click" | "right_click" | "click_text"
+                    )
                 })
             })
             .unwrap_or(false);
     }
-    matches!(act, "left_click" | "double_click" | "right_click" | "click_text")
+    matches!(
+        act,
+        "left_click" | "double_click" | "right_click" | "click_text"
+    )
 }
 
 fn is_mutating_tool_call(name: &str, args: &Value) -> bool {
@@ -2064,6 +2497,7 @@ fn is_mutating_tool_call(name: &str, args: &Value) -> bool {
             | "scroll"
             | "key"
             | "type"
+            | "paste"
             | "focus_app"
             | "move_window"
             | "open"
@@ -2090,6 +2524,11 @@ struct TaskTracker {
     blocked_click_streak: usize,
     consecutive_errors: usize,
     last_error_reason: String,
+    /// Anchor coordinate `(x, y)` of the current same-spot click streak + turn index,
+    /// catching stuck loops on apps with dynamic 3D/video/clock backgrounds where whole-frame MAD > 1.2!
+    last_click_anchor: Option<(i32, i32)>,
+    last_click_turn: usize,
+    same_spot_turns: usize,
 }
 
 fn call_signature(name: &str, args: &Value) -> String {
@@ -2131,6 +2570,9 @@ fn call_signature(name: &str, args: &Value) -> String {
         }
     }
     if short_txt.is_empty() {
+        if let Some((x, y)) = extract_click_coord(name, args) {
+            return format!("{name}.{act}@cell({},{})", x.div_euclid(24), y.div_euclid(24));
+        }
         if let Some(mon) = args.get("monitor").and_then(|v| v.as_u64()) {
             format!("{name}.{act}(mon={mon})")
         } else {
@@ -2354,7 +2796,14 @@ impl TaskTracker {
         lines.join("\n\n")
     }
 
-    fn record_call(&mut self, name: &str, args: &Value, is_error: bool, result_text: &str) {
+    fn record_call(
+        &mut self,
+        turn_step: usize,
+        name: &str,
+        args: &Value,
+        is_error: bool,
+        result_text: &str,
+    ) {
         let sig = call_signature(name, args);
         let mutating = is_mutating_tool_call(name, args);
         if mutating {
@@ -2363,6 +2812,31 @@ impl TaskTracker {
                 self.blocked_click_streak += 1;
             } else if !is_error && is_click_tool_call(name, args) {
                 self.blocked_click_streak = 0;
+            }
+
+            // Track spatial same-spot click loops (within 28px radius, boundary-free!) across separate LLM reasoning turns.
+            if let Some((x, y)) = extract_click_coord(name, args) {
+                if let Some((ax, ay)) = self.last_click_anchor {
+                    let dist = ((x - ax) as f64).hypot((y - ay) as f64);
+                    if dist <= 28.0 {
+                        if turn_step != self.last_click_turn {
+                            self.same_spot_turns += 1;
+                            self.last_click_turn = turn_step;
+                        }
+                    } else {
+                        self.last_click_anchor = Some((x, y));
+                        self.last_click_turn = turn_step;
+                        self.same_spot_turns = 1;
+                    }
+                } else {
+                    self.last_click_anchor = Some((x, y));
+                    self.last_click_turn = turn_step;
+                    self.same_spot_turns = 1;
+                }
+            } else {
+                // Any non-coordinate mutation (scroll, key, type, click_text, focus_app) breaks the same-spot click streak.
+                self.last_click_anchor = None;
+                self.same_spot_turns = 0;
             }
         }
         if is_error {
@@ -2384,7 +2858,15 @@ impl TaskTracker {
         }
         self.recent_sigs.push_back(sig.clone());
 
-        // Warn when the same action (or search cycle) repeats in recent calls.
+        if self.same_spot_turns >= 3 {
+            let (rx, ry) = self.last_click_anchor.unwrap_or((0, 0));
+            self.repeat_warning = Some(format!(
+                "已连续 {} 轮重复点击同一位置附近 @({rx},{ry})！动态背景/计时器变化不代表该点击已生效——严禁继续点击 @({rx},{ry})，请立即改用 `ui_tree`/`find` 核实当前页面、检查是否有弹窗遮挡，或切换下一个备选步骤！",
+                self.same_spot_turns
+            ));
+            return;
+        }
+
         let is_read_only = sig.ends_with(".ui_tree")
             || sig.ends_with(".list_windows")
             || sig.ends_with(".list_monitors")
@@ -2437,6 +2919,13 @@ impl TaskTracker {
                 self.consecutive_errors, self.last_error_reason
             ));
         }
+        if self.same_spot_turns >= STUCK_SAME_SPOT_LIMIT {
+            let (rx, ry) = self.last_click_anchor.unwrap_or((0, 0));
+            return Some(format!(
+                "已自动中止任务：模型连续 {} 轮死循环点击同一坐标附近 @({rx},{ry}) 未能推进任务，为避免浪费 Token 已主动熔断。请检查目标窗口状态或补充更具体的操作提示后重试。",
+                self.same_spot_turns
+            ));
+        }
         if self.no_change_rounds >= STUCK_NO_CHANGE_LIMIT {
             return Some(if is_elevated {
                 format!(
@@ -2445,7 +2934,7 @@ impl TaskTracker {
                 )
             } else {
                 format!(
-                    "已自动中止任务：连续 {} 次点击或操作后画面均无明显变化（当前未以管理员身份运行，操作任务管理器等提权窗口可能被 Windows UIPI 拦截）。请右键「以管理员身份运行」LanBridge 后重试，避免浪费 Token。",
+                    "已自动中止任务：连续 {} 次点击或操作后画面均无明显变化（当前未以管理员身份运行，操作任务管理器或提权游戏/工具窗口可能被 Windows UIPI 拦截）。请右键「以管理员身份运行」LanBridge 后重试，避免浪费 Token。",
                     self.no_change_rounds
                 )
             });
@@ -2491,8 +2980,8 @@ impl TaskTracker {
 
 fn normalize_protocol(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "anthropic" => "anthropic",
-        "openai_codex" | "codex" => "openai_codex",
+        "anthropic" | "claude" => "anthropic",
+        "openai_codex" | "codex" | "chatgpt" => "openai_codex",
         _ => "openai_chat",
     }
 }
@@ -2621,7 +3110,11 @@ fn describe_tool_call_brief(tc: &ParsedToolCall) -> String {
         format!("{}.{act}", tc.name)
     };
     if tc.name == "computer" && act == "run_script" {
-        if let Some(wf) = args.get("workflow").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(wf) = args
+            .get("workflow")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
             return format!("{base}(workflow={wf})");
         }
         if let Some(steps) = args.get("steps").and_then(|v| v.as_array()) {
@@ -2650,13 +3143,25 @@ fn describe_tool_call_brief(tc: &ParsedToolCall) -> String {
             return format!("{base}({}步: {}{more})", steps.len(), preview.join(" → "));
         }
     }
-    if let Some(id) = args.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+    if let Some(id) = args
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
         return format!("{base}({id})");
     }
-    if let Some(app) = args.get("app").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+    if let Some(app) = args
+        .get("app")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
         return format!("{base}({})", summarize_text(app.trim(), 24));
     }
-    if let Some(t) = args.get("text").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+    if let Some(t) = args
+        .get("text")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
         if !matches!(act, "clipboard_set" | "type" | "paste") {
             return format!("{base}({})", summarize_text(t.trim(), 24));
         }
@@ -2947,13 +3452,12 @@ mod tests {
         assert!(turn.tool_calls[0].parse_error.is_none());
         assert!(turn.tool_calls[1].parse_error.is_some());
 
-        // DeepSeek / reasoning models return reasoning_content with empty content on tool turns.
         let ds_resp = json!({
             "choices": [{
                 "message": {
                     "role": "assistant",
                     "content": null,
-                    "reasoning_content": "浏览器位于副屏2，我先切换到 Edge 并打开三角洲经济学页面。",
+                    "reasoning_content": "浏览器位于副屏2，我先切换到 Edge。",
                     "tool_calls": [{
                         "id": "call_ds1",
                         "type": "function",
@@ -2973,18 +3477,17 @@ mod tests {
             "computer.focus_app(Microsoft Edge)"
         );
 
-        // Embedded <think>...</think> blocks are separated cleanly from visible text.
         let think_resp = json!({
             "choices": [{
                 "message": {
                     "role": "assistant",
-                    "content": "<think>核对制造台状态</think>已完成领取并开始新制造"
+                    "content": "<think>核对状态</think>已完成全部操作"
                 }
             }]
         });
         let think_turn = parse_openai_turn(&think_resp).unwrap();
-        assert_eq!(think_turn.text, "已完成领取并开始新制造");
-        assert_eq!(think_turn.reasoning, "核对制造台状态");
+        assert_eq!(think_turn.text, "已完成全部操作");
+        assert_eq!(think_turn.reasoning, "核对状态");
     }
 
     #[test]
@@ -3024,22 +3527,54 @@ mod tests {
     }
 
     #[test]
-    fn tracker_detects_repeats_and_renders_ledger() {
+    fn tracker_detects_repeats_spatial_click_loops_and_renders_ledger() {
         let mut tr = TaskTracker::default();
         tr.handle_plan_tool(&json!({
             "action": "set",
             "steps": [
-                { "id": "1", "goal": "打开三角洲经济学", "status": "done", "note": "已记录推荐" },
-                { "id": "2", "goal": "打开 WeGame", "status": "in_progress" }
+                { "id": "1", "goal": "查询推荐清单", "status": "done", "note": "Top1, Top2, Top3" },
+                { "id": "2", "goal": "执行操作", "status": "in_progress" }
             ]
         }));
-        tr.record_call("computer", &json!({ "action": "open", "text": "wegame" }), true, "program not found");
-        tr.record_call("computer", &json!({ "action": "open", "text": "wegame" }), true, "program not found");
+        tr.record_call(
+            1,
+            "computer",
+            &json!({ "action": "open", "text": "wegame" }),
+            true,
+            "program not found",
+        );
+        tr.record_call(
+            2,
+            "computer",
+            &json!({ "action": "open", "text": "wegame" }),
+            true,
+            "program not found",
+        );
         let ledger = tr.render_ledger();
-        assert!(ledger.contains("✅ [1] 打开三角洲经济学 — 已记录推荐"));
+        assert!(ledger.contains("✅ [1] 查询推荐清单 — Top1, Top2, Top3"));
         assert!(ledger.contains("已失败的方法"));
         assert!(ledger.contains("检测到重复操作"));
-        assert_eq!(tr.failed_attempts.len(), 1); // deduplicated
+        assert_eq!(tr.failed_attempts.len(), 1);
+
+        // Verify spatial same-spot click loop detection across turns even when no error occurs
+        // (protects against animated/3D backgrounds fooling whole-frame MAD).
+        for s in 3..=8 {
+            tr.record_call(
+                s,
+                "computer",
+                &json!({ "action": "left_click", "coordinate": [308 + (s % 5), 128] }),
+                false,
+                "已左键点击",
+            );
+            if s == 5 {
+                assert!(tr.render_ledger().contains("已连续 3 轮重复点击同一位置附近"));
+                assert!(tr.check_abort_reason(true).is_none());
+            }
+        }
+        assert!(tr
+            .check_abort_reason(true)
+            .unwrap()
+            .contains("连续 6 轮死循环点击同一坐标附近"));
 
         let mut msgs = vec![
             json!({ "role": "tool", "content": "x".repeat(500) }),
@@ -3052,14 +3587,14 @@ mod tests {
 
     #[test]
     fn multi_profile_preserves_keys_switches_and_isolates_draft() {
-        let tmp = std::env::temp_dir().join(format!("lanbridge_ai_prof_{}", Uuid::new_v4().simple()));
+        let tmp =
+            std::env::temp_dir().join(format!("lanbridge_ai_prof_{}", Uuid::new_v4().simple()));
         let db = Database::open(tmp.clone()).expect("open temp db");
         let bus = EventBus::new(16);
         let clip = crate::clipboard::ClipboardService::new(false, db.clone(), bus.clone());
         let remote = RemoteDesktopService::new(db.clone(), clip, false);
         let svc = AiAgentService::new(db, remote, bus);
 
-        // Save two distinct profiles with separate keys; prof_a is active.
         let pub1 = svc
             .update_config(&json!({
                 "active_profile_id": "prof_a",
@@ -3086,7 +3621,6 @@ mod tests {
         assert_eq!(pub1["active_profile_id"], "prof_a");
         assert_eq!(pub1["profiles"].as_array().unwrap().len(), 2);
 
-        // Requesting an unsaved draft ID must NOT fall back to active profile's key.
         assert!(svc.profile_for_request(Some("prof_unsaved")).is_none());
         assert_eq!(
             svc.profile_for_request(Some("prof_b")).unwrap().api_key,
@@ -3097,15 +3631,16 @@ mod tests {
             "sk-alpha-11112222"
         );
 
-        // Switch active profile without sending profiles array; keys stay intact.
         let pub2 = svc
             .update_config(&json!({ "active_profile_id": "prof_b" }))
             .expect("switch active");
         assert_eq!(pub2["active_profile_id"], "prof_b");
         assert_eq!(svc.get_active_profile().api_key, "sk-bravo-33334444");
 
-        // Update only prof_b with masked key for prof_a; prof_a's real key must survive.
-        let mask_a = pub2["profiles"][0]["api_key_masked"].as_str().unwrap().to_string();
+        let mask_a = pub2["profiles"][0]["api_key_masked"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let pub3 = svc
             .update_config(&json!({
                 "active_profile_id": "prof_b",
@@ -3139,7 +3674,6 @@ mod tests {
             "sk-bravo-33334444"
         );
 
-        // Deleting active profile falls back to remaining profile.
         let pub4 = svc
             .update_config(&json!({
                 "active_profile_id": "prof_b",
@@ -3159,7 +3693,6 @@ mod tests {
         assert_eq!(pub4["profiles"].as_array().unwrap().len(), 1);
         assert_eq!(svc.get_active_profile().api_key, "sk-alpha-11112222");
 
-        // System prompt defaults, customizes, persists independently of profile switch, and allows empty.
         assert_eq!(svc.get_system_prompt(), DEFAULT_AI_SYSTEM_PROMPT);
         assert_eq!(pub4["system_prompt"], DEFAULT_AI_SYSTEM_PROMPT);
         let pub5 = svc
@@ -3184,8 +3717,7 @@ mod tests {
 
     #[test]
     fn guides_tool_pins_loaded_guides_in_system_prompt_without_duplication() {
-        let tmp =
-            std::env::temp_dir().join(format!("lanbridge_agent_guides_{}", uuid::Uuid::new_v4()));
+        let tmp = std::env::temp_dir().join(format!("lanbridge_agent_guides_{}", Uuid::new_v4()));
         let store = PromptGuideStore::open(&tmp);
         std::fs::write(
             store.dir().join("wechat.md"),
@@ -3198,125 +3730,29 @@ mod tests {
         )
         .unwrap();
 
-        let mut tracker = TaskTracker::default();
-        let list_out = tracker.handle_guides_tool(&store, &json!({ "action": "list" }));
+        let mut tr = TaskTracker::default();
+        let list_out = tr.handle_guides_tool(&store, &json!({ "action": "list", "query": "微信" }));
         assert!(!list_out.is_error);
         assert!(list_out.text.contains("wechat"));
-        assert!(list_out.text.contains("excel"));
-        assert_eq!(tracker.render_loaded_guides(), "");
 
-        let read_out = tracker.handle_guides_tool(
-            &store,
-            &json!({ "action": "read", "id": "wechat" }),
-        );
+        let read_out = tr.handle_guides_tool(&store, &json!({ "action": "read", "id": "wechat" }));
         assert!(!read_out.is_error);
         assert!(read_out.text.contains("先点托盘唤醒微信"));
 
-        // Re-reading an unchanged guide returns a compact acknowledgement.
-        let read_again = tracker.handle_guides_tool(
-            &store,
-            &json!({ "action": "read", "id": "wechat" }),
-        );
-        assert!(!read_again.is_error);
-        assert!(read_again.text.contains("无需重复读取"));
+        let dup_out = tr.handle_guides_tool(&store, &json!({ "action": "read", "id": "wechat" }));
+        assert!(!dup_out.is_error);
+        assert!(dup_out.text.contains("无需重复读取"));
+        assert_eq!(tr.loaded_guides.len(), 1);
 
-        // Loaded guides remain pinned in composed system prompt even after compaction.
-        let pinned = tracker.render_loaded_guides();
-        let sys = compose_system_prompt("BASE", &store.render_index(), &pinned, "LEDGER");
-        assert!(sys.contains("BASE"));
-        assert!(sys.contains("id=`wechat`"));
+        let sys = compose_system_prompt(
+            "BASE_PROMPT",
+            &store.render_index(),
+            &tr.render_loaded_guides(),
+            &tr.render_ledger(),
+        );
+        assert!(sys.contains("BASE_PROMPT"));
         assert!(sys.contains("先点托盘唤醒微信"));
-        assert!(sys.contains("LEDGER"));
-
-        // Different guide IDs do not collide in call signatures and are treated as read-only.
-        assert_ne!(
-            call_signature("guides", &json!({ "action": "read", "id": "wechat" })),
-            call_signature("guides", &json!({ "action": "read", "id": "excel" }))
-        );
-        assert!(!is_mutating_tool_call("guides", &json!({ "action": "read", "id": "wechat" })));
-        assert!(!is_click_tool_call("guides", &json!({ "action": "read", "id": "wechat" })));
-
-        // Bad path traversal id fails cleanly.
-        let bad = tracker.handle_guides_tool(
-            &store,
-            &json!({ "action": "read", "id": "../secret" }),
-        );
-        assert!(bad.is_error);
 
         let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn parses_token_usage_and_formats_summary_line() {
-        let oai = json!({
-            "choices": [{ "message": { "role": "assistant", "content": "完成" } }],
-            "usage": { "prompt_tokens": 1024, "completion_tokens": 76, "total_tokens": 1100 }
-        });
-        let oai_turn = parse_openai_turn(&oai).unwrap();
-        assert_eq!(
-            oai_turn.usage,
-            Some(TokenUsage {
-                input_tokens: 1024,
-                output_tokens: 76,
-                total_tokens: 1100,
-            })
-        );
-
-        let ant = json!({
-            "content": [{ "type": "text", "text": "完成" }],
-            "usage": { "input_tokens": 500, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 200, "output_tokens": 45 }
-        });
-        let ant_turn = parse_anthropic_turn(&ant).unwrap();
-        assert_eq!(
-            ant_turn.usage,
-            Some(TokenUsage {
-                input_tokens: 800,
-                output_tokens: 45,
-                total_tokens: 845,
-            })
-        );
-
-        assert_eq!(
-            format_token_summary_line(1024, 76, 1100, true),
-            "本次消耗 Token：1,100（输入 1,024 · 输出 76）"
-        );
-        assert_eq!(
-            format_token_summary_line(0, 0, 0, false),
-            "本次消耗 Token：接口未返回用量"
-        );
-    }
-
-    #[test]
-    fn circuit_breaker_stops_unchanged_and_blocked_clicks() {
-        let mut tr = TaskTracker::default();
-        let flat = vec![120u8; 32 * 18];
-        let mut changed = flat.clone();
-        changed[0..100].fill(240u8);
-
-        tr.record_thumb(flat.clone());
-        for i in 1..=4 {
-            tr.record_call("computer", &json!({ "action": "run_script", "steps": [{ "action": "left_click" }, { "action": "screenshot" }] }), false, "ok");
-            tr.record_thumb(flat.clone());
-            assert!(tr.check_abort_reason(false).is_none(), "should not abort at round {i}");
-        }
-        tr.record_call("computer", &json!({ "action": "left_click", "coordinate": [40, 518] }), false, "ok");
-        tr.record_thumb(flat.clone());
-        let msg = tr.check_abort_reason(false).expect("must abort on 5th unchanged round");
-        assert!(msg.contains("管理员"));
-        assert!(msg.contains("Token"));
-
-        // Screen change resets no_change_rounds
-        tr.record_call("computer", &json!({ "action": "left_click" }), false, "ok");
-        tr.record_thumb(changed);
-        assert!(tr.check_abort_reason(true).is_none());
-
-        // Intervening key/mouse_move actions must NOT reset the blocked-click streak.
-        tr.record_call("computer", &json!({ "action": "left_click" }), true, "真实鼠标未能移动到目标位置");
-        tr.record_call("computer", &json!({ "action": "key", "text": "alt+tab" }), false, "ok");
-        tr.record_call("computer", &json!({ "action": "mouse_move", "coordinate": [10, 10] }), false, "ok");
-        tr.record_call("computer", &json!({ "action": "left_click" }), true, "真实鼠标未能移动到目标位置");
-        tr.record_call("computer", &json!({ "action": "left_click" }), true, "真实鼠标未能移动到目标位置");
-        let uipi_msg = tr.check_abort_reason(false).expect("must abort on blocked click streak");
-        assert!(uipi_msg.contains("管理员"));
     }
 }

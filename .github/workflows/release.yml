@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release version tag (e.g. v2.2.1)"
+        description: "Release version tag (e.g. v2.3.0)"
         required: true
-        default: "v2.2.1"
+        default: "v2.3.0"
 
 permissions:
   contents: write
@@ -63,7 +63,7 @@ jobs:
           Copy-Item -Force "rust\target\release\lanbridge-server.exe" (Join-Path $stage "lanbridge-server.exe")
           if (Test-Path "LICENSE") { Copy-Item -Force "LICENSE" (Join-Path $stage "LICENSE") }
           if (Test-Path "CHANGELOG.md") { Copy-Item -Force "CHANGELOG.md" (Join-Path $stage "CHANGELOG.md") }
-          $notices = "rust\crates\lanbridge-core\native-win\THIRD_PARTY_NOTICES.txt"
+          $notices = "rust\crates\skyshot-engine\LICENSE"
           if (Test-Path $notices) { Copy-Item -Force $notices (Join-Path $stage "THIRD_PARTY_NOTICES.txt") }
 
           $zipName = "LanBridge-$env:TAG-win64.zip"

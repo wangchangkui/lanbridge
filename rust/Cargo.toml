@@ -5,10 +5,11 @@ members = [
     "crates/lanbridge-server",
     "crates/lanbridge-shot",
     "crates/lanbridge-desktop",
+    "crates/skyshot-engine",
 ]
 
 [workspace.package]
-version = "2.2.1"
+version = "2.3.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -40,7 +41,7 @@ time = "0.3"
 fs2 = "0.4"
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
 
 [profile.release]
 opt-level = 3

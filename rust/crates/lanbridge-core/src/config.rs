@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-pub const APP_VERSION: &str = "v2.2.1";
+pub const APP_VERSION: &str = "v2.3.0";
 pub const DEFAULT_SERVER_PORT: u16 = 8787;
 pub const MAX_CLIPBOARD_ITEMS: usize = 100;
 pub const DEFAULT_CHUNK_SIZE: usize = 4 * 1024 * 1024;

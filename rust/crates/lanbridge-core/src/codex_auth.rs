@@ -272,6 +272,11 @@ impl CodexAuthService {
         Ok(updated)
     }
 
+    pub async fn bearer_and_workspace(&self, id: &str) -> Result<(String, String), String> {
+        let sess = self.ensure_valid_session(id, false).await?;
+        Ok((sess.access_token, sess.workspace))
+    }
+
     pub async fn fetch_models(&self, id: &str) -> Result<Vec<String>, String> {
         for attempt in 0..2 {
             let sess = self.ensure_valid_session(id, attempt > 0).await?;

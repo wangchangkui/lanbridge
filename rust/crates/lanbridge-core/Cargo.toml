@@ -34,6 +34,7 @@ fs2.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 reqwest.workspace = true
+skyshot-engine = { path = "../skyshot-engine" }
 lanbridge-rtc = { package = "lanbridge-rtc", path = "../../../native/rust-rtc" }
 
 [target.'cfg(windows)'.dependencies]

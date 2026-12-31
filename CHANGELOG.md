@@ -2,6 +2,20 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v2.3.0] - 2026-12-31
+
+### 纯 Rust 跨平台 AI 操控融合引擎、拟人贝塞尔曲线键鼠与物理接管保护
+- **纯 Rust 进程内跨平台操控驱动（零外置 `.exe` Helper）**：
+  - 移除原先内嵌的 3 个 Windows C# 辅助程序与 `build.rs` 编译依赖，全面切换为纯 Rust 进程内跨平台感知与输入底座（`skyshot-engine` + `native_cu`），原生支持 **Windows**（UI Automation + Chromium/WebView2 `AccessibleObjectFromWindow` DOM 自动唤醒）、**macOS**（`AXUIElement` / CoreGraphics）与 **Linux X11**（AT-SPI / XTest / RandR），且完整保留 LanBridge 自身窗口可见性（不再灰块遮罩）。
+  - **本机纯 Rust 系统 OCR 自动回退**：Windows 端进程内直调 WinRT `Windows.Media.Ocr`（小字号自动放大 + 词级精确包围盒定位）；遇到无原生 UIA 控件的自绘应用或 DirectX 全屏画面时，`ui_tree` / `find` / `click_text` 自动回退本机 OCR 提取文字与坐标，大幅减少无效截图。
+- **拟人化键鼠轨迹、物理鼠标让位与实时交互**：
+  - **三次贝塞尔曲线 + 最小急动度（Minimum-Jerk）平滑移动**：所有点击、悬停、拖拽与定点滚动均沿自然手腕弧线变速滑行，配合硬件级纯按键/鼠标按压时序（35ms 悬停稳定 + 50–55ms 按压保持），兼顾桌面软件与 30/60 FPS 全屏应用响应。
+  - **物理键鼠接管让位与双击 `Esc` 急停**：任务执行期间检测到用户移动物理鼠标自动暂停让位（松开约 1.2s 后自动恢复），连按两次 `Esc` 立即紧急停止并交还控制权。
+  - **代码级安全护栏与运行中补充纠偏**：硬件级拒绝向密码框自动输入；高风险动作支持前端弹窗确认（`/api/ai/confirm`），执行中可随时发送实时补充指令（`/api/ai/control` `steer`）动态调整计划。
+- **长任务稳定性、区域滚动校验与防死循环增强**：
+  - **带局部画面变化校验的 `scroll`**：滚动前后自动比对目标坐标周围 `360×360` 区域像素变化率并如实反馈是否发生有效滚动，引导模型在分栏界面显式传入列表区域 `coordinate: [x, y]`，杜绝滚错面板误判“列表无更多内容”。
+  - **无网格边界空间同点死循环熔断**：结合 14 条滑动消息精简、`plan` 候选数据笔记账本与 `guides` 固定上下文，新增跨轮次 `28px` 欧氏半径同点连击检测（连续 3 轮强警告换思路，连续 6 轮自动熔断止损），防止动态背景干扰全屏像素差检测造成 Token 浪费。
+
 ## [v2.2.1] - 2026-12-30
 
 ### 浏览器端远程桌面与 AI 操控控制台全新设计（Precision Studio Console）

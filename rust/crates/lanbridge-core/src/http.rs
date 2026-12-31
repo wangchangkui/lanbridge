@@ -1670,7 +1670,8 @@ async fn api_ai_start(
     }
     let instruction = data.get("instruction").and_then(|v| v.as_str()).unwrap_or("");
     let monitor = data.get("monitor").and_then(|v| v.as_i64()).unwrap_or(0);
-    match state.ai.start_task(instruction, monitor) {
+    let guide_id = data.get("guide_id").and_then(|v| v.as_str());
+    match state.ai.start_task_with_guide(instruction, monitor, guide_id) {
         Ok(snap) => Json(json!({ "ok": true, "task": snap })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
@@ -1707,6 +1708,10 @@ async fn api_ai_control(
         "pause" => state.ai.set_paused(true),
         "resume" => state.ai.set_paused(false),
         "stop" => state.ai.stop_task("已手动停止"),
+        "steer" => {
+            let text = data.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            state.ai.steer_task(text)
+        }
         _ => state.ai.get_status(),
     };
     Json(json!({ "ok": true, "task": snap })).into_response()
@@ -1730,11 +1735,14 @@ async fn api_ai_confirm(
     State(state): State<Arc<AppState>>,
     ext: axum::http::Extensions,
     headers: HeaderMap,
+    Json(data): Json<Value>,
 ) -> Response {
     if !verify_ai_access(&state, ext.get::<ConnectInfo<SocketAddr>>(), &headers, None) {
         return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "未授权" }))).into_response();
     }
-    Json(json!({ "ok": true, "task": state.ai.get_status() })).into_response()
+    let approved = data.get("approved").and_then(|v| v.as_bool()).unwrap_or(false);
+    let snap = state.ai.confirm_task(approved);
+    Json(json!({ "ok": true, "task": snap })).into_response()
 }
 
 async fn api_ai_transcribe(
