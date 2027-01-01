@@ -1115,6 +1115,7 @@
     if (entry.progress?.[1]) field("本步开始时", "已核实 " + entry.progress.join(" / ") + " 个检查点");
     field("电脑复查", entry.feedback);
     field("恢复策略", entry.recovery);
+    if (out.reasoning) field("深度思考过程", out.reasoning, "pre");
     field("操作意图", out.thought || out.notice || out.summary || entry.error || "模型未提供本步说明");
     field("计划", Array.isArray(out.plan) ? out.plan.join(" → ") : out.plan);
     field("预期结果", out.expected);
@@ -1175,7 +1176,8 @@
       button.setAttribute("aria-haspopup", "dialog");
       const summary = out.thought || out.observation || out.summary || entry.error || out.notice || "未提供操作意图";
       const streamTag = entry.planning && entry.planning.startsWith("Freefall") ? "流式" : "完整回复";
-      const tag = [out.action, out.ref, streamTag, modelTiming(entry)].filter(Boolean).join(" · ");
+      const thinkTag = out.reasoning ? "深度思考" : "";
+      const tag = [out.action, out.ref, thinkTag, streamTag, modelTiming(entry)].filter(Boolean).join(" · ");
       button.append(modelText("span", String(entry.step), "ai-operation-log-step"),
         modelText("span", summary, "ai-model-preview"), modelText("span", tag, "ai-model-tag"));
       button.addEventListener("click", () => showModel(i));

@@ -242,6 +242,8 @@
     }
     syncSysPromptBadge();
     renderAiGuides(data.ai_config && data.ai_config.guides);
+    renderAiMcp(data.ai_config && data.ai_config.mcp);
+    renderAiMemory(data.ai_config && data.ai_config.memory);
     const versionEl = $("versionLabel");
     if (versionEl) versionEl.textContent = `LanBridge ${data.version}`;
   }
@@ -269,7 +271,7 @@
     for (const item of items) {
       const chip = document.createElement("button");
       chip.type = "button";
-      chip.className = "guide-chip";
+      chip.className = item.learned ? "guide-chip guide-chip-learned" : "guide-chip";
 
       const icon = document.createElementNS(svgNs, "svg");
       icon.setAttribute("viewBox", "0 0 24 24");
@@ -290,9 +292,23 @@
 
       const label = document.createElement("span");
       const rawName = (item.name || item.id || "").replace(/（默认示例）$/, "");
-      label.textContent = rawName || item.id || "";
+      if (item.learned) {
+        label.textContent = `✦ ${rawName || item.id}`;
+      } else if (item.is_skill_bundle) {
+        label.textContent = `📦 ${rawName || item.id}`;
+      } else {
+        label.textContent = rawName || item.id || "";
+      }
 
       const tipLines = [];
+      if (item.learned) {
+        tipLines.push("[AI 自学习生成]");
+      } else if (item.is_skill_bundle) {
+        const extras = [];
+        if (Array.isArray(item.scripts) && item.scripts.length) extras.push(`${item.scripts.length} 个脚本`);
+        if (Array.isArray(item.resources) && item.resources.length) extras.push(`${item.resources.length} 份参考`);
+        tipLines.push(extras.length ? `[标准 Skill 包 · ${extras.join(" / ")}]` : "[标准 Skill 包]");
+      }
       if (item.relative_path || item.id) {
         tipLines.push(item.relative_path || `${item.id}.md`);
       }
@@ -303,11 +319,150 @@
         tipLines.push(`匹配：${item.match.join("、")}`);
       }
       chip.title = tipLines.join("\n");
-      chip.onclick = openGuidesExplorer;
+      const inSkillsRoot = String(item.relative_path || "").startsWith("ai-skills/");
+      chip.onclick = inSkillsRoot ? openSkillsExplorer : openGuidesExplorer;
 
       chip.appendChild(icon);
       chip.appendChild(label);
       listEl.appendChild(chip);
+    }
+  }
+
+  function renderAiMcp(mcp) {
+    const badge = $("aiMcpStateBadge");
+    const listEl = $("aiMcpServerList");
+    if (!badge || !listEl) return;
+    const m = mcp || { server_count: 0, enabled_count: 0, connected_count: 0, total_tools: 0, servers: [] };
+    const servers = Array.isArray(m.servers) ? m.servers : [];
+    if ($("btnOpenMcpDir") && m.dir) {
+      $("btnOpenMcpDir").title = `打开目录：${m.dir}`;
+    }
+    if (!servers.length) {
+      badge.textContent = "未配置";
+      badge.className = "pill pill-neutral";
+      listEl.innerHTML = "";
+      listEl.hidden = true;
+      return;
+    }
+    if (m.connected_count > 0) {
+      badge.textContent = `已连接 ${m.connected_count} 服务 · ${m.total_tools || 0} 工具`;
+      badge.className = "pill pill-ok";
+    } else if (m.enabled_count > 0) {
+      const hasErr = servers.some((s) => s.enabled && s.error);
+      badge.textContent = hasErr ? "连接异常" : `已配置 ${m.enabled_count} 服务（待连接）`;
+      badge.className = hasErr ? "pill pill-warn" : "pill pill-neutral";
+    } else {
+      badge.textContent = `已禁用 (${servers.length})`;
+      badge.className = "pill pill-neutral";
+    }
+
+    listEl.innerHTML = "";
+    listEl.hidden = false;
+    for (const srv of servers) {
+      const row = document.createElement("div");
+      row.className = "mcp-srv-row";
+
+      const left = document.createElement("div");
+      left.className = "mcp-srv-info";
+
+      const title = document.createElement("div");
+      title.className = "mcp-srv-title";
+      const nameEl = document.createElement("span");
+      nameEl.className = "mcp-srv-name";
+      nameEl.textContent = srv.name || "server";
+      const kindEl = document.createElement("span");
+      kindEl.className = "pill pill-neutral";
+      kindEl.textContent = (srv.transport || "stdio").toUpperCase();
+      title.appendChild(nameEl);
+      title.appendChild(kindEl);
+
+      const sub = document.createElement("div");
+      sub.className = srv.error ? "mcp-srv-sub mcp-srv-err" : "mcp-srv-sub";
+      sub.textContent = srv.error
+        ? srv.error
+        : (Array.isArray(srv.tools) && srv.tools.length
+          ? `工具：${srv.tools.slice(0, 6).join(", ")}${srv.tools.length > 6 ? " …" : ""}`
+          : (srv.target || ""));
+      sub.title = srv.error || srv.target || "";
+
+      left.appendChild(title);
+      left.appendChild(sub);
+
+      const statusPill = document.createElement("span");
+      if (!srv.enabled) {
+        statusPill.className = "pill pill-neutral";
+        statusPill.textContent = "已禁用";
+      } else if (srv.connected) {
+        statusPill.className = "pill pill-ok";
+        statusPill.textContent = `${srv.tool_count || 0} 工具`;
+      } else if (srv.error) {
+        statusPill.className = "pill pill-warn";
+        statusPill.textContent = "失败";
+      } else {
+        statusPill.className = "pill pill-neutral";
+        statusPill.textContent = "待刷新";
+      }
+
+      row.appendChild(left);
+      row.appendChild(statusPill);
+      listEl.appendChild(row);
+    }
+  }
+
+  function normalizeEffort(val) {
+    const s = String(val || "").toLowerCase();
+    if (s === "off" || s === "low" || s === "medium" || s === "high") return s;
+    return "auto";
+  }
+
+  function effortShortLabel(val) {
+    const e = normalizeEffort(val);
+    if (e === "off") return "思考:关";
+    if (e === "low") return "思考:低";
+    if (e === "medium") return "思考:中";
+    if (e === "high") return "思考:高";
+    return "思考:自动";
+  }
+
+  function renderAiMemory(mem) {
+    const m = mem || {};
+    const memOn = m.memory_enabled !== false;
+    const learnOn = m.auto_learn_enabled !== false;
+    if ($("chkAiMemory")) $("chkAiMemory").checked = memOn;
+    if ($("chkAiAutoLearn")) {
+      $("chkAiAutoLearn").checked = learnOn;
+      $("chkAiAutoLearn").disabled = !memOn;
+    }
+    const badge = $("aiMemStateBadge");
+    if (badge) {
+      if (!memOn) {
+        badge.textContent = "已关闭";
+        badge.className = "pill pill-neutral";
+      } else if (learnOn) {
+        badge.textContent = "记忆 + 自学习";
+        badge.className = "pill pill-ok";
+      } else {
+        badge.textContent = "仅记忆";
+        badge.className = "pill pill-neutral";
+      }
+    }
+    if ($("memContactsVal")) {
+      $("memContactsVal").textContent = `${m.contacts_chars || 0} / ${m.contacts_max_chars || 2500} 字`;
+    }
+    if ($("memUserVal")) {
+      $("memUserVal").textContent = `${m.user_chars || 0} / ${m.user_max_chars || 1500} 字`;
+    }
+    if ($("memEnvVal")) {
+      $("memEnvVal").textContent = `${m.memory_chars || 0} / ${m.memory_max_chars || 2000} 字`;
+    }
+    if ($("memLearnedVal")) {
+      $("memLearnedVal").textContent = `${m.learned_guides_count || 0} 份`;
+    }
+    if ($("memEpisodesVal")) {
+      $("memEpisodesVal").textContent = `${m.episodes_count || 0} 条`;
+    }
+    if ($("btnOpenMemoryDir") && m.dir) {
+      $("btnOpenMemoryDir").title = `打开目录：${m.dir}`;
     }
   }
 
@@ -387,6 +542,9 @@
     $("aiKey").placeholder = p.has_key
       ? "留空保留已存密钥；输入新密钥可覆盖"
       : "可选，本地模型留空";
+    if ($("aiReasoningEffort")) {
+      $("aiReasoningEffort").value = normalizeEffort(p.reasoning_effort);
+    }
     $("aiModelSelect").hidden = true;
     renderCodexAccounts(getCodexAccounts(), p.codex_account || "");
     syncAiProtoVisibility();
@@ -462,6 +620,7 @@
       const proto = normalizeProto(p.protocol);
       const parts = [protoDisplayName(proto)];
       parts.push(p.model || "未设模型");
+      parts.push(effortShortLabel(p.reasoning_effort));
       if (proto !== "openai_codex") {
         const host = shortHost(p.base_url);
         if (host) parts.push(host);
@@ -545,6 +704,7 @@
       api_key: p.api_key_masked || "",
       codex_account: p.codex_account || "",
       coord_mode: p.coord_mode || "auto",
+      reasoning_effort: normalizeEffort(p.reasoning_effort),
     };
   }
 
@@ -609,6 +769,7 @@
       api_key: $("aiKey").value.trim(),
       codex_account: $("aiCodexAccount").value || "",
       coord_mode: (saved.find((p) => p.id === pid) || {}).coord_mode || "auto",
+      reasoning_effort: $("aiReasoningEffort") ? normalizeEffort($("aiReasoningEffort").value) : "auto",
     };
 
     const list = saved.map(toPayloadProfile);
@@ -863,6 +1024,7 @@
       has_key: false,
       codex_account: "",
       coord_mode: "auto",
+      reasoning_effort: "auto",
     };
     editingProfileId = id;
     loadAiFormFromProfile(aiDraftProfile);
@@ -989,6 +1151,79 @@
   $("btnSaveSysPrompt").onclick = () => {
     saveSystemPrompt($("aiSystemPrompt").value || "", "系统提示词已保存");
   };
+
+  let pendingClearMemConfirm = false;
+  let pendingClearMemTimer = null;
+  if ($("chkAiMemory")) {
+    $("chkAiMemory").onchange = async () => {
+      try {
+        const updated = await invoke("save_ai_config", {
+          payload: { memory_enabled: $("chkAiMemory").checked },
+        });
+        if (data) data.ai_config = updated;
+        renderAiMemory(updated.memory);
+        toast($("chkAiMemory").checked ? "已开启跨任务记忆" : "已关闭跨任务记忆");
+      } catch (e) {
+        toast(String(e));
+      }
+    };
+  }
+  if ($("chkAiAutoLearn")) {
+    $("chkAiAutoLearn").onchange = async () => {
+      try {
+        const updated = await invoke("save_ai_config", {
+          payload: { auto_learn_enabled: $("chkAiAutoLearn").checked },
+        });
+        if (data) data.ai_config = updated;
+        renderAiMemory(updated.memory);
+        toast($("chkAiAutoLearn").checked ? "已开启任务后自学习" : "已关闭任务后自学习");
+      } catch (e) {
+        toast(String(e));
+      }
+    };
+  }
+  if ($("btnOpenMemoryDir")) {
+    $("btnOpenMemoryDir").onclick = async () => {
+      try {
+        await invoke("open_ai_memory_dir");
+      } catch (e) {
+        toast(String(e));
+      }
+    };
+  }
+  if ($("btnClearLearnedMemory")) {
+    $("btnClearLearnedMemory").onclick = async () => {
+      if (!pendingClearMemConfirm) {
+        pendingClearMemConfirm = true;
+        $("btnClearLearnedMemory").textContent = "再次点击确认清空";
+        $("aiMemFeedback").textContent = "将清空 CONTACTS.md / USER.md / MEMORY.md、自学习技能与历史情景库（保留手写提示词）";
+        clearTimeout(pendingClearMemTimer);
+        pendingClearMemTimer = setTimeout(() => {
+          pendingClearMemConfirm = false;
+          $("btnClearLearnedMemory").textContent = "清空自学习数据";
+          $("aiMemFeedback").textContent = "";
+        }, 4000);
+        return;
+      }
+      pendingClearMemConfirm = false;
+      clearTimeout(pendingClearMemTimer);
+      $("btnClearLearnedMemory").textContent = "清空自学习数据";
+      try {
+        const res = await invoke("clear_ai_learned_memory");
+        const guides = await invoke("refresh_ai_guides").catch(() => null);
+        if (data && data.ai_config) {
+          if (res && res.summary) data.ai_config.memory = res.summary;
+          if (guides) data.ai_config.guides = guides;
+        }
+        renderAiMemory(res && res.summary);
+        if (guides) renderAiGuides(guides);
+        $("aiMemFeedback").textContent = "已清空全部自学习记忆与技能数据";
+        toast("已清空自学习数据");
+      } catch (e) {
+        $("aiMemFeedback").textContent = String(e);
+      }
+    };
+  }
   const GUIDE_SAMPLE_TEMPLATE = [
     "---",
     "name: 软件或页面名称",
@@ -1018,6 +1253,15 @@
     }
   }
 
+  async function openSkillsExplorer() {
+    setGuidesMenuOpen(false);
+    try {
+      await invoke("open_ai_skills_dir");
+    } catch (e) {
+      toast(String(e));
+    }
+  }
+
   let guidesSyncInFlight = false;
   let lastGuidesSyncAt = 0;
 
@@ -1028,9 +1272,16 @@
     guidesSyncInFlight = true;
     lastGuidesSyncAt = now;
     try {
-      const guides = await invoke("refresh_ai_guides");
-      if (data && data.ai_config) data.ai_config.guides = guides;
+      const [guides, mem] = await Promise.all([
+        invoke("refresh_ai_guides"),
+        invoke("refresh_ai_memory").catch(() => null),
+      ]);
+      if (data && data.ai_config) {
+        data.ai_config.guides = guides;
+        if (mem) data.ai_config.memory = mem;
+      }
       renderAiGuides(guides);
+      if (mem) renderAiMemory(mem);
     } catch (_) {
       // Ignore silent background sync errors
     } finally {
@@ -1055,7 +1306,80 @@
     e.stopPropagation();
     setGuidesMenuOpen($("aiGuidesDropdown").hidden);
   };
+  if ($("menuOpenSkillsExplorer")) {
+    $("menuOpenSkillsExplorer").onclick = openSkillsExplorer;
+  }
   $("menuOpenGuidesExplorer").onclick = openGuidesExplorer;
+
+  // MCP controls
+  if ($("btnToggleMcpEditor")) {
+    $("btnToggleMcpEditor").onclick = async () => {
+      const wrap = $("aiMcpEditorWrap");
+      if (!wrap) return;
+      if (wrap.hidden) {
+        try {
+          const raw = await invoke("get_mcp_config_raw");
+          $("aiMcpJsonInput").value = raw || '{\n  "mcpServers": {}\n}\n';
+          wrap.hidden = false;
+          $("aiMcpJsonInput").focus();
+        } catch (e) {
+          $("aiMcpFeedback").textContent = String(e);
+        }
+      } else {
+        wrap.hidden = true;
+      }
+    };
+  }
+  if ($("btnCancelMcpEditor")) {
+    $("btnCancelMcpEditor").onclick = () => {
+      if ($("aiMcpEditorWrap")) $("aiMcpEditorWrap").hidden = true;
+    };
+  }
+  if ($("btnSaveMcpJson")) {
+    $("btnSaveMcpJson").onclick = async () => {
+      const raw = $("aiMcpJsonInput").value || "";
+      $("aiMcpFeedback").textContent = "正在校验配置并连接 MCP 服务…";
+      $("btnSaveMcpJson").disabled = true;
+      try {
+        const mcp = await invoke("save_mcp_config_raw", { rawJson: raw });
+        if (data && data.ai_config) data.ai_config.mcp = mcp;
+        renderAiMcp(mcp);
+        $("aiMcpEditorWrap").hidden = true;
+        $("aiMcpFeedback").textContent = `已更新（连接 ${mcp.connected_count || 0} 个服务，发现 ${mcp.total_tools || 0} 个工具）`;
+        toast("MCP 配置已生效");
+      } catch (e) {
+        $("aiMcpFeedback").textContent = String(e);
+      } finally {
+        $("btnSaveMcpJson").disabled = false;
+      }
+    };
+  }
+  if ($("btnReloadMcp")) {
+    $("btnReloadMcp").onclick = async () => {
+      $("aiMcpFeedback").textContent = "正在测试连接并刷新 MCP 工具列表…";
+      $("btnReloadMcp").disabled = true;
+      try {
+        const mcp = await invoke("reload_ai_mcp");
+        if (data && data.ai_config) data.ai_config.mcp = mcp;
+        renderAiMcp(mcp);
+        $("aiMcpFeedback").textContent = `刷新完成：已连接 ${mcp.connected_count || 0}/${mcp.enabled_count || 0} 个启用服务，共 ${mcp.total_tools || 0} 个工具`;
+        toast(`已刷新 MCP（${mcp.total_tools || 0} 个工具）`);
+      } catch (e) {
+        $("aiMcpFeedback").textContent = String(e);
+      } finally {
+        $("btnReloadMcp").disabled = false;
+      }
+    };
+  }
+  if ($("btnOpenMcpDir")) {
+    $("btnOpenMcpDir").onclick = async () => {
+      try {
+        await invoke("open_ai_mcp_dir");
+      } catch (e) {
+        toast(String(e));
+      }
+    };
+  }
   $("menuRefreshGuides").onclick = refreshGuidesList;
   $("menuCopyGuideTemplate").onclick = async () => {
     setGuidesMenuOpen(false);

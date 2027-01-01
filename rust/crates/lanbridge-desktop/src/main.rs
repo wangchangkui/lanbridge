@@ -200,6 +200,59 @@ fn open_ai_guides_dir(state: State<'_, DesktopState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn open_ai_skills_dir(state: State<'_, DesktopState>) -> Result<(), String> {
+    let handle = get_handle(&state)?;
+    handle.state.ai.open_skills_dir()
+}
+
+#[tauri::command]
+fn open_ai_mcp_dir(state: State<'_, DesktopState>) -> Result<(), String> {
+    let handle = get_handle(&state)?;
+    handle.state.ai.open_mcp_dir()
+}
+
+#[tauri::command]
+fn get_mcp_config_raw(state: State<'_, DesktopState>) -> Result<String, String> {
+    let handle = get_handle(&state)?;
+    Ok(handle.state.ai.get_mcp_raw_json())
+}
+
+#[tauri::command]
+async fn save_mcp_config_raw(
+    state: State<'_, DesktopState>,
+    raw_json: String,
+) -> Result<Value, String> {
+    let handle = get_handle(&state)?;
+    let summary = handle.state.ai.save_mcp_raw_json(&raw_json).await?;
+    serde_json::to_value(summary).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn reload_ai_mcp(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let handle = get_handle(&state)?;
+    let summary = handle.state.ai.reload_mcp().await;
+    serde_json::to_value(summary).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_ai_memory_dir(state: State<'_, DesktopState>) -> Result<(), String> {
+    let handle = get_handle(&state)?;
+    handle.state.ai.open_memory_dir()
+}
+
+#[tauri::command]
+fn clear_ai_learned_memory(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let handle = get_handle(&state)?;
+    Ok(handle.state.ai.clear_learned_memory())
+}
+
+#[tauri::command]
+fn refresh_ai_memory(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let handle = get_handle(&state)?;
+    serde_json::to_value(handle.state.ai.memory_summary()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn fetch_ai_models(state: State<'_, DesktopState>, payload: Value) -> Result<Vec<String>, String> {
     let handle = get_handle(&state)?;
     handle.state.ai.list_provider_models(&payload).await
@@ -490,6 +543,14 @@ fn main() {
             save_ai_config,
             refresh_ai_guides,
             open_ai_guides_dir,
+            open_ai_skills_dir,
+            open_ai_mcp_dir,
+            get_mcp_config_raw,
+            save_mcp_config_raw,
+            reload_ai_mcp,
+            open_ai_memory_dir,
+            clear_ai_learned_memory,
+            refresh_ai_memory,
             fetch_ai_models,
             test_ai_connection,
             codex_auth_accounts,

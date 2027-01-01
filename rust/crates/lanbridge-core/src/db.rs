@@ -106,6 +106,18 @@ pub struct AiScheduleRun {
     pub finished_at: Option<f64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryEpisode {
+    pub task_id: String,
+    pub instruction: String,
+    pub summary: String,
+    pub entities: String,
+    pub apps: String,
+    pub learned_note: String,
+    pub status: String,
+    pub created_at: f64,
+}
+
 #[derive(Clone)]
 pub struct Database {
     pub data_dir: PathBuf,
@@ -248,6 +260,24 @@ impl Database {
                 finished_at REAL
             );
             CREATE INDEX IF NOT EXISTS idx_ai_task_runs_ts ON ai_task_runs(started_at DESC);
+
+            CREATE TABLE IF NOT EXISTS ai_memory_episodes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL UNIQUE,
+                instruction TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                entities TEXT NOT NULL DEFAULT '',
+                apps TEXT NOT NULL DEFAULT '',
+                learned_note TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'completed',
+                created_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_ai_mem_ep_ts ON ai_memory_episodes(created_at DESC);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS ai_memory_fts USING fts5(
+                task_id UNINDEXED,
+                fts_tokens
+            );
             "#,
         )?;
 
@@ -1353,5 +1383,267 @@ impl Database {
             Ok(it) => it.flatten().collect(),
             Err(_) => Vec::new(),
         }
+    }
+
+    // ---------------- Cognitive Episodic Memory (FTS5) ----------------
+
+    pub fn upsert_memory_episode(&self, ep: &MemoryEpisode) {
+        if ep.task_id.trim().is_empty() || ep.instruction.trim().is_empty() {
+            return;
+        }
+        let fts_doc = segment_for_fts5_index(&format!(
+            "{} {} {} {} {}",
+            ep.instruction, ep.entities, ep.apps, ep.learned_note, ep.summary
+        ));
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                r#"
+                INSERT INTO ai_memory_episodes (
+                    task_id, instruction, summary, entities, apps, learned_note, status, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE ai_memory_episodes.summary END,
+                    entities = CASE WHEN excluded.entities != '' THEN excluded.entities ELSE ai_memory_episodes.entities END,
+                    apps = CASE WHEN excluded.apps != '' THEN excluded.apps ELSE ai_memory_episodes.apps END,
+                    learned_note = CASE WHEN excluded.learned_note != '' THEN excluded.learned_note ELSE ai_memory_episodes.learned_note END,
+                    status = excluded.status
+                "#,
+                params![
+                    ep.task_id,
+                    ep.instruction,
+                    ep.summary,
+                    ep.entities,
+                    ep.apps,
+                    ep.learned_note,
+                    ep.status,
+                    ep.created_at,
+                ],
+            );
+            let _ = conn.execute(
+                "DELETE FROM ai_memory_fts WHERE task_id = ?1",
+                params![ep.task_id],
+            );
+            if !fts_doc.is_empty() {
+                let _ = conn.execute(
+                    "INSERT INTO ai_memory_fts (task_id, fts_tokens) VALUES (?1, ?2)",
+                    params![ep.task_id, fts_doc],
+                );
+            }
+            let _ = conn.execute(
+                "DELETE FROM ai_memory_episodes WHERE task_id NOT IN (SELECT task_id FROM ai_memory_episodes ORDER BY created_at DESC LIMIT 500)",
+                [],
+            );
+            let _ = conn.execute(
+                "DELETE FROM ai_memory_fts WHERE task_id NOT IN (SELECT task_id FROM ai_memory_episodes)",
+                [],
+            );
+        }
+    }
+
+    pub fn get_memory_episode(&self, task_id: &str) -> Option<MemoryEpisode> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT task_id, instruction, summary, entities, apps, learned_note, status, created_at FROM ai_memory_episodes WHERE task_id = ?1",
+            params![task_id],
+            row_to_memory_episode,
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn list_recent_memory_episodes(&self, within_secs: f64, limit: usize) -> Vec<MemoryEpisode> {
+        let lim = limit.clamp(1, 20) as i64;
+        let cutoff = (now_unix_f64() - within_secs).max(0.0);
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT task_id, instruction, summary, entities, apps, learned_note, status, created_at FROM ai_memory_episodes WHERE created_at >= ?1 ORDER BY created_at DESC LIMIT ?2",
+        ) else {
+            return Vec::new();
+        };
+        let mut out: Vec<MemoryEpisode> = stmt
+            .query_map(params![cutoff, lim], row_to_memory_episode)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        out.reverse();
+        out
+    }
+
+    pub fn search_memory_episodes(&self, query: &str, limit: usize) -> Vec<MemoryEpisode> {
+        let lim = limit.clamp(1, 20) as i64;
+        let Some(match_expr) = build_fts5_match_query(query) else {
+            return Vec::new();
+        };
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare(
+            r#"
+            SELECT e.task_id, e.instruction, e.summary, e.entities, e.apps, e.learned_note, e.status, e.created_at
+            FROM ai_memory_fts f
+            JOIN ai_memory_episodes e ON e.task_id = f.task_id
+            WHERE ai_memory_fts MATCH ?1
+            ORDER BY bm25(ai_memory_fts), e.created_at DESC
+            LIMIT ?2
+            "#,
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![match_expr, lim], row_to_memory_episode)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect()
+    }
+
+    pub fn count_memory_episodes(&self) -> usize {
+        let Ok(conn) = self.conn.lock() else {
+            return 0;
+        };
+        conn.query_row("SELECT COUNT(*) FROM ai_memory_episodes", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap_or(0)
+        .max(0) as usize
+    }
+
+    pub fn clear_memory_episodes(&self) -> usize {
+        let Ok(conn) = self.conn.lock() else {
+            return 0;
+        };
+        let deleted = conn.execute("DELETE FROM ai_memory_episodes", []).unwrap_or(0);
+        let _ = conn.execute("DELETE FROM ai_memory_fts", []);
+        deleted
+    }
+}
+
+fn row_to_memory_episode(r: &Row<'_>) -> rusqlite::Result<MemoryEpisode> {
+    Ok(MemoryEpisode {
+        task_id: r.get(0)?,
+        instruction: r.get(1)?,
+        summary: r.get(2)?,
+        entities: r.get(3)?,
+        apps: r.get(4)?,
+        learned_note: r.get(5)?,
+        status: r.get(6)?,
+        created_at: r.get(7)?,
+    })
+}
+
+fn is_cjk_ideograph(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2A6DF
+            | 0x2A700..=0x2B73F
+    )
+}
+
+pub fn segment_for_fts5_index(text: &str) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cjk_run: Vec<char> = Vec::new();
+    let mut ascii_run = String::new();
+
+    let flush_cjk = |run: &mut Vec<char>, out: &mut Vec<String>| {
+        if run.is_empty() {
+            return;
+        }
+        for ch in run.iter() {
+            out.push(ch.to_string());
+        }
+        for pair in run.windows(2) {
+            let mut bg = String::with_capacity(8);
+            bg.push(pair[0]);
+            bg.push(pair[1]);
+            out.push(bg);
+        }
+        run.clear();
+    };
+
+    let flush_ascii = |run: &mut String, out: &mut Vec<String>| {
+        if !run.is_empty() {
+            out.push(run.to_ascii_lowercase());
+            run.clear();
+        }
+    };
+
+    for ch in text.chars() {
+        if is_cjk_ideograph(ch) {
+            flush_ascii(&mut ascii_run, &mut tokens);
+            cjk_run.push(ch);
+        } else if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            flush_cjk(&mut cjk_run, &mut tokens);
+            ascii_run.push(ch);
+        } else {
+            flush_cjk(&mut cjk_run, &mut tokens);
+            flush_ascii(&mut ascii_run, &mut tokens);
+        }
+    }
+    flush_cjk(&mut cjk_run, &mut tokens);
+    flush_ascii(&mut ascii_run, &mut tokens);
+    tokens.join(" ")
+}
+
+pub fn build_fts5_match_query(query: &str) -> Option<String> {
+    let mut groups: Vec<String> = Vec::new();
+    let mut cjk_run: Vec<char> = Vec::new();
+    let mut ascii_run = String::new();
+
+    let flush_cjk = |run: &mut Vec<char>, out: &mut Vec<String>| {
+        if run.is_empty() {
+            return;
+        }
+        if run.len() == 1 {
+            out.push(format!("\"{}\"", run[0]));
+        } else {
+            let bigrams: Vec<String> = run
+                .windows(2)
+                .map(|w| format!("\"{}{}\"", w[0], w[1]))
+                .collect();
+            if bigrams.len() == 1 {
+                out.push(bigrams[0].clone());
+            } else {
+                out.push(format!("({})", bigrams.join(" AND ")));
+            }
+        }
+        run.clear();
+    };
+
+    let flush_ascii = |run: &mut String, out: &mut Vec<String>| {
+        let trimmed = run.trim_matches(['_', '-']);
+        if !trimmed.is_empty() {
+            out.push(format!("\"{}\"", trimmed.to_ascii_lowercase()));
+        }
+        run.clear();
+    };
+
+    for ch in query.chars() {
+        if is_cjk_ideograph(ch) {
+            flush_ascii(&mut ascii_run, &mut groups);
+            cjk_run.push(ch);
+        } else if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            flush_cjk(&mut cjk_run, &mut groups);
+            ascii_run.push(ch);
+        } else {
+            flush_cjk(&mut cjk_run, &mut groups);
+            flush_ascii(&mut ascii_run, &mut groups);
+        }
+    }
+    flush_cjk(&mut cjk_run, &mut groups);
+    flush_ascii(&mut ascii_run, &mut groups);
+
+    groups.dedup();
+    if groups.is_empty() {
+        None
+    } else {
+        Some(groups.join(" OR "))
     }
 }

@@ -252,6 +252,15 @@
           </div>
           <select class="input model-select-list" id="aiModelSelect" hidden></select>
 
+          <label class="field-label" for="aiReasoningEffort">深度思考强度（跨工具步交错推演）</label>
+          <select class="input" id="aiReasoningEffort">
+            <option value="auto">自动推荐（开启交错深度思考，不兼容模型无感回退）</option>
+            <option value="high">高强度（复杂排错与长链路任务推荐）</option>
+            <option value="medium">中等强度（速度与完成率均衡）</option>
+            <option value="low">轻量思考（低延迟）</option>
+            <option value="off">关闭深度思考（极速直出）</option>
+          </select>
+
           <div class="feedback-line" id="aiFeedback"></div>
           <div class="card-actions-bar">
             <button type="button" class="btn-outline" id="btnTestAi">测试连接</button>
@@ -276,7 +285,7 @@
           <div class="feature-prompts-section">
             <div class="feature-prompts-head">
               <div class="feature-prompts-title-wrap">
-                <span class="feature-prompts-title">功能提示词</span>
+                <span class="feature-prompts-title">技能包与提示词 (Skills)</span>
                 <span class="pill pill-neutral" id="aiGuidesCount">0 份</span>
               </div>
               <div class="split-menu" id="aiGuidesMenuWrap">
@@ -284,13 +293,17 @@
                   <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
                   <span>打开目录</span>
                 </button>
-                <button type="button" class="btn-outline btn-sm split-menu-toggle" id="btnGuidesMenuToggle" aria-haspopup="menu" aria-expanded="false" aria-label="更多功能提示词操作">
+                <button type="button" class="btn-outline btn-sm split-menu-toggle" id="btnGuidesMenuToggle" aria-haspopup="menu" aria-expanded="false" aria-label="更多技能与提示词操作">
                   <svg class="split-chevron" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
                 </button>
                 <div class="dropdown-menu" id="aiGuidesDropdown" role="menu" hidden>
+                  <button type="button" class="dropdown-item" role="menuitem" id="menuOpenSkillsExplorer">
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+                    <span>打开 Skills 技能包目录 (SKILL.md)</span>
+                  </button>
                   <button type="button" class="dropdown-item" role="menuitem" id="menuOpenGuidesExplorer">
                     <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-                    <span>在资源管理器中打开</span>
+                    <span>打开提示词目录 (ai-prompts)</span>
                   </button>
                   <button type="button" class="dropdown-item" role="menuitem" id="menuRefreshGuides">
                     <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
@@ -304,6 +317,59 @@
               </div>
             </div>
             <div class="guides-chips" id="aiGuidesList" hidden></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">MCP 服务扩展</span>
+            <span class="pill pill-neutral" id="aiMcpStateBadge">未配置</span>
+          </div>
+          <div class="sys-prompt-hint">兼容 Claude Desktop / Cursor 的 <code>mcpServers</code> 标准配置（支持本地 <code>stdio</code> 无黑框子进程与远程 <code>Streamable HTTP / SSE</code>）。有接口的网页抓数与文件操作优先走 MCP 秒级执行，无接口封闭软件由原生键鼠兜底。</div>
+          <div class="mcp-server-list" id="aiMcpServerList" hidden></div>
+          <div class="mcp-editor-box" id="aiMcpEditorWrap" hidden>
+            <label class="field-label" for="aiMcpJsonInput">mcp.json 配置内容</label>
+            <textarea class="input mcp-json-textarea" id="aiMcpJsonInput" rows="8" spellcheck="false" placeholder='{"mcpServers": {}}'></textarea>
+            <div class="card-actions-bar">
+              <button type="button" class="btn-outline btn-sm" id="btnCancelMcpEditor">收起</button>
+              <button type="button" class="btn-primary btn-sm" id="btnSaveMcpJson">保存并连接</button>
+            </div>
+          </div>
+          <div class="feedback-line" id="aiMcpFeedback"></div>
+          <div class="card-actions-bar">
+            <button type="button" class="btn-outline btn-sm" id="btnToggleMcpEditor">编辑 mcp.json</button>
+            <button type="button" class="btn-outline btn-sm" id="btnReloadMcp">测试并刷新工具</button>
+            <button type="button" class="btn-outline btn-sm" id="btnOpenMcpDir">打开配置目录</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">跨任务记忆与自学习</span>
+            <span class="pill pill-ok" id="aiMemStateBadge">运行中</span>
+          </div>
+          <div class="sys-prompt-hint">维护人物关系（CONTACTS.md）、主人画像（USER.md）与 6 小时跨任务连续记忆，支持中文全文检索过往对话并在任务后自动沉淀软件避坑技能（自动脱敏密码）。</div>
+          <div class="mem-toggles-box">
+            <div class="setting-row">
+              <div class="row-title">启用跨任务记忆与人物画像</div>
+              <label class="switch"><input type="checkbox" id="chkAiMemory" checked /><span class="slider"></span></label>
+            </div>
+            <div class="setting-row">
+              <div class="row-title">任务后自动复盘与技能自学习</div>
+              <label class="switch"><input type="checkbox" id="chkAiAutoLearn" checked /><span class="slider"></span></label>
+            </div>
+          </div>
+          <div class="mem-stats-grid" id="aiMemStatsGrid">
+            <div class="mem-stat-item"><span class="mem-stat-label">人物关系</span><span class="mem-stat-val" id="memContactsVal">0 字</span></div>
+            <div class="mem-stat-item"><span class="mem-stat-label">主人画像</span><span class="mem-stat-val" id="memUserVal">0 字</span></div>
+            <div class="mem-stat-item"><span class="mem-stat-label">环境事实</span><span class="mem-stat-val" id="memEnvVal">0 字</span></div>
+            <div class="mem-stat-item"><span class="mem-stat-label">自学习技能</span><span class="mem-stat-val" id="memLearnedVal">0 份</span></div>
+            <div class="mem-stat-item"><span class="mem-stat-label">历史情景库</span><span class="mem-stat-val" id="memEpisodesVal">0 条</span></div>
+          </div>
+          <div class="feedback-line" id="aiMemFeedback"></div>
+          <div class="card-actions-bar">
+            <button type="button" class="btn-outline btn-sm" id="btnOpenMemoryDir">打开记忆目录</button>
+            <button type="button" class="btn-outline btn-sm btn-danger-hover" id="btnClearLearnedMemory">清空自学习数据</button>
           </div>
         </div>
       </div>

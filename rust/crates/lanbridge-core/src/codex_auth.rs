@@ -383,6 +383,7 @@ pub struct CodexUsage {
 pub struct CodexResponseResult {
     pub text: String,
     pub reasoning: String,
+    pub reasoning_items: Vec<Value>,
     pub tool_calls: Vec<CodexToolCall>,
     pub usage: Option<CodexUsage>,
 }
@@ -392,6 +393,8 @@ pub fn parse_codex_sse(sse: &str) -> Result<CodexResponseResult, String> {
     let mut final_output_text = String::new();
     let mut reasoning_deltas = String::new();
     let mut final_reasoning = String::new();
+    let mut reasoning_items: Vec<Value> = Vec::new();
+    let mut seen_reasoning_ids: Vec<String> = Vec::new();
     let mut tool_calls: Vec<CodexToolCall> = Vec::new();
     let mut seen_call_ids = Vec::<String>::new();
     let mut usage: Option<CodexUsage> = None;
@@ -429,21 +432,37 @@ pub fn parse_codex_sse(sse: &str) -> Result<CodexResponseResult, String> {
             }
             "response.output_item.done" => {
                 if let Some(item) = ev.get("item") {
-                    if item.get("type").and_then(|v| v.as_str()) == Some("function_call") {
-                        let call_id = item
-                            .get("call_id")
-                            .or_else(|| item.get("id"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        if !call_id.is_empty() && !seen_call_ids.contains(&call_id) {
-                            seen_call_ids.push(call_id.clone());
-                            tool_calls.push(CodexToolCall {
-                                call_id,
-                                name: item.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                                arguments: item.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}").to_string(),
-                            });
+                    match item.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                        "function_call" => {
+                            let call_id = item
+                                .get("call_id")
+                                .or_else(|| item.get("id"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if !call_id.is_empty() && !seen_call_ids.contains(&call_id) {
+                                seen_call_ids.push(call_id.clone());
+                                tool_calls.push(CodexToolCall {
+                                    call_id,
+                                    name: item.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                    arguments: item.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}").to_string(),
+                                });
+                            }
                         }
+                        "reasoning" => {
+                            let rid = item
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if rid.is_empty() || !seen_reasoning_ids.contains(&rid) {
+                                if !rid.is_empty() {
+                                    seen_reasoning_ids.push(rid);
+                                }
+                                reasoning_items.push(item.clone());
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -492,6 +511,17 @@ pub fn parse_codex_sse(sse: &str) -> Result<CodexResponseResult, String> {
                                 }
                             }
                             "reasoning" => {
+                                let rid = item
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                if rid.is_empty() || !seen_reasoning_ids.contains(&rid) {
+                                    if !rid.is_empty() {
+                                        seen_reasoning_ids.push(rid);
+                                    }
+                                    reasoning_items.push(item.clone());
+                                }
                                 if let Some(parts) = item.get("summary").and_then(|v| v.as_array()) {
                                     for p in parts {
                                         if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
@@ -541,6 +571,7 @@ pub fn parse_codex_sse(sse: &str) -> Result<CodexResponseResult, String> {
     Ok(CodexResponseResult {
         text,
         reasoning,
+        reasoning_items,
         tool_calls,
         usage,
     })
@@ -790,5 +821,18 @@ mod tests {
         assert_eq!(sess.label, "test@example.com · 567890");
         assert_eq!(sess.plan, "plus");
         assert_eq!(sess.workspace, "acct_1234567890");
+    }
+
+    #[test]
+    fn parses_reasoning_items_and_encrypted_content_without_duplicates() {
+        let sse = concat!(
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"先核对焦点窗口\"}],\"encrypted_content\":\"enc_abc\"}}\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"先核对焦点窗口\"}],\"encrypted_content\":\"enc_abc\"}]}}\n",
+            "data: [DONE]\n",
+        );
+        let parsed = parse_codex_sse(sse).unwrap();
+        assert_eq!(parsed.reasoning, "先核对焦点窗口");
+        assert_eq!(parsed.reasoning_items.len(), 1);
+        assert_eq!(parsed.reasoning_items[0]["encrypted_content"], "enc_abc");
     }
 }

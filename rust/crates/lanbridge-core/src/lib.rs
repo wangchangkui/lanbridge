@@ -1,5 +1,7 @@
 pub mod ai_agent;
 pub mod ai_guides;
+pub mod ai_mcp;
+pub mod ai_memory;
 pub mod ai_scheduler;
 pub mod clipboard;
 pub mod codex_auth;
@@ -46,6 +48,7 @@ pub struct ServerHandle {
 impl ServerHandle {
     pub fn stop(&self) {
         self.state.scheduler.stop();
+        self.state.ai.shutdown_background();
         self.state.clipboard.stop();
     }
 }

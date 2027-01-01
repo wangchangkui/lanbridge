@@ -12,6 +12,10 @@ use skyshot_engine::safety::Verdict;
 use uuid::Uuid;
 
 use crate::ai_guides::{PromptGuide, PromptGuideStore, PromptGuidesSummary};
+use crate::ai_mcp::{McpManager, McpPublicSummary};
+use crate::ai_memory::{
+    should_trigger_reflection, CognitiveMemoryService, CognitiveMemorySummary,
+};
 use crate::codex_auth::CodexAuthService;
 use crate::db::Database;
 use crate::events::EventBus;
@@ -48,12 +52,20 @@ pub fn compose_initial_task_prompt(custom_prompt: &str, instruction: &str) -> St
 
 fn compose_system_prompt(
     base: &str,
+    cognitive_memory: &str,
+    mcp_context: &str,
     guide_index: &str,
     loaded_guides: &str,
     ledger: &str,
 ) -> String {
     let mut sections = vec![base];
-    for extra in [guide_index, loaded_guides, ledger] {
+    for extra in [
+        cognitive_memory,
+        mcp_context,
+        guide_index,
+        loaded_guides,
+        ledger,
+    ] {
         let trimmed = extra.trim();
         if !trimmed.is_empty() {
             sections.push(trimmed);
@@ -185,6 +197,8 @@ pub struct AiProfile {
     pub codex_account: String,
     #[serde(default = "default_coord_mode")]
     pub coord_mode: String,
+    #[serde(default = "default_reasoning_effort")]
+    pub reasoning_effort: String,
 }
 
 fn default_proto() -> String {
@@ -193,6 +207,95 @@ fn default_proto() -> String {
 
 fn default_coord_mode() -> String {
     "auto".to_string()
+}
+
+fn default_reasoning_effort() -> String {
+    "auto".to_string()
+}
+
+pub fn normalize_reasoning_effort(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "disabled" | "false" => "off",
+        "low" | "minimal" => "low",
+        "medium" => "medium",
+        "high" | "xhigh" | "max" => "high",
+        _ => "auto",
+    }
+}
+
+fn effective_effort_level(effort: &str) -> &'static str {
+    match normalize_reasoning_effort(effort) {
+        "low" => "low",
+        "high" => "high",
+        _ => "medium",
+    }
+}
+
+fn anthropic_thinking_budget(effort: &str) -> u64 {
+    match normalize_reasoning_effort(effort) {
+        "low" => 2048,
+        "high" => 12288,
+        _ => 6144,
+    }
+}
+
+fn model_omits_temperature_when_thinking(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.starts_with("o1")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+        || m.contains("/o1")
+        || m.contains("/o3")
+        || m.contains("/o4")
+        || m.starts_with("gpt-5")
+        || m.contains("/gpt-5")
+        || m.contains("reasoner")
+}
+
+fn candidate_oai_thinking_styles(
+    base_url: &str,
+    model: &str,
+    cached: Option<&str>,
+) -> Vec<&'static str> {
+    if let Some(c) = cached {
+        return if c == "plain" {
+            vec!["plain"]
+        } else {
+            vec![
+                match c {
+                    "reasoning_effort" => "reasoning_effort",
+                    "deepseek_thinking" => "deepseek_thinking",
+                    "enable_thinking" => "enable_thinking",
+                    "chat_template_thinking" => "chat_template_thinking",
+                    _ => "plain",
+                },
+                "plain",
+            ]
+        };
+    }
+    let m = model.to_ascii_lowercase();
+    let u = base_url.to_ascii_lowercase();
+    if (m.contains("qwen") || m.contains("qwq")) && is_local_or_lan_url(base_url) {
+        vec![
+            "chat_template_thinking",
+            "enable_thinking",
+            "reasoning_effort",
+            "plain",
+        ]
+    } else if m.contains("qwen") || m.contains("qwq") {
+        vec!["enable_thinking", "reasoning_effort", "plain"]
+    } else if (m.contains("deepseek") || m.contains("glm"))
+        && (u.contains("deepseek.com") || u.contains("bigmodel.cn"))
+    {
+        vec!["deepseek_thinking", "reasoning_effort", "plain"]
+    } else {
+        vec![
+            "reasoning_effort",
+            "deepseek_thinking",
+            "enable_thinking",
+            "plain",
+        ]
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,6 +317,7 @@ impl Default for RawAiConfig {
             api_key: String::new(),
             codex_account: String::new(),
             coord_mode: "auto".to_string(),
+            reasoning_effort: "auto".to_string(),
         };
         Self {
             active_profile_id: p.id.clone(),
@@ -402,7 +506,10 @@ struct AiAgentInner {
     bus: EventBus,
     codex: CodexAuthService,
     guides: PromptGuideStore,
+    mcp: McpManager,
+    ai_memory: CognitiveMemoryService,
     http: reqwest::Client,
+    thinking_caps: Mutex<HashMap<String, String>>,
     state: Mutex<TaskState>,
     frames: Mutex<HashMap<String, Vec<u8>>>,
     stop_flag: AtomicBool,
@@ -464,6 +571,8 @@ impl AiAgentService {
         let _ = remote;
         let codex = CodexAuthService::new(&db.data_dir);
         let guides = PromptGuideStore::open(&db.data_dir);
+        let mcp = McpManager::open(&db.data_dir);
+        let ai_memory = CognitiveMemoryService::new(db.clone(), guides.clone());
         let allow_all = db.get_kv(AI_PERMISSION_DB_KEY, "ask") == "all";
         let mut init = TaskState::default();
         init.allow_all = allow_all;
@@ -473,10 +582,13 @@ impl AiAgentService {
             bus,
             codex,
             guides,
+            mcp,
+            ai_memory,
             http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(90))
+                .timeout(Duration::from_secs(120))
                 .build()
                 .unwrap_or_default(),
+            thinking_caps: Mutex::new(HashMap::new()),
             state: Mutex::new(init),
             frames: Mutex::new(HashMap::new()),
             stop_flag: AtomicBool::new(false),
@@ -486,6 +598,20 @@ impl AiAgentService {
             confirm_tx: Mutex::new(None),
         });
         Self { inner }
+    }
+
+    pub fn shutdown_background(&self) {
+        let mcp = self.inner.mcp.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                mcp.shutdown_all().await;
+            });
+        } else if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            rt.block_on(mcp.shutdown_all());
+        }
     }
 
     pub fn codex_auth(&self) -> &CodexAuthService {
@@ -498,6 +624,54 @@ impl AiAgentService {
 
     pub fn open_guides_dir(&self) -> Result<(), String> {
         self.inner.guides.open_dir_in_os()
+    }
+
+    pub fn open_skills_dir(&self) -> Result<(), String> {
+        self.inner.guides.open_skills_dir_in_os()
+    }
+
+    pub fn mcp_summary(&self) -> McpPublicSummary {
+        self.inner.mcp.summary()
+    }
+
+    pub fn open_mcp_dir(&self) -> Result<(), String> {
+        self.inner.mcp.open_dir_in_os()
+    }
+
+    pub fn get_mcp_raw_json(&self) -> String {
+        self.inner.mcp.get_raw_config_json()
+    }
+
+    pub async fn save_mcp_raw_json(&self, raw: &str) -> Result<McpPublicSummary, String> {
+        let res = self.inner.mcp.save_raw_config_and_reload(raw).await?;
+        self.inner
+            .bus
+            .publish("ai_config_updated", &self.get_public_config());
+        Ok(res)
+    }
+
+    pub async fn reload_mcp(&self) -> McpPublicSummary {
+        let res = self.inner.mcp.reload_all().await;
+        self.inner
+            .bus
+            .publish("ai_config_updated", &self.get_public_config());
+        res
+    }
+
+    pub fn memory_summary(&self) -> CognitiveMemorySummary {
+        self.inner.ai_memory.summary()
+    }
+
+    pub fn open_memory_dir(&self) -> Result<(), String> {
+        self.inner.ai_memory.open_dir_in_os()
+    }
+
+    pub fn clear_learned_memory(&self) -> Value {
+        let res = self.inner.ai_memory.clear_all_learned_data();
+        self.inner
+            .bus
+            .publish("ai_config_updated", &self.get_public_config());
+        res
     }
 
     fn load_raw_config(&self) -> RawAiConfig {
@@ -573,6 +747,7 @@ impl AiAgentService {
                     "base_url": p.base_url,
                     "model": p.model,
                     "coord_mode": p.coord_mode,
+                    "reasoning_effort": normalize_reasoning_effort(&p.reasoning_effort),
                     "codex_account": p.codex_account,
                     "api_key_masked": mask_secret(&p.api_key),
                     "has_key": !p.api_key.trim().is_empty(),
@@ -586,6 +761,8 @@ impl AiAgentService {
             "system_prompt": sys_prompt,
             "default_system_prompt": DEFAULT_AI_SYSTEM_PROMPT,
             "guides": self.inner.guides.summary(),
+            "mcp": self.inner.mcp.summary(),
+            "memory": self.inner.ai_memory.summary(),
         })
     }
 
@@ -600,6 +777,12 @@ impl AiAgentService {
             .profiles
             .iter()
             .map(|p| (p.id.clone(), p.codex_account.clone()))
+            .collect();
+
+        let old_effort: HashMap<String, String> = existing
+            .profiles
+            .iter()
+            .map(|p| (p.id.clone(), p.reasoning_effort.clone()))
             .collect();
 
         let mut next = existing.clone();
@@ -656,6 +839,17 @@ impl AiAgentService {
                     .and_then(|v| v.as_str())
                     .unwrap_or("auto")
                     .to_string();
+                let reasoning_effort = item
+                    .get("reasoning_effort")
+                    .and_then(|v| v.as_str())
+                    .map(normalize_reasoning_effort)
+                    .map(String::from)
+                    .unwrap_or_else(|| {
+                        old_effort
+                            .get(&id)
+                            .map(|s| normalize_reasoning_effort(s).to_string())
+                            .unwrap_or_else(default_reasoning_effort)
+                    });
 
                 list.push(AiProfile {
                     id,
@@ -666,6 +860,7 @@ impl AiAgentService {
                     api_key,
                     codex_account,
                     coord_mode,
+                    reasoning_effort,
                 });
             }
             if !list.is_empty() {
@@ -690,6 +885,12 @@ impl AiAgentService {
         if let Some(sp) = payload.get("system_prompt").and_then(|v| v.as_str()) {
             let trimmed: String = sp.trim().chars().take(MAX_SYSTEM_PROMPT_CHARS).collect();
             self.inner.db.set_kv(AI_SYSTEM_PROMPT_DB_KEY, &trimmed);
+        }
+        if let Some(mem_on) = payload.get("memory_enabled").and_then(|v| v.as_bool()) {
+            self.inner.ai_memory.set_memory_enabled(mem_on);
+        }
+        if let Some(learn_on) = payload.get("auto_learn_enabled").and_then(|v| v.as_bool()) {
+            self.inner.ai_memory.set_auto_learn_enabled(learn_on);
         }
         self.save_raw_config(&next);
         Ok(self.get_public_config())
@@ -1515,22 +1716,29 @@ impl AiAgentService {
         step: usize,
         elapsed_ms: u64,
         thought: &str,
+        reasoning: &str,
         action: &str,
         summary: &str,
         error: &str,
         usage: Option<&TokenUsage>,
     ) {
+        let planning_label = if reasoning.trim().is_empty() {
+            "原生工具调用 + 进度账本"
+        } else {
+            "交错深度思考 + 进度账本"
+        };
         let mut g = self.inner.state.lock().unwrap();
         g.model_log.push(json!({
             "step": step,
             "elapsed_ms": elapsed_ms,
             "source": ENGINE_NAME,
-            "planning": "原生工具调用 + 进度账本",
+            "planning": planning_label,
             "control_count": 0,
             "error": error,
             "usage": usage,
             "output": {
                 "thought": thought,
+                "reasoning": reasoning,
                 "action": action,
                 "summary": summary,
             }
@@ -1689,6 +1897,9 @@ impl AiAgentService {
         messages: &[Value],
         tools: &[Value],
     ) -> Result<LlmTurn, String> {
+        let effort = normalize_reasoning_effort(&prof.reasoning_effort);
+        let want_thinking = effort != "off";
+
         if prof.protocol == "openai_codex" {
             if prof.codex_account.trim().is_empty() {
                 return Err("请先在桌面端「AI 操控」中登录并选择 Codex 账号".to_string());
@@ -1696,17 +1907,77 @@ impl AiAgentService {
             if prof.model.trim().is_empty() {
                 return Err("请先拉取并选择 Codex 模型名称".to_string());
             }
-            let body = json!({
-                "model": prof.model,
-                "instructions": sys_prompt,
-                "tools": tools,
-                "input": messages,
-            });
-            let res = self
+            let cap_key = format!("codex::{}", prof.model.to_ascii_lowercase());
+            let codex_unsupported = self
                 .inner
-                .codex
-                .call_responses(&prof.codex_account, &body)
-                .await?;
+                .thinking_caps
+                .lock()
+                .unwrap()
+                .get(&cap_key)
+                .map(|s| s == "unsupported")
+                .unwrap_or(false);
+
+            let res = if want_thinking && !codex_unsupported {
+                let body = json!({
+                    "model": prof.model,
+                    "instructions": sys_prompt,
+                    "tools": tools,
+                    "input": messages,
+                    "reasoning": {
+                        "effort": effective_effort_level(effort),
+                        "summary": "auto",
+                    },
+                    "include": ["reasoning.encrypted_content"],
+                });
+                match self
+                    .inner
+                    .codex
+                    .call_responses(&prof.codex_account, &body)
+                    .await
+                {
+                    Ok(ok_res) => ok_res,
+                    Err(err) if err.contains("400") || err.to_ascii_lowercase().contains("reasoning") => {
+                        self.inner
+                            .thinking_caps
+                            .lock()
+                            .unwrap()
+                            .insert(cap_key, "unsupported".to_string());
+                        let stripped_input: Vec<Value> = messages
+                            .iter()
+                            .filter(|m| m.get("type").and_then(|v| v.as_str()) != Some("reasoning"))
+                            .cloned()
+                            .collect();
+                        let plain_body = json!({
+                            "model": prof.model,
+                            "instructions": sys_prompt,
+                            "tools": tools,
+                            "input": stripped_input,
+                        });
+                        self.inner
+                            .codex
+                            .call_responses(&prof.codex_account, &plain_body)
+                            .await?
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                let stripped_input: Vec<Value> = messages
+                    .iter()
+                    .filter(|m| m.get("type").and_then(|v| v.as_str()) != Some("reasoning"))
+                    .cloned()
+                    .collect();
+                let body = json!({
+                    "model": prof.model,
+                    "instructions": sys_prompt,
+                    "tools": tools,
+                    "input": stripped_input,
+                });
+                self.inner
+                    .codex
+                    .call_responses(&prof.codex_account, &body)
+                    .await?
+            };
+
             let tool_calls = res
                 .tool_calls
                 .into_iter()
@@ -1727,6 +1998,7 @@ impl AiAgentService {
                 .collect();
             return Ok(LlmTurn {
                 assistant_message: Value::Null,
+                codex_reasoning_items: res.reasoning_items,
                 text: res.text,
                 reasoning: res.reasoning,
                 tool_calls,
@@ -1746,19 +2018,96 @@ impl AiAgentService {
 
         if prof.protocol == "anthropic" {
             let url = format!("{}/messages", prof.base_url.trim_end_matches('/'));
+            let cap_key = format!(
+                "ant::{}::{}",
+                prof.base_url.to_ascii_lowercase(),
+                prof.model.to_ascii_lowercase()
+            );
+            let ant_unsupported = self
+                .inner
+                .thinking_caps
+                .lock()
+                .unwrap()
+                .get(&cap_key)
+                .map(|s| s == "unsupported")
+                .unwrap_or(false);
+
+            if want_thinking && !ant_unsupported {
+                let budget = anthropic_thinking_budget(effort);
+                let max_tok = budget + 4096;
+                let mut req = self
+                    .inner
+                    .http
+                    .post(&url)
+                    .header("anthropic-version", "2023-06-01")
+                    .header("anthropic-beta", "interleaved-thinking-2025-05-14")
+                    .header("User-Agent", "LanBridge-Rust/2.5")
+                    .json(&json!({
+                        "model": prof.model,
+                        "max_tokens": max_tok,
+                        "thinking": {
+                            "type": "enabled",
+                            "budget_tokens": budget,
+                        },
+                        "system": sys_prompt,
+                        "tools": tools,
+                        "messages": messages,
+                    }));
+                if !prof.api_key.is_empty() {
+                    req = req.header("x-api-key", &prof.api_key);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| format!("请求 Anthropic 接口失败: {e}"))?;
+                let status = resp.status();
+                let v: Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| format!("解析 Anthropic 响应失败: {e}"))?;
+                if status.is_success() {
+                    return parse_anthropic_turn(&v);
+                }
+                if status.as_u16() == 400 {
+                    self.inner
+                        .thinking_caps
+                        .lock()
+                        .unwrap()
+                        .insert(cap_key, "unsupported".to_string());
+                } else {
+                    return Err(format!("Anthropic 接口错误 ({status}): {v}"));
+                }
+            }
+
+            // Fallback / thinking-off Anthropic request (strip thinking blocks if falling back)
+            let cleaned_msgs: Vec<Value> = messages
+                .iter()
+                .map(|m| {
+                    let mut cloned = m.clone();
+                    if let Some(arr) = cloned.get_mut("content").and_then(|v| v.as_array_mut()) {
+                        arr.retain(|b| {
+                            !matches!(
+                                b.get("type").and_then(|v| v.as_str()),
+                                Some("thinking") | Some("redacted_thinking")
+                            )
+                        });
+                    }
+                    cloned
+                })
+                .collect();
             let mut req = self
                 .inner
                 .http
-                .post(url)
+                .post(&url)
                 .header("anthropic-version", "2023-06-01")
-                .header("User-Agent", "LanBridge-Rust/2.0")
+                .header("User-Agent", "LanBridge-Rust/2.5")
                 .json(&json!({
                     "model": prof.model,
-                    "max_tokens": 2048,
+                    "max_tokens": 4096,
                     "temperature": 0.1,
                     "system": sys_prompt,
                     "tools": tools,
-                    "messages": messages,
+                    "messages": cleaned_msgs,
                 }));
             if !prof.api_key.is_empty() {
                 req = req.header("x-api-key", &prof.api_key);
@@ -1779,39 +2128,145 @@ impl AiAgentService {
         }
 
         let url = format!("{}/chat/completions", prof.base_url.trim_end_matches('/'));
-        let mut oai_msgs = Vec::with_capacity(messages.len() + 1);
-        oai_msgs.push(json!({ "role": "system", "content": sys_prompt }));
-        oai_msgs.extend(messages.iter().cloned());
-
-        let mut req = self
+        let cap_key = format!(
+            "oai::{}::{}",
+            prof.base_url.to_ascii_lowercase(),
+            prof.model.to_ascii_lowercase()
+        );
+        let cached_style = self
             .inner
-            .http
-            .post(url)
-            .header("User-Agent", "LanBridge-Rust/2.0")
-            .json(&json!({
+            .thinking_caps
+            .lock()
+            .unwrap()
+            .get(&cap_key)
+            .cloned();
+
+        let styles: Vec<&'static str> = if want_thinking {
+            candidate_oai_thinking_styles(&prof.base_url, &prof.model, cached_style.as_deref())
+        } else {
+            vec!["off"]
+        };
+
+        let max_tok: u64 = match effort {
+            "high" => 12288,
+            "off" => 4096,
+            _ => 8192,
+        };
+        let omit_temp = want_thinking && model_omits_temperature_when_thinking(&prof.model);
+
+        let mut last_err = String::new();
+        for (idx, style) in styles.iter().enumerate() {
+            let strip_reasoning_hist = *style == "off";
+            let mut oai_msgs = Vec::with_capacity(messages.len() + 1);
+            oai_msgs.push(json!({ "role": "system", "content": sys_prompt }));
+            for m in messages {
+                if strip_reasoning_hist && m.get("reasoning_content").is_some() {
+                    let mut c = m.clone();
+                    if let Some(obj) = c.as_object_mut() {
+                        obj.remove("reasoning_content");
+                    }
+                    oai_msgs.push(c);
+                } else {
+                    oai_msgs.push(m.clone());
+                }
+            }
+
+            let mut body = json!({
                 "model": prof.model,
-                "temperature": 0.1,
-                "max_tokens": 2048,
+                "max_tokens": max_tok,
                 "tools": tools,
                 "tool_choice": "auto",
                 "messages": oai_msgs,
-            }));
-        if !prof.api_key.is_empty() {
-            req = req.bearer_auth(&prof.api_key);
+            });
+            if !omit_temp {
+                body["temperature"] = json!(0.1);
+            }
+            match *style {
+                "reasoning_effort" => {
+                    body["reasoning_effort"] = json!(effective_effort_level(effort));
+                }
+                "deepseek_thinking" => {
+                    body["thinking"] = json!({ "type": "enabled" });
+                }
+                "enable_thinking" => {
+                    body["enable_thinking"] = json!(true);
+                }
+                "chat_template_thinking" => {
+                    body["chat_template_kwargs"] = json!({ "enable_thinking": true });
+                }
+                _ => {}
+            }
+
+            let mut req = self
+                .inner
+                .http
+                .post(&url)
+                .header("User-Agent", "LanBridge-Rust/2.5")
+                .json(&body);
+            if !prof.api_key.is_empty() {
+                req = req.bearer_auth(&prof.api_key);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("请求 OpenAI 兼容接口失败: {e}"))?;
+            let status = resp.status();
+            let v: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("解析模型响应失败: {e}"))?;
+
+            if status.is_success() {
+                if want_thinking {
+                    self.inner
+                        .thinking_caps
+                        .lock()
+                        .unwrap()
+                        .insert(cap_key, (*style).to_string());
+                }
+                return parse_openai_turn(&v);
+            }
+
+            let err_str = format!("模型接口错误 ({status}): {v}");
+            let is_param_rejection = matches!(status.as_u16(), 400 | 422);
+            if is_param_rejection && idx + 1 < styles.len() {
+                last_err = err_str;
+                continue;
+            }
+            // Final safety fallback: if strict validator rejected `reasoning_content` or `temperature` on `"plain"`, retry stripped once.
+            if is_param_rejection {
+                let low_v = v.to_string().to_ascii_lowercase();
+                if low_v.contains("reasoning_content") || low_v.contains("temperature") {
+                    for msg_item in body["messages"].as_array_mut().into_iter().flatten() {
+                        if let Some(obj) = msg_item.as_object_mut() {
+                            obj.remove("reasoning_content");
+                        }
+                    }
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.remove("temperature");
+                    }
+                    let mut retry_req = self
+                        .inner
+                        .http
+                        .post(&url)
+                        .header("User-Agent", "LanBridge-Rust/2.5")
+                        .json(&body);
+                    if !prof.api_key.is_empty() {
+                        retry_req = retry_req.bearer_auth(&prof.api_key);
+                    }
+                    if let Ok(r2) = retry_req.send().await {
+                        let s2 = r2.status();
+                        if let Ok(v2) = r2.json::<Value>().await {
+                            if s2.is_success() {
+                                return parse_openai_turn(&v2);
+                            }
+                        }
+                    }
+                }
+            }
+            return Err(if last_err.is_empty() { err_str } else { err_str });
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("请求 OpenAI 兼容接口失败: {e}"))?;
-        let status = resp.status();
-        let v: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("解析模型响应失败: {e}"))?;
-        if !status.is_success() {
-            return Err(format!("模型接口错误 ({status}): {v}"));
-        }
-        parse_openai_turn(&v)
+        Err(last_err)
     }
 
     async fn run_agent_loop(
@@ -1890,18 +2345,25 @@ impl AiAgentService {
             _ = self.wait_for_stop() => return,
         };
 
+        self.inner.mcp.ensure_ready_for_task().await;
         let is_anthropic = prof.protocol == "anthropic";
         let is_codex = prof.protocol == "openai_codex";
-        let llm_tools = if is_anthropic {
+        let mut llm_tools = if is_anthropic {
             anthropic_tools()
         } else if is_codex {
             openai_tools_to_responses(&openai_tools())
         } else {
             openai_tools()
         };
+        self.inner
+            .mcp
+            .extend_llm_tools(&mut llm_tools, is_anthropic, is_codex);
         let base_sys_prompt = system_instructions(&memory);
+        let cognitive_ctx = self.inner.ai_memory.render_startup_context();
+        let mcp_ctx = self.inner.mcp.render_system_context();
         let guide_index = self.inner.guides.render_index();
         let guide_count = self.inner.guides.list().len();
+        let mcp_tool_count = self.inner.mcp.list_tools().len();
         let custom_sys_prompt = self.get_system_prompt();
         let initial_user_prompt = compose_initial_task_prompt(&custom_sys_prompt, &instruction);
         let mut tracker = TaskTracker::default();
@@ -1911,6 +2373,7 @@ impl AiAgentService {
             }
         }
         let mut all_user_said = instruction.clone();
+        let mut recorded_steers: Vec<String> = Vec::new();
 
         let mut messages: Vec<Value> = if is_anthropic {
             vec![json!({ "role": "user", "content": [{ "type": "text", "text": initial_user_prompt }] })]
@@ -1926,15 +2389,20 @@ impl AiAgentService {
             "已随首条消息注入系统提示词（仅一次）"
         };
         let guide_note = if guide_count == 0 {
-            "无软件提示词"
+            "无技能/提示词".to_string()
         } else {
-            "已附软件提示词索引"
+            format!("已附技能与提示词索引 {guide_count} 份")
         };
+        let mcp_note = if mcp_tool_count == 0 {
+            String::new()
+        } else {
+            format!(" · MCP 工具 {mcp_tool_count} 个")
+        };
+        let think_note = format!("思考档位:{}", normalize_reasoning_effort(&prof.reasoning_effort));
         self.push_log(
             0,
             format!(
-                "原生引擎已就绪（{prompt_note} · {guide_note} {} 份 · 鼠标让位保护 · 双击Esc急停 · 步骤账本与滑动精简）",
-                guide_count
+                "原生引擎已就绪（{think_note} · {prompt_note} · {guide_note}{mcp_note} · 鼠标让位保护 · 双击Esc急停）"
             ),
             "info",
             None,
@@ -1950,6 +2418,7 @@ impl AiAgentService {
             // Inject any live user steering instructions queued since the last turn.
             let steers = self.drain_steer_messages();
             if !steers.is_empty() {
+                recorded_steers.extend(steers.iter().cloned());
                 let combined = steers.join("\n");
                 all_user_said.push('\n');
                 all_user_said.push_str(&combined);
@@ -1970,8 +2439,14 @@ impl AiAgentService {
 
             let loaded_guides = tracker.render_loaded_guides();
             let ledger = tracker.render_ledger();
-            let sys_prompt =
-                compose_system_prompt(&base_sys_prompt, &guide_index, &loaded_guides, &ledger);
+            let sys_prompt = compose_system_prompt(
+                &base_sys_prompt,
+                &cognitive_ctx,
+                &mcp_ctx,
+                &guide_index,
+                &loaded_guides,
+                &ledger,
+            );
 
             let turn_t0 = Instant::now();
             let turn = tokio::select! {
@@ -2014,6 +2489,7 @@ impl AiAgentService {
                 step,
                 turn_ms,
                 &model_thought,
+                turn.reasoning.trim(),
                 if action_names.is_empty() {
                     "完成"
                 } else {
@@ -2034,6 +2510,9 @@ impl AiAgentService {
             }
 
             if is_codex {
+                for r_item in &turn.codex_reasoning_items {
+                    messages.push(r_item.clone());
+                }
                 if !turn.text.trim().is_empty() {
                     messages.push(json!({
                         "role": "assistant",
@@ -2049,18 +2528,7 @@ impl AiAgentService {
                     }));
                 }
             } else {
-                let mut assistant_msg = turn.assistant_message;
-                if !turn.tool_calls.is_empty()
-                    && !turn.reasoning.is_empty()
-                    && (prof.base_url.to_ascii_lowercase().contains("deepseek.com")
-                        || prof.model.to_ascii_lowercase().contains("reasoner"))
-                {
-                    if let Some(obj) = assistant_msg.as_object_mut() {
-                        obj.entry("reasoning_content".to_string())
-                            .or_insert_with(|| json!(turn.reasoning));
-                    }
-                }
-                messages.push(assistant_msg);
+                messages.push(turn.assistant_message);
             }
             if turn.tool_calls.is_empty() {
                 if !final_text.is_empty() {
@@ -2072,10 +2540,77 @@ impl AiAgentService {
                     final_text.to_string()
                 };
                 cu.shutdown().await;
+                self.inner.ai_memory.record_task_episode_sync(
+                    &task_id,
+                    &instruction,
+                    &summary,
+                    "completed",
+                );
+                let had_errors = !tracker.failed_attempts.is_empty();
+                let should_reflect = self.inner.ai_memory.is_memory_enabled()
+                    && self.inner.ai_memory.is_auto_learn_enabled()
+                    && should_trigger_reflection(
+                        &instruction,
+                        &recorded_steers,
+                        step,
+                        had_errors,
+                    );
+                let steps_digest: Vec<String> = if should_reflect {
+                    let mut recent_steps: Vec<String> = self
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap()
+                        .steps_log
+                        .iter()
+                        .filter(|e| e.kind != "thought")
+                        .rev()
+                        .take(16)
+                        .map(|e| {
+                            format!(
+                                "[step {} · {}] {}",
+                                e.step,
+                                e.kind,
+                                summarize_text(&e.text, 120)
+                            )
+                        })
+                        .collect();
+                    recent_steps.reverse();
+                    recent_steps
+                } else {
+                    Vec::new()
+                };
+                let failed_clone = tracker.failed_attempts.clone();
+                let summary_for_reflect = summary.clone();
                 self.finish_task(step, summary, started_at);
+                if should_reflect {
+                    let svc_bg = self.clone();
+                    tokio::spawn(async move {
+                        svc_bg
+                            .run_post_task_reflection(
+                                task_id,
+                                instruction,
+                                recorded_steers,
+                                steps_digest,
+                                failed_clone,
+                                summary_for_reflect,
+                            )
+                            .await;
+                    });
+                }
                 return;
             }
-            if !raw_thought.is_empty() {
+            if !turn.reasoning.trim().is_empty() {
+                self.push_log(
+                    step,
+                    format!(
+                        "[深度思考] {}",
+                        summarize_text(turn.reasoning.trim(), 320)
+                    ),
+                    "thought",
+                    None,
+                );
+            } else if !raw_thought.is_empty() {
                 self.push_log(step, summarize_text(raw_thought, 320), "thought", None);
             }
 
@@ -2125,7 +2660,138 @@ impl AiAgentService {
                         "action",
                         Some("acting"),
                     );
-                    tracker.handle_guides_tool(&self.inner.guides, &tc.arguments)
+                    let g_act = tc
+                        .arguments
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if g_act == "run_script" {
+                        let raw_id = tc
+                            .arguments
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let raw_script = tc
+                            .arguments
+                            .get("script")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let script_args: Vec<String> = tc
+                            .arguments
+                            .get("args")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(String::from))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        match self
+                            .inner
+                            .guides
+                            .validate_skill_script_target(raw_id, raw_script)
+                        {
+                            Err(e) => ToolOutput::err_text(e),
+                            Ok((skill_id, _, _)) => {
+                                let allow_all = { self.inner.state.lock().unwrap().allow_all };
+                                let approved = if allow_all {
+                                    Some(true)
+                                } else {
+                                    let q = format!(
+                                        "即将执行技能包「{skill_id}」的本地辅助脚本（{raw_script}），是否允许？"
+                                    );
+                                    self.request_user_confirmation(step, &action_label, &q)
+                                        .await
+                                };
+                                match approved {
+                                    Some(true) => match self
+                                        .inner
+                                        .guides
+                                        .run_skill_script(raw_id, raw_script, &script_args)
+                                        .await
+                                    {
+                                        Ok(v) => ToolOutput::ok_text(
+                                            serde_json::to_string_pretty(&v)
+                                                .unwrap_or_else(|_| v.to_string()),
+                                        ),
+                                        Err(e) => ToolOutput::err_text(e),
+                                    },
+                                    Some(false) => ToolOutput::err_text(
+                                        "用户已拒绝执行该技能辅助脚本，请改用其他方案".to_string(),
+                                    ),
+                                    None => {
+                                        cu.shutdown().await;
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        tracker.handle_guides_tool(&self.inner.guides, &tc.arguments)
+                    }
+                } else if self.inner.mcp.is_mcp_tool_call(&tc.name) {
+                    self.push_log(
+                        step,
+                        format!("调用 {action_label}"),
+                        "action",
+                        Some("acting"),
+                    );
+                    let allow_all = { self.inner.state.lock().unwrap().allow_all };
+                    let maybe_q = if allow_all {
+                        None
+                    } else {
+                        self.inner.mcp.confirmation_question(&tc.name, &tc.arguments)
+                    };
+                    if let Some(question) = maybe_q {
+                        match self
+                            .request_user_confirmation(step, &action_label, &question)
+                            .await
+                        {
+                            Some(true) => {
+                                tokio::select! {
+                                    res = self.inner.mcp.execute_tool(&tc.name, &tc.arguments) => res,
+                                    _ = self.wait_for_stop() => {
+                                        cu.shutdown().await;
+                                        return;
+                                    }
+                                }
+                            }
+                            Some(false) => ToolOutput::err_text(format!(
+                                "用户已拒绝执行外部 MCP 敏感操作（{question}）"
+                            )),
+                            None => {
+                                cu.shutdown().await;
+                                return;
+                            }
+                        }
+                    } else {
+                        tokio::select! {
+                            res = self.inner.mcp.execute_tool(&tc.name, &tc.arguments) => res,
+                            _ = self.wait_for_stop() => {
+                                cu.shutdown().await;
+                                return;
+                            }
+                        }
+                    }
+                } else if tc.name == "memory" {
+                    self.push_log(
+                        step,
+                        format!("调用 {action_label}"),
+                        "action",
+                        Some("acting"),
+                    );
+                    if let Some(cog_res) = self.inner.ai_memory.handle_tool_call(&tc.arguments) {
+                        match cog_res {
+                            Ok(v) => ToolOutput::ok_text(
+                                serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()),
+                            ),
+                            Err(e) => ToolOutput::err_text(e),
+                        }
+                    } else {
+                        cu.execute_tool(&tc.name, &tc.arguments).await
+                    }
                 } else {
                     self.push_log(
                         step,
@@ -2375,6 +3041,37 @@ impl AiAgentService {
 
         cu.shutdown().await;
         self.inner.gate.disarm();
+    }
+
+    async fn run_post_task_reflection(
+        &self,
+        task_id: String,
+        instruction: String,
+        steers: Vec<String>,
+        steps_digest: Vec<String>,
+        failed_attempts: Vec<String>,
+        summary: String,
+    ) {
+        let (sys_prompt, user_prompt) = self.inner.ai_memory.build_reflection_prompts(
+            &instruction,
+            &steers,
+            &steps_digest,
+            &failed_attempts,
+            &summary,
+        );
+        let Ok(raw_reply) = self.call_text_model(&sys_prompt, &user_prompt, None).await else {
+            return;
+        };
+        if self
+            .inner
+            .ai_memory
+            .apply_reflection_response(&task_id, &raw_reply)
+            .is_ok()
+        {
+            self.inner
+                .bus
+                .publish("ai_config_updated", &self.get_public_config());
+        }
     }
 }
 
@@ -2758,9 +3455,21 @@ impl TaskTracker {
                     },
                 }
             }
+            "read_resource" => {
+                let raw_id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let raw_res = args.get("resource").and_then(|v| v.as_str()).unwrap_or("");
+                match store.read_resource(raw_id, raw_res) {
+                    Ok(v) => ToolOutput::ok_text(
+                        serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()),
+                    ),
+                    Err(e) => ToolOutput::err_text(e),
+                }
+            }
             other => ToolOutput {
                 is_error: true,
-                text: format!("未知 guides action：{other}（仅支持 list / read）"),
+                text: format!(
+                    "未知 guides action：{other}（支持 list / read / read_resource / run_script）"
+                ),
                 jpeg_images: Vec::new(),
             },
         }
@@ -3041,7 +3750,7 @@ fn prune_codex_images(messages: &mut [Value], keep: usize) {
     }
 }
 
-fn compact_old_codex_texts(messages: &mut [Value], keep_recent: usize, keep_chars: usize) {
+fn compact_old_codex_texts(messages: &mut Vec<Value>, keep_recent: usize, keep_chars: usize) {
     if messages.len() <= keep_recent {
         return;
     }
@@ -3057,6 +3766,13 @@ fn compact_old_codex_texts(messages: &mut [Value], keep_recent: usize, keep_char
             }
         }
     }
+    // Drop ancient encrypted reasoning items beyond the active sliding window to bound token growth.
+    let mut idx = 0usize;
+    messages.retain(|m| {
+        let keep = idx >= cutoff || m.get("type").and_then(|v| v.as_str()) != Some("reasoning");
+        idx += 1;
+        keep
+    });
 }
 
 fn compact_old_openai_texts(messages: &mut [Value], keep_recent: usize, keep_chars: usize) {
@@ -3065,7 +3781,14 @@ fn compact_old_openai_texts(messages: &mut [Value], keep_recent: usize, keep_cha
     }
     let cutoff = messages.len() - keep_recent;
     for msg in &mut messages[..cutoff] {
-        if msg.get("role").and_then(|v| v.as_str()) != Some("tool") {
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        if role == "assistant" {
+            if let Some(obj) = msg.as_object_mut() {
+                obj.remove("reasoning_content");
+            }
+            continue;
+        }
+        if role != "tool" {
             continue;
         }
         if let Some(txt) = msg.get("content").and_then(|v| v.as_str()) {
@@ -3117,6 +3840,7 @@ struct ParsedToolCall {
 #[derive(Debug, Clone)]
 struct LlmTurn {
     assistant_message: Value,
+    codex_reasoning_items: Vec<Value>,
     text: String,
     reasoning: String,
     tool_calls: Vec<ParsedToolCall>,
@@ -3164,6 +3888,14 @@ fn describe_tool_call_brief(tc: &ParsedToolCall) -> String {
             let more = if steps.len() > 4 { " → …" } else { "" };
             return format!("{base}({}步: {}{more})", steps.len(), preview.join(" → "));
         }
+    }
+    if let Some(q) = args
+        .get("query")
+        .or_else(|| args.get("person"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return format!("{base}({})", summarize_text(q.trim(), 24));
     }
     if let Some(id) = args
         .get("id")
@@ -3318,14 +4050,19 @@ fn parse_openai_turn(resp: &Value) -> Result<LlmTurn, String> {
     let assistant_message = if tool_calls.is_empty() {
         json!({ "role": "assistant", "content": text })
     } else {
-        json!({
+        let mut m = json!({
             "role": "assistant",
             "content": if text.is_empty() { Value::Null } else { Value::String(text.clone()) },
             "tool_calls": msg.get("tool_calls").cloned().unwrap_or_else(|| json!([])),
-        })
+        });
+        if !reasoning.is_empty() {
+            m["reasoning_content"] = json!(reasoning);
+        }
+        m
     };
     Ok(LlmTurn {
         assistant_message,
+        codex_reasoning_items: Vec::new(),
         text,
         reasoning,
         tool_calls,
@@ -3391,6 +4128,7 @@ fn parse_anthropic_turn(resp: &Value) -> Result<LlmTurn, String> {
         split_think_and_text(&texts.join("\n"), &reasonings.join("\n"));
     Ok(LlmTurn {
         assistant_message: json!({ "role": "assistant", "content": blocks }),
+        codex_reasoning_items: Vec::new(),
         text: clean_text,
         reasoning: merged_reasoning,
         tool_calls,
@@ -3768,13 +4506,173 @@ mod tests {
 
         let sys = compose_system_prompt(
             "BASE_PROMPT",
+            "【人物关系】- **老张**：微信张伟",
+            "【MCP服务】fetch",
             &store.render_index(),
             &tr.render_loaded_guides(),
             &tr.render_ledger(),
         );
         assert!(sys.contains("BASE_PROMPT"));
+        assert!(sys.contains("老张"));
+        assert!(sys.contains("MCP服务"));
         assert!(sys.contains("先点托盘唤醒微信"));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn interleaved_thinking_preserves_reasoning_content_across_tool_turns_and_compacts_ancient() {
+        // 1. Third-party OpenAI-compatible gateway response (e.g. flyrouter / local qwen) with reasoning_content + tool_calls
+        let resp = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "reasoning_content": "先检查当前窗口焦点是否在 WeGame，不能盲点。",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "computer",
+                            "arguments": "{\"action\":\"list_windows\"}"
+                        }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 120, "completion_tokens": 45, "total_tokens": 165 }
+        });
+        let turn = parse_openai_turn(&resp).unwrap();
+        assert_eq!(turn.reasoning, "先检查当前窗口焦点是否在 WeGame，不能盲点。");
+        assert_eq!(
+            turn.assistant_message["reasoning_content"],
+            "先检查当前窗口焦点是否在 WeGame，不能盲点。"
+        );
+
+        // 2. Inline <think>...</think> from local GGUF / Qwen / DeepSeek also preserved on tool turns!
+        let resp_inline = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "<think>发现弹窗遮挡，应先按 Esc 关闭</think>准备关闭遮挡弹窗",
+                    "tool_calls": [{
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {
+                            "name": "computer",
+                            "arguments": "{\"action\":\"key\",\"text\":\"esc\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+        let turn2 = parse_openai_turn(&resp_inline).unwrap();
+        assert_eq!(turn2.text, "准备关闭遮挡弹窗");
+        assert_eq!(turn2.reasoning, "发现弹窗遮挡，应先按 Esc 关闭");
+        assert_eq!(
+            turn2.assistant_message["reasoning_content"],
+            "发现弹窗遮挡，应先按 Esc 关闭"
+        );
+
+        // 3. Sliding compaction drops ancient `reasoning_content` while keeping recent active turns intact!
+        let mut history = vec![
+            turn.assistant_message.clone(),
+            json!({ "role": "tool", "tool_call_id": "call_1", "content": "window list..." }),
+            turn2.assistant_message.clone(),
+            json!({ "role": "tool", "tool_call_id": "call_2", "content": "pressed esc" }),
+        ];
+        compact_old_openai_texts(&mut history, 2, 20);
+        assert!(history[0].get("reasoning_content").is_none());
+        assert_eq!(
+            history[2]["reasoning_content"],
+            "发现弹窗遮挡，应先按 Esc 关闭"
+        );
+    }
+
+    #[tokio::test]
+    async fn adaptive_thinking_fallback_recovers_from_400_and_caches_working_style() {
+        use axum::{extract::State as AxState, http::StatusCode as AxStatus, routing::post, Json, Router};
+
+        #[derive(Clone, Default)]
+        struct GateMock {
+            reqs: Arc<Mutex<Vec<Value>>>,
+        }
+
+        async fn handler(
+            AxState(st): AxState<GateMock>,
+            Json(body): Json<Value>,
+        ) -> (AxStatus, Json<Value>) {
+            st.reqs.lock().unwrap().push(body.clone());
+            // Simulate a gateway that rejects `reasoning_effort` with 400, but accepts `thinking: {"type": "enabled"}`!
+            if body.get("reasoning_effort").is_some() {
+                return (
+                    AxStatus::BAD_REQUEST,
+                    Json(json!({ "error": "unknown field reasoning_effort" })),
+                );
+            }
+            (
+                AxStatus::OK,
+                Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "完成",
+                            "reasoning_content": "通过 thinking 对象成功开启深度思考"
+                        }
+                    }]
+                })),
+            )
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_state = GateMock::default();
+        let app = Router::new()
+            .route("/v1/chat/completions", post(handler))
+            .with_state(mock_state.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!("lanbridge_think_fb_{}", Uuid::new_v4().simple()));
+        let db = Database::open(tmp.clone()).unwrap();
+        let bus = EventBus::new(16);
+        let clip = crate::clipboard::ClipboardService::new(false, db.clone(), bus.clone());
+        let remote = RemoteDesktopService::new(db.clone(), clip, false);
+        let svc = AiAgentService::new(db, remote, bus);
+
+        let prof = AiProfile {
+            id: "p1".to_string(),
+            name: "FlyRouter DeepSeek".to_string(),
+            protocol: "openai_chat".to_string(),
+            base_url: format!("http://{addr}/v1"),
+            model: "deepseek-v4.1-flash".to_string(),
+            api_key: "sk-test".to_string(),
+            codex_account: String::new(),
+            coord_mode: "auto".to_string(),
+            reasoning_effort: "high".to_string(),
+        };
+
+        // Call 1: probes `reasoning_effort` (400) -> falls back to `deepseek_thinking` (200) and caches!
+        let t1 = svc
+            .call_llm_tools(&prof, "sys", &[json!({"role":"user","content":"hi"})], &[])
+            .await
+            .unwrap();
+        assert_eq!(t1.reasoning, "通过 thinking 对象成功开启深度思考");
+        assert_eq!(mock_state.reqs.lock().unwrap().len(), 2);
+
+        // Call 2: hits cached `deepseek_thinking` directly in 1 single request!
+        let _t2 = svc
+            .call_llm_tools(&prof, "sys", &[json!({"role":"user","content":"hi2"})], &[])
+            .await
+            .unwrap();
+        assert_eq!(mock_state.reqs.lock().unwrap().len(), 3);
+        assert_eq!(
+            mock_state.reqs.lock().unwrap()[2]["thinking"]["type"],
+            "enabled"
+        );
+        assert_eq!(mock_state.reqs.lock().unwrap()[2]["max_tokens"], 12288);
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

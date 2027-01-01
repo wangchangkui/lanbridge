@@ -803,6 +803,11 @@ async fn security_hardening_csrf_pin_lockdown_headers_and_proxy_v1() {
         (Method::POST, "/api/ai/config"),
         (Method::GET, "/api/ai/guides"),
         (Method::POST, "/api/ai/guides/open"),
+        (Method::GET, "/api/ai/skills"),
+        (Method::POST, "/api/ai/skills/open"),
+        (Method::GET, "/api/ai/mcp"),
+        (Method::POST, "/api/ai/mcp"),
+        (Method::POST, "/api/ai/mcp/reload"),
         (Method::POST, "/api/ai/models"),
         (Method::POST, "/api/ai/test"),
     ] {

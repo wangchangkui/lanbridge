@@ -14,7 +14,7 @@
 
 只在被连接的电脑上安装 LanBridge。**传文件、同步剪贴板和手动远控都不需要配置 AI。**
 
-> **[v2.3.2](https://github.com/wangchangkui/lanbridge/releases/tag/v2.3.2) 纯 Rust 跨平台桌面端与操控引擎，新增桌面端网页访问密码门禁与公网穿透安全加固**。升级后请重启电脑端。
+> **[v2.5.0](https://github.com/wangchangkui/lanbridge/releases/tag/v2.5.0) 新增全协议交错深度思考（Interleaved Thinking）、纯 Rust 原生 MCP 客户端（`stdio` + `Streamable HTTP / SSE`）与兼容开源 `SKILL.md` 生态的渐进式技能引擎**。升级后请重启电脑端。
 
 [安装与连接](#安装与连接) · [手机 AI 操控](#手机-ai-操控) · [常用功能](#常用功能) · [数据与权限](#数据与权限) · [常见问题](#常见问题) · [开发与部署](#开发与部署)
 

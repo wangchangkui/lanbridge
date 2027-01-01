@@ -2688,7 +2688,7 @@ dependencies = [
 
 [[package]]
 name = "lanbridge-core"
-version = "2.3.2"
+version = "2.5.0"
 dependencies = [
  "arboard",
  "axum",
@@ -2728,7 +2728,7 @@ dependencies = [
 
 [[package]]
 name = "lanbridge-desktop"
-version = "2.3.2"
+version = "2.5.0"
 dependencies = [
  "fs2",
  "lanbridge-core",
@@ -2758,7 +2758,7 @@ dependencies = [
 
 [[package]]
 name = "lanbridge-server"
-version = "2.3.2"
+version = "2.5.0"
 dependencies = [
  "lanbridge-core",
  "tokio",
@@ -2766,7 +2766,7 @@ dependencies = [
 
 [[package]]
 name = "lanbridge-shot"
-version = "2.3.2"
+version = "2.5.0"
 dependencies = [
  "image",
  "lanbridge-core",
@@ -4615,7 +4615,7 @@ dependencies = [
 
 [[package]]
 name = "skyshot-engine"
-version = "2.3.2"
+version = "2.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

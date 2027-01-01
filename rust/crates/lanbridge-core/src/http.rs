@@ -334,6 +334,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/ai/config", get(api_ai_config_get).post(api_ai_config_post))
         .route("/api/ai/guides", get(api_ai_guides_get))
         .route("/api/ai/guides/open", post(api_ai_guides_open))
+        .route("/api/ai/skills", get(api_ai_guides_get))
+        .route("/api/ai/skills/open", post(api_ai_guides_open))
+        .route("/api/ai/mcp", get(api_ai_mcp_locked).post(api_ai_mcp_locked))
+        .route("/api/ai/mcp/*path", get(api_ai_mcp_locked).post(api_ai_mcp_locked))
         .route("/api/ai/models", post(api_ai_models))
         .route("/api/ai/test", post(api_ai_test))
         .route("/api/ai/status", get(api_ai_status))
@@ -1802,6 +1806,10 @@ async fn api_ai_guides_get() -> Response {
 }
 
 async fn api_ai_guides_open() -> Response {
+    desktop_only_forbidden()
+}
+
+async fn api_ai_mcp_locked() -> Response {
     desktop_only_forbidden()
 }
 

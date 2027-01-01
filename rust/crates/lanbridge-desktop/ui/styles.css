@@ -1229,3 +1229,127 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .guide-chip:hover svg {
   color: var(--color-primary);
 }
+
+.guide-chip-learned {
+  border-color: #bfdbfe;
+  background: #f0f7ff;
+  color: #1d4ed8;
+}
+
+.mem-toggles-box {
+  border: 1px solid var(--color-border);
+  border-radius: 9px;
+  background: var(--color-background);
+  overflow: hidden;
+  margin-bottom: 10px;
+}
+
+.mem-toggles-box .setting-row {
+  padding: 9px 12px;
+}
+
+.mem-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+  gap: 7px;
+  margin-bottom: 4px;
+}
+
+.mem-stat-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background);
+}
+
+.mem-stat-label {
+  font-size: 11px;
+  color: var(--color-muted-foreground);
+}
+
+.mem-stat-val {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-foreground);
+}
+
+.mcp-server-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.mcp-server-list[hidden],
+.mcp-editor-box[hidden] {
+  display: none;
+}
+
+.mcp-srv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background);
+}
+
+.mcp-srv-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.mcp-srv-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mcp-srv-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-foreground);
+}
+
+.mcp-srv-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--color-muted-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mcp-srv-err {
+  color: var(--color-danger);
+}
+
+.mcp-editor-box {
+  margin-top: 8px;
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background);
+}
+
+.mcp-editor-box .field-label {
+  margin-top: 0;
+}
+
+.mcp-json-textarea {
+  height: auto;
+  min-height: 140px;
+  max-height: 260px;
+  padding: 8px 10px;
+  font-family: Consolas, "SF Mono", Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
+  user-select: text;
+}

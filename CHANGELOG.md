@@ -2,6 +2,30 @@
 
 All notable changes to **LanBridge** will be documented in this file.
 
+## [v2.5.0] - 2027-01-01
+
+### 全协议交错深度思考（Interleaved Thinking）、纯 Rust 原生 MCP 客户端与标准 `SKILL.md` 技能引擎
+- **全协议跨工具轮次交错深度思考（Interleaved Thinking）**：
+  - 每个 AI 模型配置支持独立设定深度思考强度（`自动推荐` / `高强度` / `中等` / `轻量` / `关闭`），原生适配 `OpenAI / DeepSeek / Qwen`（`reasoning_effort` / `thinking` / `enable_thinking` + 动态扩容 `max_tokens` 至 8K–12K + 跨工具调用轮次完整保留 `reasoning_content`）、`Anthropic`（`interleaved-thinking` + `budget_tokens` + `thinking/signature` 块保持）及 `OpenAI Codex`（`reasoning.effort` + `store: false` 下 `reasoning.encrypted_content` 回放）。
+  - 内置 `HTTP 400` 自适应思考能力探测与内存缓存，对不支持扩展思考参数的模型零报错无感降级；网页端「模型推理详情」独立展示每一步完整深度思考过程。
+- **纯 Rust 原生 MCP 客户端（GUI + API 双模协同）**：
+  - 新增 `ai_mcp` 模块（`<data_dir>/ai-mcp/mcp.json`），100% 兼容 Claude Desktop / Cursor `mcpServers` 配置格式，零第三方 SDK 原生支持本地 `stdio`（Windows `CREATE_NO_WINDOW` 无黑框静默运行 + `.cmd/.exe` 自动解析 + 断线重连）与远程 `Streamable HTTP (2025-03-26)` / `HTTP+SSE (2024-11-05)` 双传输。
+  - 自适应工具挂载（$\le 24$ 个外部工具直接挂载，$> 24$ 个自动切换 `mcp` 按需检索网关防上下文膨胀）；MCP 配置管理严格锁定宿主机桌面端（HTTP 远端返回 `403`）。
+- **兼容开源 `SKILL.md` 生态的三级渐进式技能引擎**：
+  - 新增 `<data_dir>/ai-skills/<skill>/SKILL.md` 标准技能包目录支持（100% 向下兼容 `data/ai-prompts/` 现有全部单文件提示词与 `learned/` 自学习指南），支持按需读取 `references/` 参考文档与受控执行受信任 `scripts/` 辅助脚本（AI 自学习 `learned/` 目录严格禁止执行脚本）。
+
+## [v2.4.0] - 2026-12-31
+
+### 四层跨任务认知记忆（人物关系画像 + 中文 FTS5 情景检索）与任务后技能自学习闭环
+- **定长透明核心画像（`data/ai-memory/`）**：
+  - 新增 `CONTACTS.md`（人物关系与微信/飞书/邮箱备注映射，上限 2,500 字）、`USER.md`（主人偏好与工作习惯，上限 1,500 字）与 `MEMORY.md`（本机环境与常用路径事实，上限 2,000 字）三份可读可改 Markdown 档案；空档案零 Token 开销，写入严格校验字数上限并自动脱敏密码与密钥。
+- **6 小时跨任务连续记忆桥 + 中文混合分词 SQLite `FTS5` 检索**：
+  - 新任务启动自动附带最近 6 小时内最多 4 条历史任务摘要，无缝消解“刚才那个人 / 刚才那个文件”跨任务指代。
+  - 新增 `ai_memory_episodes`（保留最近 500 条）与内置 CJK 单字 + 二元词组（Bigram）混合分词 `FTS5` 全文索引，扩展 `memory` 工具支持 `search_history`、`remember_person`、`remember_fact`、`read_profile`、`update_profile`，毫秒级 BM25 精准召回 2~4 字中文人名与过往事项。
+- **任务后异步反思与 `learned/` 软件技能自进化**：
+  - 任务完成且具备学习信号（涉及人物/偏好、用户中途 `steer` 纠正、≥ 4 步复杂任务或错误恢复）时，后台异步发起零截图纯文本轻量复盘，自动增量合并 `CONTACTS.md` / `USER.md` 并沉淀软件避坑指南至独立子目录 `data/ai-prompts/learned/*.md`（物理隔离手写提示词）。
+  - 桌面端「AI 操控」新增「跨任务记忆与自学习」透明管理卡片，支持独立开关、实时查看各档案字数/条目统计、一键打开记忆目录及一键清空自学习数据。
+
 ## [v2.3.2] - 2026-12-31
 
 ### 网页访问密码门禁、桌面端本地安全管理与公网穿透（FRP / 反向代理）安全加固

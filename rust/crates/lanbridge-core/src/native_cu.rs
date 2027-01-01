@@ -2706,12 +2706,14 @@ pub fn system_instructions(memory: &MemoryStore) -> String {
 工作原则（防重复、少走弯路、可验证）：
 1. **多步任务先建清单与备选笔记**：第一步先调用 `plan` 工具（`action: "set"`）拆解子目标；若从网页/表格读取了多项候选数据（如 Top 1~4 推荐项或待办条目），**立刻把完整候选列表写进对应 `plan` 步骤的 `note` 中**（这样即使早期截图与输出被滑动窗口精简，关键备选数据也绝不丢失）。每完成一个子目标且亲眼验证成功（读到内容/看到画面/状态变化）后，立刻用 `plan` 标记 `status: "done"`；**已标记 done 的步骤绝对不要重复执行**。若某种做法失败，换新方法，**严禁对同一坐标或失败命令原样死循环重试**。
 2. **先查现有窗口再打开应用**：不确定应用是否已开或在哪块屏幕时，先调 `computer.list_windows` 查看全部可见窗口；已开则用 `focus_app` 切换，未开再用 `open`（自动搜索开始菜单、系统应用目录与桌面快捷方式）。
-3. **优先复用记忆与专属指南**：若下方已记住的工作流能完成任务，直接用 `run_script` 传 `workflow` 回放；若下方列出了匹配的软件/页面提示词，先用 `guides`（`action: "read"`）读取要点再操作（若与实际界面不符以当前画面为准）。
+3. **优先复用 MCP、标准 Skill 与专属指南**：若系统已挂载外部 MCP 工具（`mcp__*` 或 `mcp` 网关）或带辅助脚本的 `Skill` 包（`[Skill包·含可执行脚本]`），能够直接在后台完成网页抓数、API 查询或本地文件处理时，**优先走 MCP 或 Skill 脚本秒级获取精准结构化数据**，再配合 `computer` 原生键鼠操控没有 API 的封闭软件或游戏窗口；若下方列出了匹配的技能或软件提示词，先用 `guides(action="read")` 读取要点再操作（若与实际界面不符以当前画面为准）。
 4. **文本优先于截图**：先用 `ui_tree`、`find`、`click_text`、`wait_for`、`pixel`（原生无障碍树 + 本机系统 OCR，连自绘界面也会在 `ui_tree` 中自动附上 OCR 文本坐标）。只在需要看整体视觉布局、图标或图片时才调 `screenshot`。
 5. **分栏滚动与长列表核实**：在分栏界面（如左侧分类/物品菜单 + 右侧详情）或自绘列表中滚动查找时，**必须在 `scroll` 中显式传入目标列表区域内部的 `coordinate: [x, y]`**，并核对工具返回的「目标区域画面是否发生滚动变化」反馈。若提示画面未变化，说明鼠标未悬停在可滚动列表上或已到底/顶——先修正列表 `coordinate` 再判断目标是否存在，切勿盲目放弃。
 6. **批量执行**：已知连续确定性步骤放进一次 `run_script`（`steps` 数组），支持 `save_as` + `"$var"`、每步 `optional`/`retry`。
 7. **多屏（主屏/副屏）协同**：`list_windows` 会列出所有屏幕尺寸及每个窗口所在的屏幕编号（如 `[屏2]`）。目标在副屏时默认**原地操作**（不要随意挪动用户的双屏窗口布局）：`focus_app`、`find`、`click_text` 原生支持跨屏；`screenshot` 会自动截取焦点窗口所在屏幕（也可传 `monitor: 2` 查看指定副屏），基于该截图点击或滚动时直接传该屏局部坐标 `[0..宽, 0..高]`，底层自动换算偏移。仅在用户要求移屏时才调用 `move_window`。
 8. **诚实汇报**：结束前核对 `plan` 中每个子目标是否真正完成；已完成项说明实际验证到的结果，若某项确实无法完成（如材料不足/未登录）必须如实说明原因，绝不编造未执行成功的操作。
+9. **跨任务人物与记忆检索**：遇到指代人物或过往事项（如“发给老张”“找刚才那个人/上次的文件”），先查看系统上下文中的「人物关系与通讯录 (CONTACTS.md)」与「近期跨任务上下文」；若未命中，先调 `memory(action="search_history", query="关键词")` 检索历史记忆，切勿盲目猜测。当用户在指令中明确交代新的人物称呼映射、个人偏好或固定路径时，调用 `memory(action="remember_person")` 或 `memory(action="remember_fact")` 持久化（严禁写入任何密码或密钥）。
+10. **深度推演闭环（观察 → 假设 → 验证）**：每次执行会改变界面的操作前，先在思考中核对「目标窗口是否已聚焦、是否存在登录框/弹窗遮挡、预期点击后会发生什么状态变化」；动作返回后立即核对控件树或画面是否出现预期变化，确认生效后再将 `plan` 步骤标为 `done`。若连续两次操作未产生预期变化，立即在思考中否定原假设并切换路径（改用快捷键、系统托盘唤醒、MCP/Skill 工具或本机 OCR），绝不机械重复原动作。
 
 {}"#,
         memory.prompt_instructions()
@@ -2773,8 +2775,19 @@ fn memory_schema() -> Value {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["list", "save_workflow", "get_workflow", "delete_workflow", "note", "notes", "forget_note"]
+                "enum": [
+                    "search_history", "read_profile", "remember_person", "remember_fact", "update_profile",
+                    "list", "save_workflow", "get_workflow", "delete_workflow", "note", "notes", "forget_note"
+                ],
+                "description": "search_history=全文检索历史任务与人物上下文；remember_person=记录人物姓名/昵称与微信/飞书/邮箱备注关系；remember_fact=记录主人偏好(target=user)或本机环境事实(target=memory)；read_profile/update_profile=读取或合并覆盖 USER.md/CONTACTS.md/MEMORY.md；其余动作为工作流管理"
             },
+            "query": { "type": "string", "description": "search_history 必填搜索词（支持中文人名、软件名、事项）" },
+            "limit": { "type": "integer", "description": "search_history 返回条数（默认 5）" },
+            "target": { "type": "string", "enum": ["user", "contacts", "memory", "all"], "description": "档案类型：user(主人画像)、contacts(人物关系)、memory(环境事实)" },
+            "person": { "type": "string", "description": "remember_person 必填：人物称呼或姓名（如 老张、王总）" },
+            "detail": { "type": "string", "description": "remember_person 必填：平台备注名、身份关系或沟通习惯" },
+            "fact": { "type": "string", "description": "remember_fact 必填：要记住的偏好或本机事实" },
+            "content": { "type": "string", "description": "update_profile 必填：合并浓缩后的完整档案内容" },
             "name": { "type": "string" },
             "from": { "type": "string", "description": "save_workflow 来源 recent.* 工作流名" },
             "description": { "type": "string" },
@@ -2823,16 +2836,29 @@ fn guides_schema() -> Value {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["list", "read"],
-                "description": "list=按可选关键字列出提示词指南目录；read=按 id 读取指定软件/页面的提示词正文"
+                "enum": ["list", "read", "read_resource", "run_script"],
+                "description": "list=按可选关键字列出技能包与提示词目录；read=按 id 读取 SKILL.md 或软件提示词正文（自动固定在上下文中并列出附属资源/脚本）；read_resource=按需读取 Skill 包内 references/ 等附属参考文档；run_script=在后台静默执行受信任 Skill 包 scripts/ 下的辅助脚本"
             },
             "id": {
                 "type": "string",
-                "description": "action=read 时必填，例如 wechat 或 web/feishu"
+                "description": "技能或提示词 id（action=read/read_resource/run_script 时必填，例如 wechat、三角洲/三角洲行动 或 skill/my-skill）"
             },
             "query": {
                 "type": "string",
                 "description": "action=list 时可选，按名称/匹配词/简介筛选"
+            },
+            "resource": {
+                "type": "string",
+                "description": "action=read_resource 时必填：技能包内部参考文档相对路径（如 references/api.md）"
+            },
+            "script": {
+                "type": "string",
+                "description": "action=run_script 时必填：受信任技能包 scripts/ 下的脚本相对路径（如 scripts/fetch.py）"
+            },
+            "args": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "action=run_script 时可选：传给辅助脚本的命令行参数列表"
             }
         },
         "required": ["action"]
@@ -2861,7 +2887,7 @@ pub fn openai_tools() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "guides",
-                "description": "只读查询并加载 data/ai-prompts/ 下的软件/页面专属操作提示词。读取后正文会自动固定在本任务系统上下文中，不会因历史消息精简而丢失。",
+                "description": "渐进式标准 Skill 技能包（ai-skills/*/SKILL.md）与软件提示词（ai-prompts/）工具：支持 list、read（读取正文并固定防遗忘）、read_resource（按需读取 references/ 参考资料）与 run_script（静默执行受信任技能 scripts/ 脚本）。",
                 "parameters": guides_schema()
             }
         }),
@@ -2869,7 +2895,7 @@ pub fn openai_tools() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "memory",
-                "description": "管理跨会话保存的工作流与应用备注（自动脱敏密码）。",
+                "description": "跨任务认知记忆与工作流存储：支持 search_history（全文检索历史任务与人物线索）、remember_person（记录人物称呼与微信/飞书备注映射）、remember_fact / read_profile / update_profile（维护主人画像与环境事实）及工作流回放管理（自动脱敏密码）。",
                 "parameters": memory_schema()
             }
         }),
@@ -2890,12 +2916,12 @@ pub fn anthropic_tools() -> Vec<Value> {
         }),
         json!({
             "name": "guides",
-            "description": "只读查询并加载 data/ai-prompts/ 下的软件/页面专属操作提示词。读取后正文会自动固定在本任务系统上下文中，不会因历史消息精简而丢失。",
+            "description": "渐进式标准 Skill 技能包（ai-skills/*/SKILL.md）与软件提示词（ai-prompts/）工具：支持 list、read（读取正文并固定防遗忘）、read_resource（按需读取 references/ 参考资料）与 run_script（静默执行受信任技能 scripts/ 脚本）。",
             "input_schema": guides_schema()
         }),
         json!({
             "name": "memory",
-            "description": "管理跨会话保存的工作流与应用备注（自动脱敏密码）。",
+            "description": "跨任务认知记忆与工作流存储：支持 search_history（全文检索历史任务与人物线索）、remember_person（记录人物称呼与微信/飞书备注映射）、remember_fact / read_profile / update_profile（维护主人画像与环境事实）及工作流回放管理（自动脱敏密码）。",
             "input_schema": memory_schema()
         }),
     ]
