@@ -125,18 +125,45 @@ pub trait Pointer: Send + Sync {
     /// Puts it there at once, to keep up with a drag.
     fn lead(&self, x: i32, y: i32);
     fn tap(&self);
+    fn tap_kind(&self, button: &str) {
+        let _ = button;
+        self.tap();
+    }
+    fn fade_out(&self) {}
     /// What it covers right now.
     fn covers(&self) -> Vec<Rect>;
     /// Keeps it out of pictures of the screen while the model's is taken.
     fn unseen(&self, on: bool);
 }
 
-/// The title of the cursor's window. It isn't in anyone's way, so it doesn't count as ours.
+/// The title of the cursor's window. It isn't in anyone's way, so it isn't counted as an app window.
 pub const POINTER_TITLE: &str = "SkyShot cursor";
 static POINTER: std::sync::OnceLock<Box<dyn Pointer>> = std::sync::OnceLock::new();
 
 pub fn set_pointer(p: impl Pointer + 'static) {
     let _ = POINTER.set(Box::new(p));
+}
+
+/// Lazily initializes the built-in pure-Rust native neon aurora cursor & click ripple overlay.
+pub fn ensure_default_pointer() {
+    #[cfg(windows)]
+    {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            if POINTER.get().is_none() {
+                if let Some(p) = crate::pointer_fx::win32_overlay::Win32AuroraPointer::spawn() {
+                    set_pointer(p);
+                }
+            }
+        });
+    }
+}
+
+/// Smoothly fades out the AI cursor aura when a task finishes or stops.
+pub fn fade_pointer() {
+    if let Some(p) = pointer() {
+        p.fade_out();
+    }
 }
 
 pub(crate) fn pointer() -> Option<&'static dyn Pointer> {

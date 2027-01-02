@@ -103,7 +103,6 @@
             </div>
             <div class="metric-main" id="ovRemoteMeta">—</div>
             <div class="card-foot-row">
-              <span class="muted-text" id="ovRemoteEngine">rust-webrtc-h264</span>
               <button type="button" class="text-btn" id="btnOpenRemoteFromOv">打开远控</button>
             </div>
           </div>
@@ -285,38 +284,76 @@
           <div class="feature-prompts-section">
             <div class="feature-prompts-head">
               <div class="feature-prompts-title-wrap">
-                <span class="feature-prompts-title">技能包与提示词 (Skills)</span>
-                <span class="pill pill-neutral" id="aiGuidesCount">0 份</span>
+                <span class="feature-prompts-title">技能包与提示词</span>
+                <span class="pill pill-neutral" id="aiGuidesCount" role="status" aria-atomic="true">0 份</span>
               </div>
-              <div class="split-menu" id="aiGuidesMenuWrap">
-                <button type="button" class="btn-outline btn-sm split-menu-main" id="btnOpenGuidesDir">
-                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-                  <span>打开目录</span>
+              <div class="feature-prompts-actions">
+                <button type="button" class="btn-outline btn-sm" id="btnBrowseSkills">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                  <span>浏览与检索</span>
                 </button>
-                <button type="button" class="btn-outline btn-sm split-menu-toggle" id="btnGuidesMenuToggle" aria-haspopup="menu" aria-expanded="false" aria-label="更多技能与提示词操作">
-                  <svg class="split-chevron" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
-                </button>
-                <div class="dropdown-menu" id="aiGuidesDropdown" role="menu" hidden>
-                  <button type="button" class="dropdown-item" role="menuitem" id="menuOpenSkillsExplorer">
-                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
-                    <span>打开 Skills 技能包目录 (SKILL.md)</span>
-                  </button>
-                  <button type="button" class="dropdown-item" role="menuitem" id="menuOpenGuidesExplorer">
+                <div class="split-menu" id="aiGuidesMenuWrap">
+                  <button type="button" class="btn-outline btn-sm split-menu-main" id="btnOpenGuidesDir">
                     <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-                    <span>打开提示词目录 (ai-prompts)</span>
+                    <span>打开目录</span>
                   </button>
-                  <button type="button" class="dropdown-item" role="menuitem" id="menuRefreshGuides">
-                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-                    <span>刷新列表</span>
+                  <button type="button" class="btn-outline btn-sm split-menu-toggle" id="btnGuidesMenuToggle" aria-haspopup="menu" aria-expanded="false" aria-label="更多技能与提示词操作">
+                    <svg class="split-chevron" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
                   </button>
-                  <button type="button" class="dropdown-item" role="menuitem" id="menuCopyGuideTemplate">
-                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                    <span>复制新建模板</span>
-                  </button>
+                  <div class="dropdown-menu" id="aiGuidesDropdown" role="menu" hidden>
+                    <button type="button" class="dropdown-item" role="menuitem" id="menuOpenSkillsExplorer">
+                      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+                      <span>打开 Skills 技能包目录 (SKILL.md)</span>
+                    </button>
+                    <button type="button" class="dropdown-item" role="menuitem" id="menuOpenGuidesExplorer">
+                      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                      <span>打开提示词目录 (ai-prompts)</span>
+                    </button>
+                    <button type="button" class="dropdown-item" role="menuitem" id="menuRefreshGuides">
+                      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                      <span>刷新列表</span>
+                    </button>
+                    <button type="button" class="dropdown-item" role="menuitem" id="menuCopyGuideTemplate">
+                      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                      <span>复制新建模板</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
+
+            <div class="skills-cat-strip" id="skillsCatStrip">
+              <button type="button" class="skills-cat-tile" data-filter="bundle">
+                <span class="skills-cat-icon skills-cat-icon-bundle" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+                </span>
+                <span class="skills-cat-meta">
+                  <span class="skills-cat-name">Skill 技能包</span>
+                  <span class="skills-cat-count" id="catCountBundle">0 份</span>
+                </span>
+              </button>
+              <button type="button" class="skills-cat-tile" data-filter="manual">
+                <span class="skills-cat-icon skills-cat-icon-manual" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
+                </span>
+                <span class="skills-cat-meta">
+                  <span class="skills-cat-name">手写提示词</span>
+                  <span class="skills-cat-count" id="catCountManual">0 份</span>
+                </span>
+              </button>
+              <button type="button" class="skills-cat-tile" data-filter="learned">
+                <span class="skills-cat-icon skills-cat-icon-learned" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.2 6.6L21 12l-6.8 2.4L12 21l-2.2-6.6L3 12l6.8-2.4z"/></svg>
+                </span>
+                <span class="skills-cat-meta">
+                  <span class="skills-cat-name">AI 自学习</span>
+                  <span class="skills-cat-count" id="catCountLearned">0 份</span>
+                </span>
+              </button>
+            </div>
+
             <div class="guides-chips" id="aiGuidesList" hidden></div>
+            <div class="skills-empty-inline" id="aiGuidesEmpty" hidden>暂无技能或提示词，点击「打开目录」放入 SKILL.md 技能包或新建 .md 指南。</div>
           </div>
         </div>
 
@@ -448,6 +485,72 @@
         </div>
         <div class="qr-box" id="qrSvgWrap"></div>
         <div class="qr-url" id="qrUrlText">—</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Two-Pane Skills & Prompts Library Inspector Modal -->
+  <div class="modal-backdrop" id="skillsModal" hidden>
+    <div class="modal-card skills-modal-card" role="dialog" aria-modal="true" aria-labelledby="skillsModalTitle">
+      <div class="modal-head skills-modal-head">
+        <div class="skills-modal-title-group">
+          <span id="skillsModalTitle">技能包与提示词库</span>
+          <span class="pill pill-neutral" id="skillsModalTotalBadge">0 份</span>
+        </div>
+        <div class="skills-modal-head-actions">
+          <button type="button" class="btn-outline btn-xs" id="btnModalRefreshSkills">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            <span>刷新</span>
+          </button>
+          <button type="button" class="icon-only-btn" id="btnCloseSkillsModal" aria-label="关闭技能库">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="skills-toolbar">
+        <div class="skills-search-wrap">
+          <svg class="skills-search-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input type="text" class="input skills-search-input" id="skillsSearchInput" placeholder="搜索技能名称、触发词、进程名或简介…" aria-label="搜索技能名称、触发词、进程名或简介" autocomplete="off" />
+          <button type="button" class="skills-search-clear" id="btnClearSkillsSearch" aria-label="清空搜索词" hidden>
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="skills-filter-tabs" id="skillsFilterTabs" role="tablist" aria-label="按类别筛选技能">
+          <button type="button" class="skills-filter-tab active" data-cat="all" role="tab" aria-selected="true">全部 <span id="tabCntAll">0</span></button>
+          <button type="button" class="skills-filter-tab" data-cat="bundle" role="tab" aria-selected="false">Skill 包 <span id="tabCntBundle">0</span></button>
+          <button type="button" class="skills-filter-tab" data-cat="manual" role="tab" aria-selected="false">手写 <span id="tabCntManual">0</span></button>
+          <button type="button" class="skills-filter-tab" data-cat="learned" role="tab" aria-selected="false">自学习 <span id="tabCntLearned">0</span></button>
+        </div>
+      </div>
+
+      <div class="skills-workbench">
+        <div class="skills-master-pane">
+          <div class="skills-master-list" id="skillsMasterList" role="listbox" aria-label="技能列表"></div>
+          <div class="skills-master-foot" id="skillsMasterFoot">共 0 项</div>
+        </div>
+        <div class="skills-detail-pane" id="skillsDetailPane">
+          <div class="skills-detail-empty" id="skillsDetailEmpty">在左侧选择一项查看完整提示词、触发词与附属脚本</div>
+          <div class="skills-detail-content" id="skillsDetailContent" hidden>
+            <div class="skills-detail-head">
+              <div class="skills-detail-title-row">
+                <h3 class="skills-detail-title" id="skillDetailTitle">—</h3>
+                <span class="pill pill-neutral" id="skillDetailTypePill">手写提示词</span>
+              </div>
+              <div class="skills-detail-path" id="skillDetailPath">—</div>
+              <div class="skills-detail-desc" id="skillDetailDesc" hidden></div>
+              <div class="skills-detail-tags" id="skillDetailTags" hidden></div>
+            </div>
+            <pre class="skills-detail-body" id="skillDetailBody"></pre>
+            <div class="skills-detail-foot">
+              <div class="skills-detail-foot-left">
+                <button type="button" class="btn-outline btn-xs" id="btnCopySkillBody">复制正文</button>
+                <button type="button" class="btn-outline btn-xs" id="btnOpenSkillFolder">打开所在目录</button>
+              </div>
+              <button type="button" class="btn-outline btn-xs btn-danger-hover" id="btnDeleteLearnedSkill" hidden>删除此自学习</button>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   </div>

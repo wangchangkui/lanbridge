@@ -33,11 +33,11 @@ pub const MAX_RESOURCE_CHARS: usize = 12_000;
 pub const MAX_SCRIPT_OUTPUT_CHARS: usize = 16_000;
 pub const SKILL_SCRIPT_TIMEOUT_SECS: u64 = 30;
 pub const MAX_LEARNED_GUIDE_BODY_CHARS: usize = 2_500;
-pub const MAX_LEARNED_GUIDES: usize = 40;
-pub const MAX_LIST_RESULTS: usize = 40;
+pub const MAX_LEARNED_GUIDES: usize = 120;
+pub const MAX_LIST_RESULTS: usize = 60;
 const MAX_DESC_CHARS: usize = 120;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
-const MAX_SCAN_FILES: usize = 500;
+const MAX_SCAN_FILES: usize = 3_000;
 const MAX_BUNDLE_ASSETS: usize = 32;
 
 const README_FILENAME: &str = "README.md";
@@ -666,6 +666,29 @@ impl PromptGuideStore {
             learned: true,
         };
         parse_discovered_entry(&entry, false).map(|g| g.meta)
+    }
+
+    /// Removes a single AI self-learned guide inside `data/ai-prompts/learned/`, refusing any user-authored path.
+    pub fn delete_learned_guide(&self, raw_id: &str) -> Result<bool, String> {
+        let entry = self.resolve_entry(raw_id)?;
+        if !entry.learned {
+            return Err("安全保护：仅允许在界面直接删除 AI 自学习生成的条目，手写提示词请在目录中管理".to_string());
+        }
+        let learned_dir = self.root.join(LEARNED_GUIDES_SUBDIR);
+        let canon_root =
+            fs::canonicalize(&self.root).map_err(|e| format!("提示词目录不可用：{e}"))?;
+        let canon_learned =
+            fs::canonicalize(&learned_dir).map_err(|e| format!("learned 子目录不可用：{e}"))?;
+        let canon_target =
+            fs::canonicalize(&entry.entry_file).map_err(|e| format!("读取目标文件失败：{e}"))?;
+        if !canon_learned.starts_with(&canon_root)
+            || !canon_target.starts_with(&canon_learned)
+            || !canon_target.is_file()
+        {
+            return Err("拒绝越界删除非 learned 目录文件".to_string());
+        }
+        fs::remove_file(&canon_target).map_err(|e| format!("删除自学习技能失败：{e}"))?;
+        Ok(true)
     }
 
     /// Removes only AI self-learned guides under `data/ai-prompts/learned/`, leaving user guides and `ai-skills/` intact.
@@ -1597,6 +1620,12 @@ mod tests {
             .validate_skill_script_target("learned/learned-demo", "scripts/evil.bat")
             .unwrap_err();
         assert!(err.contains("严禁执行任何脚本"));
+
+        // 6. Single-entry delete removes `learned/` entry but strictly refuses user-authored Skill bundles!
+        assert!(store.delete_learned_guide("skill/profit-calc").is_err());
+        assert!(store.delete_learned_guide("learned/learned-demo").unwrap());
+        assert_eq!(store.count_learned_guides(), 0);
+        assert_eq!(store.list().len(), 1);
 
         let _ = fs::remove_dir_all(&tmp);
     }

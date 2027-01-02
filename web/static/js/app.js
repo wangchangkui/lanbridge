@@ -1,19 +1,70 @@
 (function () {
   "use strict";
 
-  const IS_MOBILE = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || "");
-  // Base chunk: 512 KB on mobile avoids iOS Safari / TUN proxy large-body hangs; 4 MB on desktop.
-  // Big files scale up so a 33 GB upload is ~2,000 requests instead of ~34,000.
-  const CHUNK_SIZE = IS_MOBILE ? 512 * 1024 : 4 * 1024 * 1024;
-  const MAX_CONCURRENCY = IS_MOBILE ? 2 : 3;
-  // Abort a chunk only when no upload progress happens for this long (not a fixed total time).
-  const CHUNK_IDLE_TIMEOUT_MS = 15000;
+  const UA = navigator.userAgent || "";
+  const IS_IN_APP_WEBVIEW = /MicroMessenger|QQ\/|DingTalk|Feishu|Lark|wv\)/i.test(UA);
+  const IS_MOBILE =
+    /iPhone|iPad|iPod|Android/i.test(UA) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1) ||
+    IS_IN_APP_WEBVIEW;
+
+  function isTailscaleHost(hostname) {
+    const h = String(hostname || "").toLowerCase();
+    if (h.endsWith(".ts.net")) return true;
+    const m = h.match(/^100\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/);
+    if (!m) return false;
+    const second = Number(m[1]);
+    return second >= 64 && second <= 127;
+  }
+
+  function isLocalOrPrivateLanHost(hostname) {
+    const h = String(hostname || "").toLowerCase();
+    if (!h || h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h.endsWith(".local")) {
+      return true;
+    }
+    if (/^10\./.test(h) || /^192\.168\./.test(h)) return true;
+    const m172 = h.match(/^172\.(\d{1,3})\./);
+    if (m172) {
+      const second = Number(m172[1]);
+      if (second >= 16 && second <= 31) return true;
+    }
+    return false;
+  }
+
+  function isPublicTunnelHost(hostname) {
+    return !isLocalOrPrivateLanHost(hostname) && !isTailscaleHost(hostname);
+  }
+
+  // Phase-aware upload timeouts so reverse-proxy buffering, HTTP/1.1 connection queuing,
+  // or NTFS disk flush never self-aborts an active chunk prematurely.
+  const CHUNK_CONNECT_TIMEOUT_MS = 45000;
+  const CHUNK_PROGRESS_STALL_TIMEOUT_MS = 35000;
+  const CHUNK_SERVER_COMMIT_TIMEOUT_MS = 90000;
 
   function pickChunkSize(size) {
     const MB = 1024 * 1024;
-    if (IS_MOBILE) return size > 2048 * MB ? 2 * MB : CHUNK_SIZE;
-    const target = Math.ceil(size / 2000 / MB) * MB; // ~2,000 chunks
-    return Math.max(CHUNK_SIZE, Math.min(32 * MB, target));
+    const viaTunnel = isPublicTunnelHost(window.location.hostname);
+    if (viaTunnel) {
+      if (size > 4096 * MB) return 4 * MB;
+      if (size > 32 * MB) return 2 * MB;
+      return 1 * MB;
+    }
+    if (IS_MOBILE || isTailscaleHost(window.location.hostname)) {
+      if (size > 4096 * MB) return 4 * MB;
+      if (size > 256 * MB) return 2 * MB;
+      return 1 * MB;
+    }
+    // Direct LAN desktop: 4 MB–8 MB (16 MB only for >32 GB) avoids 96 MB in-flight buffer bloat
+    // and keeps HTTP/1.1 sockets + NTFS writes responsive.
+    if (size > 32768 * MB) return 16 * MB;
+    if (size > 256 * MB) return 8 * MB;
+    return 4 * MB;
+  }
+
+  function pickChunkConcurrency() {
+    if (isPublicTunnelHost(window.location.hostname)) return 1;
+    if (IS_MOBILE) return 1;
+    return 2;
   }
 
   const state = {
@@ -219,12 +270,23 @@
     return { cls: "", label: (ext || "FILE").toUpperCase().slice(0, 4) };
   }
 
-  // Fast pure-JS deterministic fingerprint (works on plain HTTP LAN without crypto.subtle)
+  // Fast pure-JS deterministic fingerprint (works on plain HTTP LAN without crypto.subtle).
+  // Reads only the first 64 KB with a 2.5s timeout fallback so mobile ContentProviders,
+  // WeChat WebView streams, and iCloud/SMB files never hang seeking to EOF.
   async function computeFileFingerprint(file) {
     const sampleSize = 65536;
-    const headBuf = new Uint8Array(await readBlobAsArrayBuffer(file.slice(0, Math.min(sampleSize, file.size))));
-    const tailStart = Math.max(0, file.size - sampleSize);
-    const tailBuf = new Uint8Array(await readBlobAsArrayBuffer(file.slice(tailStart, file.size)));
+    let headBuf = new Uint8Array(0);
+    if (file.size > 0) {
+      try {
+        const raw = await Promise.race([
+          readBlobAsArrayBuffer(file.slice(0, Math.min(sampleSize, file.size))),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("head-timeout")), 2500)),
+        ]);
+        if (raw) headBuf = new Uint8Array(raw);
+      } catch (_) {
+        headBuf = new Uint8Array(0);
+      }
+    }
 
     let h1 = 0x811c9dc5;
     let h2 = 0x01000193;
@@ -235,10 +297,9 @@
       h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
     };
 
-    const meta = new TextEncoder().encode(`${file.name}|${file.size}|${file.lastModified}`);
+    const meta = new TextEncoder().encode(`${file.name}|${file.size}|${file.lastModified || 0}`);
     for (let i = 0; i < meta.length; i++) mix(meta[i]);
     for (let i = 0; i < headBuf.length; i++) mix(headBuf[i]);
-    for (let i = 0; i < tailBuf.length; i++) mix(tailBuf[i]);
 
     return `fp_${file.size}_${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
   }
@@ -262,33 +323,6 @@
     if (p === "darwin") return "Mac";
     if (p.startsWith("linux")) return "Linux";
     return "Win";
-  }
-
-  function isTailscaleHost(hostname) {
-    const h = String(hostname || "").toLowerCase();
-    if (h.endsWith(".ts.net")) return true;
-    const m = h.match(/^100\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/);
-    if (!m) return false;
-    const second = Number(m[1]);
-    return second >= 64 && second <= 127;
-  }
-
-  function isLocalOrPrivateLanHost(hostname) {
-    const h = String(hostname || "").toLowerCase();
-    if (!h || h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h.endsWith(".local")) {
-      return true;
-    }
-    if (/^10\./.test(h) || /^192\.168\./.test(h)) return true;
-    const m172 = h.match(/^172\.(\d{1,3})\./);
-    if (m172) {
-      const second = Number(m172[1]);
-      if (second >= 16 && second <= 31) return true;
-    }
-    return false;
-  }
-
-  function isPublicTunnelHost(hostname) {
-    return !isLocalOrPrivateLanHost(hostname) && !isTailscaleHost(hostname);
   }
 
   function activeSyncLabel() {
@@ -551,7 +585,7 @@
       this.totalChunks = Math.max(1, Math.ceil(file.size / this.chunkSize));
       this.uploadedSet = new Set();
       this.inFlightBytes = new Map(); // chunkIdx -> loaded bytes
-      this.status = "preparing"; // preparing | uploading | paused | merging | done | error | cancelled
+      this.status = "queued"; // queued | preparing | uploading | paused | merging | done | error | cancelled
       this.resumed = false;
       this.resumedBytes = 0;
       this.errorMsg = "";
@@ -673,6 +707,8 @@
         renderActiveUploads();
         showAlert(`文件「${this.file.name}」传输中断：${this.errorMsg}`);
         loadFiles(); // Refresh pending resumable list
+      } finally {
+        pumpUploadQueue();
       }
     }
 
@@ -683,6 +719,7 @@
       }
 
       let cursor = 0;
+      const concurrency = pickChunkConcurrency();
       const worker = async () => {
         while (this.status === "uploading") {
           const myPos = cursor++;
@@ -692,7 +729,7 @@
         }
       };
 
-      const workers = Array.from({ length: Math.min(MAX_CONCURRENCY, Math.max(1, queue.length)) }, () => worker());
+      const workers = Array.from({ length: Math.min(concurrency, Math.max(1, queue.length)) }, () => worker());
       await Promise.all(workers);
     }
 
@@ -756,12 +793,12 @@
         const xhr = new XMLHttpRequest();
         let idleTimer = null;
         let timedOut = false;
-        const armIdle = () => {
+        const armTimer = (ms) => {
           clearTimeout(idleTimer);
           idleTimer = setTimeout(() => {
             timedOut = true;
             xhr.abort();
-          }, CHUNK_IDLE_TIMEOUT_MS);
+          }, ms);
         };
         const abortHandle = () => xhr.abort();
         const cleanup = () => {
@@ -773,10 +810,17 @@
         xhr.open("PUT", `/api/uploads/${this.uploadId}/chunk/${chunkIdx}`);
         xhr.setRequestHeader("Content-Type", "application/octet-stream");
         xhr.upload.onprogress = (ev) => {
-          armIdle();
           if (ev.lengthComputable) {
-            this.inFlightBytes.set(chunkIdx, Math.min(expectedBytes, ev.loaded));
+            const loaded = Math.min(expectedBytes, ev.loaded);
+            this.inFlightBytes.set(chunkIdx, loaded);
             throttledRenderUploads();
+            if (loaded >= expectedBytes) {
+              armTimer(CHUNK_SERVER_COMMIT_TIMEOUT_MS);
+            } else {
+              armTimer(CHUNK_PROGRESS_STALL_TIMEOUT_MS);
+            }
+          } else {
+            armTimer(CHUNK_PROGRESS_STALL_TIMEOUT_MS);
           }
         };
         xhr.onload = () => {
@@ -800,25 +844,28 @@
           if (this.status !== "uploading") reject(new Error("已暂停"));
           else reject(new Error(timedOut ? `分片 #${chunkIdx + 1} 响应超时` : "已取消"));
         };
-        armIdle();
+        armTimer(CHUNK_CONNECT_TIMEOUT_MS);
         xhr.send(sliceBlob);
       });
     }
 
     pause() {
-      if (this.status !== "uploading" && this.status !== "preparing") return;
+      if (this.status !== "uploading" && this.status !== "preparing" && this.status !== "queued") return;
       this.status = "paused";
       for (const abortFn of this.controllers) abortFn();
       this.controllers.clear();
       this.inFlightBytes.clear();
       renderActiveUploads();
       loadFiles();
+      pumpUploadQueue();
     }
 
     resume() {
       if (this.status !== "paused" && this.status !== "error") return;
       clearAlert();
-      this.start();
+      this.status = "queued";
+      renderActiveUploads();
+      pumpUploadQueue();
     }
 
     async cancel() {
@@ -833,6 +880,7 @@
       state.activeTasks.delete(this.key);
       renderActiveUploads();
       loadFiles();
+      pumpUploadQueue();
     }
   }
 
@@ -845,34 +893,79 @@
     }, 120);
   }
 
-  function enqueueFiles(fileList, sourceInput = null) {
-    const files = Array.from(fileList || []);
-    if (!files.length) return;
-    for (let i = 0; i < files.length; i++) {
-      // Attach sourceInput to the last task so it stays alive until upload completes
-      const task = new UploadTask(files[i], i === files.length - 1 ? sourceInput : null);
-      state.activeTasks.set(task.key, task);
-      task.start();
+  function pumpUploadQueue() {
+    for (const task of state.activeTasks.values()) {
+      if (task.status === "preparing" || task.status === "uploading" || task.status === "merging") {
+        return;
+      }
     }
-    renderActiveUploads();
+    for (const task of state.activeTasks.values()) {
+      if (task.status === "queued") {
+        task.start();
+        return;
+      }
+    }
   }
 
-  function openFreshFilePicker() {
-    // Create a dedicated <input type="file"> per pick and NEVER reset .value while uploading
-    // (clearing input.value synchronously inside `change` revokes iOS Safari's temporary file handle!)
-    const inp = document.createElement("input");
-    inp.type = "file";
-    inp.multiple = true;
-    inp.style.display = "none";
+  function parkSourceFileInput(inp) {
+    if (!inp) return null;
+    inp.removeAttribute("id");
+    inp.className = "parked-file-input";
+    inp.tabIndex = -1;
+    inp.setAttribute("aria-hidden", "true");
     document.body.appendChild(inp);
-    inp.addEventListener("change", () => {
-      if (inp.files && inp.files.length) {
-        enqueueFiles(inp.files, inp);
-      } else {
-        inp.remove();
+    return inp;
+  }
+
+  function mountDropzoneFileInput() {
+    if (!el.fileDropzone) return;
+    let inp = el.fileDropzone.querySelector(".dropzone-file-input");
+    if (!inp) {
+      inp = document.createElement("input");
+      inp.id = "fileInput";
+      inp.type = "file";
+      inp.multiple = true;
+      inp.className = "dropzone-file-input";
+      inp.setAttribute("aria-label", "点击或拖拽选择文件上传");
+      el.fileDropzone.prepend(inp);
+    }
+    el.fileInput = inp;
+    inp.addEventListener(
+      "change",
+      () => {
+        if (inp.files && inp.files.length) {
+          const parked = parkSourceFileInput(inp);
+          mountDropzoneFileInput();
+          enqueueFiles(parked.files, parked);
+        }
+      },
+      { once: true }
+    );
+  }
+
+  function enqueueFiles(fileList, sourceInput = null) {
+    const files = Array.from(fileList || []);
+    if (!files.length) {
+      if (sourceInput) {
+        try {
+          sourceInput.remove();
+        } catch (_) {}
       }
-    });
-    inp.click();
+      return;
+    }
+    for (let i = 0; i < files.length; i++) {
+      // Attach sourceInput to the last task so it stays alive until upload completes on iOS Safari
+      const task = new UploadTask(files[i], i === files.length - 1 ? sourceInput : null);
+      state.activeTasks.set(task.key, task);
+    }
+    renderActiveUploads();
+    toast(files.length === 1 ? `开始准备上传：${files[0].name}` : `已加入上传队列（共 ${files.length} 个文件）`);
+    if (el.activeUploadsSection && IS_MOBILE) {
+      try {
+        el.activeUploadsSection.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      } catch (_) {}
+    }
+    pumpUploadQueue();
   }
 
   function renderActiveUploads() {
@@ -894,7 +987,10 @@
         let badgeText = "传输中";
         let badgeCls = "";
         let barCls = "";
-        if (t.status === "preparing") badgeText = "校验分片";
+        if (t.status === "queued") {
+          badgeText = "排队等待中";
+          badgeCls = "paused";
+        } else if (t.status === "preparing") badgeText = "校验分片";
         else if (t.status === "uploading" && t.resumed) {
           badgeText = `断点续传 · 已跳过 ${formatBytes(t.resumedBytes)}`;
           badgeCls = "resumed";
@@ -915,7 +1011,7 @@
         }
 
         const ctrlBtn =
-          t.status === "uploading" || t.status === "preparing"
+          t.status === "uploading" || t.status === "preparing" || t.status === "queued"
             ? `<button type="button" class="action-btn" data-upload-action="pause" data-key="${escapeHtml(t.key)}">暂停</button>`
             : t.status === "paused" || t.status === "error"
             ? `<button type="button" class="action-btn copy-primary" data-upload-action="resume" data-key="${escapeHtml(t.key)}">继续传输</button>`
@@ -973,7 +1069,10 @@
             <div class="upload-bottom">
               <div class="upload-stats">${formatBytes(p.uploaded_bytes)} / ${formatBytes(p.total_size)} (${p.uploaded_chunks}/${p.total_chunks} 片)</div>
               <div class="upload-controls">
-                <button type="button" class="action-btn copy-primary" data-pending-action="reselect">选原文件续传</button>
+                <label class="action-btn copy-primary file-picker-label">
+                  <input type="file" multiple class="inline-file-input" data-pending-file-input="1" aria-label="选择原文件续传">
+                  <span>选原文件续传</span>
+                </label>
                 <button type="button" class="action-btn danger" data-pending-action="discard" data-id="${escapeHtml(p.upload_id)}">清理</button>
               </div>
             </div>
@@ -1680,7 +1779,6 @@
       }
     });
 
-    el.pickClipImageBtn.addEventListener("click", () => el.pasteImageFileInput.click());
     el.pasteImageFileInput.addEventListener("change", (e) => {
       const file = e.target.files && e.target.files[0];
       if (file) setPendingImage(file);
@@ -1808,13 +1906,8 @@
       }
     });
 
-    // File upload interactions
-    el.selectFileBtn.addEventListener("click", () => openFreshFilePicker());
-    el.fileInput.addEventListener("change", (e) => {
-      if (e.target.files && e.target.files.length) {
-        enqueueFiles(e.target.files);
-      }
-    });
+    // File upload interactions (native overlay <input type="file"> works in all browsers & WebViews)
+    mountDropzoneFileInput();
 
     ["dragenter", "dragover"].forEach((evt) => {
       el.fileDropzone.addEventListener(evt, (e) => {
@@ -1849,14 +1942,20 @@
       else if (action === "cancel") task.cancel();
     });
 
-    // Pending resumable upload buttons
+    // Pending resumable upload buttons & native inline file input
+    el.pendingUploadsList.addEventListener("change", (e) => {
+      const inp = e.target.closest("[data-pending-file-input]");
+      if (!inp || !inp.files || !inp.files.length) return;
+      const parked = parkSourceFileInput(inp);
+      renderPendingUploads();
+      enqueueFiles(parked.files, parked);
+    });
+
     el.pendingUploadsList.addEventListener("click", async (e) => {
       const btn = e.target.closest("[data-pending-action]");
       if (!btn) return;
       const action = btn.getAttribute("data-pending-action");
-      if (action === "reselect") {
-        openFreshFilePicker();
-      } else if (action === "discard") {
+      if (action === "discard") {
         const uploadId = btn.getAttribute("data-id");
         try {
           await apiJson(`/api/uploads/${uploadId}`, { method: "DELETE" });

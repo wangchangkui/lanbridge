@@ -14,6 +14,7 @@ pub mod gate;
 pub mod hands;
 pub mod hooks;
 pub mod ocr;
+pub mod pointer_fx;
 pub mod safety;
 pub mod sys;
 pub mod win;

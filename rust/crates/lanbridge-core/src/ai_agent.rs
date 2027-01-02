@@ -622,6 +622,21 @@ impl AiAgentService {
         self.inner.guides.summary()
     }
 
+    pub fn read_guide_detail(&self, id: &str) -> Result<PromptGuide, String> {
+        self.inner.guides.read(id)
+    }
+
+    pub fn delete_learned_guide(&self, id: &str) -> Result<Value, String> {
+        self.inner.guides.delete_learned_guide(id)?;
+        let cfg = self.get_public_config();
+        self.inner.bus.publish("ai_config_updated", &cfg);
+        Ok(json!({
+            "ok": true,
+            "guides": self.inner.guides.summary(),
+            "memory": self.inner.ai_memory.summary(),
+        }))
+    }
+
     pub fn open_guides_dir(&self) -> Result<(), String> {
         self.inner.guides.open_dir_in_os()
     }
@@ -1389,6 +1404,7 @@ impl AiAgentService {
         self.inner.pause_flag.store(false, Ordering::SeqCst);
         self.inner.gate.stop();
         self.inner.gate.disarm();
+        crate::native_cu::hide_cursor_overlay();
         if let Some(tx) = self.inner.confirm_tx.lock().unwrap().take() {
             let _ = tx.send(false);
         }
@@ -1758,6 +1774,7 @@ impl AiAgentService {
 
     fn fail_task(&self, step: usize, err: String, started_at: Instant) {
         self.inner.gate.disarm();
+        crate::native_cu::hide_cursor_overlay();
         if self.inner.stop_flag.load(Ordering::SeqCst) {
             return;
         }
@@ -1807,6 +1824,7 @@ impl AiAgentService {
 
     fn finish_task(&self, step: usize, summary: String, started_at: Instant) {
         self.inner.gate.disarm();
+        crate::native_cu::hide_cursor_overlay();
         if self.inner.stop_flag.load(Ordering::SeqCst) {
             return;
         }

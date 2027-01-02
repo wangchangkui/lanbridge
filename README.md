@@ -14,7 +14,7 @@
 
 只在被连接的电脑上安装 LanBridge。**传文件、同步剪贴板和手动远控都不需要配置 AI。**
 
-> **[v2.5.0](https://github.com/wangchangkui/lanbridge/releases/tag/v2.5.0) 新增全协议交错深度思考（Interleaved Thinking）、纯 Rust 原生 MCP 客户端（`stdio` + `Streamable HTTP / SSE`）与兼容开源 `SKILL.md` 生态的渐进式技能引擎**。升级后请重启电脑端。
+> **[v2.5.1](https://github.com/wangchangkui/lanbridge/releases/tag/v2.5.1) 新增纯 Rust 霓虹流光 AI 光标光环与点击波纹叠层、桌面端双栏大容量技能库管理弹窗，以及全链路（局域网 / 外网反代 / 微信 WebView）高速分片上传增强**；承接 [v2.5.0](https://github.com/wangchangkui/lanbridge/releases/tag/v2.5.0) 全协议交错深度思考、原生 MCP 客户端与 `SKILL.md` 渐进式技能引擎。升级后请重启电脑端。
 
 [安装与连接](#安装与连接) · [手机 AI 操控](#手机-ai-操控) · [常用功能](#常用功能) · [数据与权限](#数据与权限) · [常见问题](#常见问题) · [开发与部署](#开发与部署)
 

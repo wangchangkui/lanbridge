@@ -194,6 +194,19 @@ fn refresh_ai_guides(state: State<'_, DesktopState>) -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn read_ai_guide_detail(state: State<'_, DesktopState>, id: String) -> Result<Value, String> {
+    let handle = get_handle(&state)?;
+    let detail = handle.state.ai.read_guide_detail(&id)?;
+    serde_json::to_value(detail).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_ai_learned_guide(state: State<'_, DesktopState>, id: String) -> Result<Value, String> {
+    let handle = get_handle(&state)?;
+    handle.state.ai.delete_learned_guide(&id)
+}
+
+#[tauri::command]
 fn open_ai_guides_dir(state: State<'_, DesktopState>) -> Result<(), String> {
     let handle = get_handle(&state)?;
     handle.state.ai.open_guides_dir()
@@ -415,8 +428,11 @@ fn main() {
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(DEFAULT_SERVER_PORT);
 
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(4, 8))
+        .unwrap_or(4);
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(worker_threads)
         .enable_all()
         .build()
         .expect("tokio runtime");
@@ -542,6 +558,8 @@ fn main() {
             revoke_web_sessions,
             save_ai_config,
             refresh_ai_guides,
+            read_ai_guide_detail,
+            delete_ai_learned_guide,
             open_ai_guides_dir,
             open_ai_skills_dir,
             open_ai_mcp_dir,

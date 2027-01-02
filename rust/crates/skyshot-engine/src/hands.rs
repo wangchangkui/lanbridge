@@ -40,6 +40,7 @@ impl Hands<'_> {
 
     /// Shows the user where this is going to be, before it is.
     fn fly(&self, (x, y): (i32, i32)) -> R {
+        win::ensure_default_pointer();
         if let Some(p) = win::pointer() {
             let g = self.gate;
             p.fly(x, y, &|| !(g.stopped() || g.held() || g.yielding() || g.epoch() != self.epoch));
@@ -54,6 +55,9 @@ impl Hands<'_> {
         self.fly(to)?;
         let Some(from) = input::cursor_pos() else {
             input::move_to(to.0, to.1, dragging)?;
+            if let Some(p) = win::pointer() {
+                p.lead(to.0, to.1);
+            }
             return Ok(());
         };
         let dx = (to.0 - from.0) as f64;
@@ -61,8 +65,11 @@ impl Hands<'_> {
         let dist = (dx * dx + dy * dy).sqrt();
         if dist < 4.0 {
             input::move_to(to.0, to.1, dragging)?;
+            if let Some(p) = win::pointer() {
+                p.lead(to.0, to.1);
+            }
             return Ok(());
-        }
+        };
 
         const STEP_MS: u64 = 7;
         let total_ms = if dragging {
@@ -87,6 +94,9 @@ impl Hands<'_> {
         }
         if last != to {
             input::move_to(to.0, to.1, dragging)?;
+            if let Some(p) = win::pointer() {
+                p.lead(to.0, to.1);
+            }
         }
         Ok(())
     }
@@ -98,7 +108,7 @@ impl Hands<'_> {
         self.nap(35)?;
         let right = button == "right";
         if let Some(p) = win::pointer() {
-            p.tap();
+            p.tap_kind(button);
         }
         for i in 1..=if button == "double" { 2 } else { 1 } {
             if i > 1 {

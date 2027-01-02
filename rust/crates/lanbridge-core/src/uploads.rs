@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use crate::config::{DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE};
@@ -61,7 +61,36 @@ struct UploadCache {
     sessions: HashMap<String, UploadSession>,
     done: HashMap<String, HashSet<usize>>,
     metas: HashMap<String, Option<DirectMeta>>,
+    open_files: HashMap<String, Arc<Mutex<Option<std::fs::File>>>>,
     touched: HashMap<String, Instant>,
+}
+
+const STREAM_WRITE_BUFFER_BYTES: usize = 512 * 1024;
+const IDLE_HANDLE_TTL: Duration = Duration::from_secs(300);
+
+fn write_all_at(file: &std::fs::File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_write(file, buf, offset)?;
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::write_at(file, buf, offset)?;
+        #[cfg(not(any(windows, unix)))]
+        let n = {
+            use std::io::{Seek, SeekFrom};
+            let mut f = file;
+            f.seek(SeekFrom::Start(offset))?;
+            f.write(buf)?
+        };
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "写入接收文件返回 0 字节",
+            ));
+        }
+        buf = &buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -155,13 +184,31 @@ fn pick_unique_dest_path(dest_dir: &Path, clean_name: &str) -> std::io::Result<(
 }
 
 fn move_file_cross_device(src: &Path, dst: &Path) -> std::io::Result<()> {
-    match std::fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            std::fs::copy(src, dst)?;
+    let mut last_rename_err = None;
+    for attempt in 0..8 {
+        match std::fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                // On Windows, Defender (WdFilter.sys) or Explorer may briefly hold a shared handle
+                // for a few tens of milliseconds right after CloseHandle; retry rename before copying.
+                let transient_lock = e.kind() == std::io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(32)
+                    || e.raw_os_error() == Some(5);
+                last_rename_err = Some(e);
+                if transient_lock && attempt < 7 {
+                    std::thread::sleep(Duration::from_millis(40 * (attempt as u64 + 1)));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    match std::fs::copy(src, dst) {
+        Ok(_) => {
             let _ = std::fs::remove_file(src);
             Ok(())
         }
+        Err(copy_err) => Err(last_rename_err.unwrap_or(copy_err)),
     }
 }
 
@@ -245,7 +292,73 @@ impl ResumableUploadManager {
         set
     }
 
+    fn close_open_file(&self, upload_id: &str) {
+        let slot = {
+            let mut guard = self.cache.lock().unwrap();
+            guard.open_files.remove(upload_id)
+        };
+        if let Some(lock) = slot {
+            if let Ok(mut file_opt) = lock.lock() {
+                if let Some(mut file) = file_opt.take() {
+                    let _ = file.flush();
+                    drop(file);
+                }
+            }
+        }
+    }
+
+    fn prune_idle_open_files(&self) {
+        let now = Instant::now();
+        let stale_ids: Vec<String> = {
+            let guard = self.cache.lock().unwrap();
+            guard
+                .open_files
+                .keys()
+                .filter(|id| {
+                    guard
+                        .touched
+                        .get(*id)
+                        .map(|t| now.duration_since(*t) >= IDLE_HANDLE_TTL)
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect()
+        };
+        for id in stale_ids {
+            self.close_open_file(&id);
+        }
+    }
+
+    fn get_or_open_part_file(
+        &self,
+        upload_id: &str,
+        part: &Path,
+    ) -> Result<Arc<Mutex<Option<std::fs::File>>>, String> {
+        {
+            let guard = self.cache.lock().unwrap();
+            if let Some(existing) = guard.open_files.get(upload_id) {
+                return Ok(existing.clone());
+            }
+        }
+        if !part.is_file() {
+            return Err("接收文件已被删除，请重新选择文件上传".to_string());
+        }
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(part)
+            .map_err(|e| format!("打开接收文件失败: {e}"))?;
+        let slot = Arc::new(Mutex::new(Some(opened)));
+        let mut guard = self.cache.lock().unwrap();
+        let entry = guard
+            .open_files
+            .entry(upload_id.to_string())
+            .or_insert_with(|| slot.clone());
+        Ok(entry.clone())
+    }
+
     fn forget(&self, upload_id: &str) {
+        self.close_open_file(upload_id);
         let mut guard = self.cache.lock().unwrap();
         guard.sessions.remove(upload_id);
         guard.done.remove(upload_id);
@@ -264,6 +377,7 @@ impl ResumableUploadManager {
             }
             guard.touched.insert(upload_id.to_string(), now);
         }
+        self.prune_idle_open_files();
         self.db.touch_upload_session(upload_id);
     }
 
@@ -414,7 +528,13 @@ impl ResumableUploadManager {
         std::fs::create_dir_all(&sdir).map_err(|e| format!("创建临时目录失败: {e}"))?;
 
         let part_path = save_dir.join(format!(".{clean_name}.{:.8}{PART_SUFFIX}", upload_id));
-        std::fs::File::create(&part_path).map_err(|e| format!("创建接收文件失败: {e}"))?;
+        let part_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&part_path)
+            .map_err(|e| format!("创建接收文件失败: {e}"))?;
         set_hidden(&part_path, true);
 
         let meta = DirectMeta {
@@ -445,6 +565,10 @@ impl ResumableUploadManager {
         guard.sessions.insert(upload_id.clone(), session);
         guard.metas.insert(upload_id.clone(), Some(meta));
         guard.done.insert(upload_id.clone(), HashSet::new());
+        guard
+            .open_files
+            .insert(upload_id.clone(), Arc::new(Mutex::new(Some(part_file))));
+        guard.touched.insert(upload_id.clone(), Instant::now());
 
         Ok(InitUploadResult {
             upload_id,
@@ -505,23 +629,48 @@ impl ResumableUploadManager {
         };
 
         let part = PathBuf::from(&meta.part);
-        if !part.is_file() {
-            return Err("接收文件已被删除，请重新选择文件上传".to_string());
-        }
-
-        let mut file = tokio::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&part)
-            .await
-            .map_err(|e| format!("打开接收文件失败: {e}"))?;
-        file.seek(std::io::SeekFrom::Start(
-            (index as u64) * (session.chunk_size as u64),
-        ))
-        .await
-        .map_err(|e| format!("定位分片偏移失败: {e}"))?;
+        let file_slot = self.get_or_open_part_file(upload_id, &part)?;
+        let base_offset = (index as u64) * (session.chunk_size as u64);
 
         let mut written: u64 = 0;
+        let mut flush_offset = base_offset;
+        let mut write_buf: Vec<u8> = Vec::with_capacity(
+            (expected as usize).clamp(64 * 1024, STREAM_WRITE_BUFFER_BYTES),
+        );
+
+        let flush_chunk_buffer = |slot: Arc<Mutex<Option<std::fs::File>>>,
+                                  part_path: PathBuf,
+                                  uid: String,
+                                  mgr: ResumableUploadManager,
+                                  data: Vec<u8>,
+                                  offset: u64| async move {
+            tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+                let mut guard = slot
+                    .lock()
+                    .map_err(|_| "接收文件写入锁异常".to_string())?;
+                if guard.is_none() {
+                    if !part_path.is_file() {
+                        return Err("接收文件已被关闭或取消".to_string());
+                    }
+                    let reopened = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&part_path)
+                        .map_err(|e| format!("重新打开接收文件失败: {e}"))?;
+                    *guard = Some(reopened);
+                    let mut cache_guard = mgr.cache.lock().unwrap();
+                    cache_guard.open_files.insert(uid, slot.clone());
+                }
+                let file = guard.as_ref().expect("part file open");
+                write_all_at(file, &data, offset).map_err(|e| format!("写入分片失败: {e}"))?;
+                let mut reused = data;
+                reused.clear();
+                Ok(reused)
+            })
+            .await
+            .map_err(|e| format!("分片磁盘写入任务异常: {e}"))?
+        };
+
         while let Some(item) = stream.next().await {
             let buf = item.map_err(|e| format!("读取上传数据失败: {e}"))?;
             if buf.is_empty() {
@@ -532,14 +681,42 @@ impl ResumableUploadManager {
                 break;
             }
             let take = buf.len().min(remaining);
-            file.write_all(&buf[..take])
-                .await
-                .map_err(|e| format!("写入分片失败: {e}"))?;
+            let mut slice = &buf[..take];
             written += take as u64;
+
+            while !slice.is_empty() {
+                let cap_left = STREAM_WRITE_BUFFER_BYTES.saturating_sub(write_buf.len());
+                let copy_n = slice.len().min(cap_left.max(1));
+                write_buf.extend_from_slice(&slice[..copy_n]);
+                slice = &slice[copy_n..];
+
+                if write_buf.len() >= STREAM_WRITE_BUFFER_BYTES {
+                    let len = write_buf.len() as u64;
+                    write_buf = flush_chunk_buffer(
+                        file_slot.clone(),
+                        part.clone(),
+                        upload_id.to_string(),
+                        self.clone(),
+                        write_buf,
+                        flush_offset,
+                    )
+                    .await?;
+                    flush_offset += len;
+                }
+            }
         }
-        file.flush()
-            .await
-            .map_err(|e| format!("刷新分片失败: {e}"))?;
+
+        if !write_buf.is_empty() {
+            let _ = flush_chunk_buffer(
+                file_slot,
+                part,
+                upload_id.to_string(),
+                self.clone(),
+                write_buf,
+                flush_offset,
+            )
+            .await?;
+        }
 
         if written != expected {
             return Err(format!(
@@ -547,8 +724,16 @@ impl ResumableUploadManager {
             ));
         }
 
-        self.mark_chunk_done(upload_id, index, session.total_chunks)?;
-        self.touch(upload_id);
+        let uid_owned = upload_id.to_string();
+        let total_chunks = session.total_chunks;
+        let mgr = self.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            mgr.mark_chunk_done(&uid_owned, index, total_chunks)?;
+            mgr.touch(&uid_owned);
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("记录分片状态异常: {e}"))??;
         Ok(written)
     }
 
@@ -644,6 +829,8 @@ impl ResumableUploadManager {
         let save_dir = self.db.get_save_dir();
 
         let (final_name, target_path, actual_size) = if let Some(meta) = self.meta(upload_id) {
+            // Close the persistent open handle BEFORE truncating/unhiding/renaming on Windows.
+            self.close_open_file(upload_id);
             let part = PathBuf::from(&meta.part);
             let mut size = std::fs::metadata(&part)
                 .map_err(|e| format!("读取接收文件失败: {e}"))?
@@ -713,6 +900,7 @@ impl ResumableUploadManager {
         if self.session(upload_id).is_none() {
             return false;
         }
+        self.close_open_file(upload_id);
         if let Some(meta) = self.meta(upload_id) {
             let _ = std::fs::remove_file(meta.part);
         }
@@ -746,5 +934,75 @@ impl ResumableUploadManager {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn buffered_persistent_handle_streams_reopens_and_renames_cleanly() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "lanbridge_upload_test_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_root).unwrap();
+        let db = Database::open(tmp_root.clone()).unwrap();
+        let test_save_dir = tmp_root.join("received");
+        std::fs::create_dir_all(&test_save_dir).unwrap();
+        db.set_kv("save_dir", &test_save_dir.to_string_lossy());
+        let mgr = ResumableUploadManager::new(db.clone());
+
+        let chunk_size = 1024 * 1024; // 1 MB (> 512 KB buffer boundary)
+        let total_size = 2 * (chunk_size as u64) + 333_333;
+        let mut expected = vec![0u8; total_size as usize];
+        for (i, b) in expected.iter_mut().enumerate() {
+            *b = ((i * 31 + 17) & 0xFF) as u8;
+        }
+
+        let init = mgr
+            .init_upload(
+                "fp_test_buffered_1",
+                "big_archive.zip",
+                total_size,
+                chunk_size,
+                "application/zip",
+                "Windows 网页",
+            )
+            .unwrap();
+        assert_eq!(init.total_chunks, 3);
+
+        // Stream chunk 1 out-of-order in 7 KB network fragments (crosses 512 KB buffer twice)
+        let c1 = expected[chunk_size..2 * chunk_size].to_vec();
+        let frags1: Vec<Result<Bytes, String>> = c1
+            .chunks(7 * 1024)
+            .map(|s| Ok(Bytes::copy_from_slice(s)))
+            .collect();
+        let st1 = futures_util::stream::iter(frags1);
+        futures_util::pin_mut!(st1);
+        let w1 = mgr
+            .save_chunk_stream(&init.upload_id, 1, st1)
+            .await
+            .unwrap();
+        assert_eq!(w1, chunk_size as u64);
+
+        // Simulate idle handle eviction and retry/resume for chunk 0 and chunk 2
+        mgr.close_open_file(&init.upload_id);
+
+        let c0 = Bytes::copy_from_slice(&expected[..chunk_size]);
+        let w0 = mgr.save_chunk_bytes(&init.upload_id, 0, c0).await.unwrap();
+        assert_eq!(w0, chunk_size as u64);
+
+        let c2 = Bytes::copy_from_slice(&expected[2 * chunk_size..]);
+        let w2 = mgr.save_chunk_bytes(&init.upload_id, 2, c2).await.unwrap();
+        assert_eq!(w2, 333_333);
+
+        let shared = mgr.complete_upload(&init.upload_id).unwrap();
+        assert_eq!(shared.size, total_size);
+        let saved_bytes = std::fs::read(&shared.file_path).unwrap();
+        assert_eq!(saved_bytes, expected);
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

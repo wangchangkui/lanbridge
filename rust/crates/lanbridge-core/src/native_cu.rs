@@ -33,7 +33,12 @@ fn now_f64() -> f64 {
 }
 
 pub fn overlay_enabled() -> bool {
-    false
+    cfg!(windows)
+}
+
+/// Fades out the native AI cursor aura overlay when a task completes or stops.
+pub fn hide_cursor_overlay() {
+    skyshot_engine::win::fade_pointer();
 }
 
 /// Zero external `.exe` helper binaries are embedded or extracted to disk.
@@ -50,6 +55,7 @@ pub fn shared_eyes() -> &'static Eyes {
     static EYES: OnceLock<Eyes> = OnceLock::new();
     EYES.get_or_init(|| {
         win::dpi_aware();
+        win::ensure_default_pointer();
         std::thread::spawn(skyshot_engine::apps::load_index);
         Eyes::new()
     })

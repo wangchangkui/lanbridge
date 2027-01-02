@@ -926,8 +926,16 @@ async fn api_clipboard_image(
 // ==================== Resumable Uploads & Files ====================
 
 async fn api_list_files(State(state): State<Arc<AppState>>) -> Response {
-    let files = state.db.list_shared_files().unwrap_or_default();
-    let pending = state.uploader.list_pending_uploads();
+    let st = state.clone();
+    let Ok((files, pending)) = tokio::task::spawn_blocking(move || {
+        let files = st.db.list_shared_files().unwrap_or_default();
+        let pending = st.uploader.list_pending_uploads();
+        (files, pending)
+    })
+    .await
+    else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "读取文件列表失败");
+    };
     Json(json!({ "files": files, "pending": pending })).into_response()
 }
 
@@ -940,12 +948,14 @@ async fn api_upload_init(
         .get("fingerprint")
         .and_then(|v| v.as_str())
         .unwrap_or("")
-        .trim();
+        .trim()
+        .to_string();
     let filename = data
         .get("filename")
         .and_then(|v| v.as_str())
         .unwrap_or("")
-        .trim();
+        .trim()
+        .to_string();
     if fp.is_empty() || filename.is_empty() {
         return err_json(StatusCode::BAD_REQUEST, "缺少文件标识或文件名");
     }
@@ -954,15 +964,23 @@ async fn api_upload_init(
         .get("chunk_size")
         .and_then(|v| v.as_u64())
         .unwrap_or(DEFAULT_CHUNK_SIZE as u64) as usize;
-    let mime_type = data.get("mime_type").and_then(|v| v.as_str()).unwrap_or("");
-    let source = detect_client_label(header_str(&headers, header::USER_AGENT));
+    let mime_type = data
+        .get("mime_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let source = detect_client_label(header_str(&headers, header::USER_AGENT)).to_string();
 
-    match state
-        .uploader
-        .init_upload(fp, filename, total_size, chunk_size, mime_type, source)
-    {
-        Ok(res) => Json(res).into_response(),
-        Err(msg) => err_json(StatusCode::INSUFFICIENT_STORAGE, msg),
+    let uploader = state.uploader.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        uploader.init_upload(&fp, &filename, total_size, chunk_size, &mime_type, &source)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(init)) => Json(init).into_response(),
+        Ok(Err(msg)) => err_json(StatusCode::INSUFFICIENT_STORAGE, msg),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("初始化上传失败: {e}")),
     }
 }
 
@@ -970,7 +988,11 @@ async fn api_upload_status(
     State(state): State<Arc<AppState>>,
     AxumPath(upload_id): AxumPath<String>,
 ) -> Response {
-    match state.uploader.get_upload_status(&upload_id) {
+    let uploader = state.uploader.clone();
+    let Ok(st_opt) = tokio::task::spawn_blocking(move || uploader.get_upload_status(&upload_id)).await else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "读取上传进度失败");
+    };
+    match st_opt {
         Some(st) => Json(st).into_response(),
         None => err_json(StatusCode::NOT_FOUND, "上传会话不存在"),
     }
@@ -1020,12 +1042,15 @@ async fn api_upload_complete(
     State(state): State<Arc<AppState>>,
     AxumPath(upload_id): AxumPath<String>,
 ) -> Response {
-    match state.uploader.complete_upload(&upload_id) {
-        Ok(file) => {
+    let uploader = state.uploader.clone();
+    let res = tokio::task::spawn_blocking(move || uploader.complete_upload(&upload_id)).await;
+    match res {
+        Ok(Ok(file)) => {
             state.bus.publish("file_added", &file);
             (StatusCode::CREATED, Json(json!({ "file": file }))).into_response()
         }
-        Err(msg) => err_json(StatusCode::BAD_REQUEST, msg),
+        Ok(Err(msg)) => err_json(StatusCode::BAD_REQUEST, msg),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("合并文件异常: {e}")),
     }
 }
 
@@ -1033,7 +1058,8 @@ async fn api_upload_cancel(
     State(state): State<Arc<AppState>>,
     AxumPath(upload_id): AxumPath<String>,
 ) -> Json<Value> {
-    state.uploader.cancel_upload(&upload_id);
+    let uploader = state.uploader.clone();
+    let _ = tokio::task::spawn_blocking(move || uploader.cancel_upload(&upload_id)).await;
     Json(json!({ "ok": true }))
 }
 

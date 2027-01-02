@@ -157,7 +157,6 @@
     } else {
       $("ovRemoteMeta").textContent = rmOn ? "等待显示器" : "已关闭";
     }
-    $("ovRemoteEngine").textContent = `${rm.engine || "rust-webrtc-h264"} (${rm.active_sessions || 0} 在线)`;
     $("rmMonCount").textContent = `${mons.length} 屏`;
     $("rmMonList").innerHTML = mons
       .map(
@@ -248,83 +247,389 @@
     if (versionEl) versionEl.textContent = `LanBridge ${data.version}`;
   }
 
-  function renderAiGuides(guides) {
-    const countEl = $("aiGuidesCount");
-    const listEl = $("aiGuidesList");
-    const openBtn = $("btnOpenGuidesDir");
-    if (!countEl || !listEl) return;
-    const g = guides || { dir: "", count: 0, items: [] };
-    const items = Array.isArray(g.items) ? g.items : [];
-    const count = typeof g.count === "number" ? g.count : items.length;
-    countEl.textContent = `${count} 份`;
-    countEl.className = count > 0 ? "pill pill-ok" : "pill pill-neutral";
-    if (openBtn) {
-      openBtn.title = g.dir ? `打开目录：${g.dir}` : "在资源管理器中打开提示词目录";
-    }
-    listEl.textContent = "";
-    if (!items.length) {
-      listEl.hidden = true;
-      return;
-    }
-    listEl.hidden = false;
-    const svgNs = "http://www.w3.org/2000/svg";
-    for (const item of items) {
-      const chip = document.createElement("button");
-      chip.type = "button";
-      chip.className = item.learned ? "guide-chip guide-chip-learned" : "guide-chip";
+  const INLINE_SKILL_PREVIEW_LIMIT = 4;
+  const SKILL_LIST_PAGE_CHUNK = 60;
+  let allGuidesCache = [];
+  let skillDetailCache = new Map();
+  let skillsModalFilter = "all";
+  let skillsModalQuery = "";
+  let skillsFilteredList = [];
+  let skillsRenderedCount = 0;
+  let selectedSkillId = "";
+  let skillsModalOpener = null;
+  let pendingDeleteLearnedId = "";
+  let pendingDeleteLearnedTimer = null;
 
-      const icon = document.createElementNS(svgNs, "svg");
-      icon.setAttribute("viewBox", "0 0 24 24");
-      icon.setAttribute("width", "13");
-      icon.setAttribute("height", "13");
-      icon.setAttribute("fill", "none");
-      icon.setAttribute("stroke", "currentColor");
-      icon.setAttribute("stroke-width", "2");
-      icon.setAttribute("stroke-linecap", "round");
-      icon.setAttribute("stroke-linejoin", "round");
-      icon.setAttribute("aria-hidden", "true");
+  function classifyGuideItem(item) {
+    if (item && item.learned) return "learned";
+    if (item && item.is_skill_bundle) return "bundle";
+    return "manual";
+  }
+
+  function createGuideTypeSvg(kind, size = 13) {
+    const svgNs = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNs, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    if (kind === "bundle") {
+      const p = document.createElementNS(svgNs, "path");
+      p.setAttribute("d", "M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z");
+      const pl = document.createElementNS(svgNs, "polyline");
+      pl.setAttribute("points", "3.27 6.96 12 12.01 20.73 6.96");
+      const ln = document.createElementNS(svgNs, "line");
+      ln.setAttribute("x1", "12");
+      ln.setAttribute("y1", "22.08");
+      ln.setAttribute("x2", "12");
+      ln.setAttribute("y2", "12");
+      svg.append(p, pl, ln);
+    } else if (kind === "learned") {
+      const p = document.createElementNS(svgNs, "path");
+      p.setAttribute("d", "M12 3l2.2 6.6L21 12l-6.8 2.4L12 21l-2.2-6.6L3 12l6.8-2.4z");
+      svg.appendChild(p);
+    } else {
       const p1 = document.createElementNS(svgNs, "path");
       p1.setAttribute("d", "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z");
       const p2 = document.createElementNS(svgNs, "polyline");
       p2.setAttribute("points", "14 2 14 8 20 8");
-      icon.appendChild(p1);
-      icon.appendChild(p2);
+      svg.append(p1, p2);
+    }
+    return svg;
+  }
 
-      const label = document.createElement("span");
+  function renderAiGuides(guides) {
+    const countEl = $("aiGuidesCount");
+    const listEl = $("aiGuidesList");
+    const emptyEl = $("aiGuidesEmpty");
+    const openBtn = $("btnOpenGuidesDir");
+    if (!countEl || !listEl) return;
+    const g = guides || { dir: "", count: 0, items: [] };
+    const items = Array.isArray(g.items) ? g.items : [];
+    allGuidesCache = items;
+
+    const count = typeof g.count === "number" ? g.count : items.length;
+    let bundleCnt = 0;
+    let learnedCnt = 0;
+    let manualCnt = 0;
+    for (const it of items) {
+      const cat = classifyGuideItem(it);
+      if (cat === "bundle") bundleCnt++;
+      else if (cat === "learned") learnedCnt++;
+      else manualCnt++;
+    }
+
+    countEl.textContent = `${count} 份`;
+    countEl.className = count > 0 ? "pill pill-ok" : "pill pill-neutral";
+    if ($("catCountBundle")) $("catCountBundle").textContent = `${bundleCnt} 份`;
+    if ($("catCountManual")) $("catCountManual").textContent = `${manualCnt} 份`;
+    if ($("catCountLearned")) $("catCountLearned").textContent = `${learnedCnt} 份`;
+    if (openBtn) {
+      openBtn.title = g.dir ? `打开目录：${g.dir}` : "在资源管理器中打开提示词目录";
+    }
+
+    listEl.textContent = "";
+    if (!items.length) {
+      listEl.hidden = true;
+      if (emptyEl) emptyEl.hidden = false;
+      if ($("skillsModal") && !$("skillsModal").hidden) refreshSkillsModalView(false);
+      return;
+    }
+    if (emptyEl) emptyEl.hidden = true;
+    listEl.hidden = false;
+
+    const previewItems = items.slice(0, INLINE_SKILL_PREVIEW_LIMIT);
+    for (const item of previewItems) {
+      const kind = classifyGuideItem(item);
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = kind === "learned"
+        ? "guide-chip guide-chip-learned"
+        : (kind === "bundle" ? "guide-chip guide-chip-bundle" : "guide-chip");
+
       const rawName = (item.name || item.id || "").replace(/（默认示例）$/, "");
-      if (item.learned) {
-        label.textContent = `✦ ${rawName || item.id}`;
-      } else if (item.is_skill_bundle) {
-        label.textContent = `📦 ${rawName || item.id}`;
-      } else {
-        label.textContent = rawName || item.id || "";
-      }
+      const label = document.createElement("span");
+      label.textContent = rawName || item.id || "";
+      chip.title = `${rawName || item.id} — 点击查看全文详情`;
+      chip.onclick = () => openSkillsModal({ filter: "all", selectId: item.id, opener: chip });
 
-      const tipLines = [];
-      if (item.learned) {
-        tipLines.push("[AI 自学习生成]");
-      } else if (item.is_skill_bundle) {
-        const extras = [];
-        if (Array.isArray(item.scripts) && item.scripts.length) extras.push(`${item.scripts.length} 个脚本`);
-        if (Array.isArray(item.resources) && item.resources.length) extras.push(`${item.resources.length} 份参考`);
-        tipLines.push(extras.length ? `[标准 Skill 包 · ${extras.join(" / ")}]` : "[标准 Skill 包]");
-      }
-      if (item.relative_path || item.id) {
-        tipLines.push(item.relative_path || `${item.id}.md`);
-      }
-      if (item.description) {
-        tipLines.push(item.description);
-      }
-      if (Array.isArray(item.match) && item.match.length) {
-        tipLines.push(`匹配：${item.match.join("、")}`);
-      }
-      chip.title = tipLines.join("\n");
-      const inSkillsRoot = String(item.relative_path || "").startsWith("ai-skills/");
-      chip.onclick = inSkillsRoot ? openSkillsExplorer : openGuidesExplorer;
-
-      chip.appendChild(icon);
-      chip.appendChild(label);
+      chip.append(createGuideTypeSvg(kind, 13), label);
       listEl.appendChild(chip);
+    }
+
+    const hiddenRemain = items.length - previewItems.length;
+    if (hiddenRemain > 0) {
+      const moreBtn = document.createElement("button");
+      moreBtn.type = "button";
+      moreBtn.className = "guide-chip guide-chip-more";
+      moreBtn.textContent = `+${hiddenRemain} 查看全部`;
+      moreBtn.setAttribute("aria-label", `还有 ${hiddenRemain} 份技能与提示词，点击打开检索库查看全部`);
+      moreBtn.onclick = () => openSkillsModal({ filter: "all", opener: moreBtn });
+      listEl.appendChild(moreBtn);
+    }
+
+    if ($("skillsModal") && !$("skillsModal").hidden) {
+      refreshSkillsModalView(true);
+    }
+  }
+
+  function clearPendingLearnedDelete() {
+    pendingDeleteLearnedId = "";
+    clearTimeout(pendingDeleteLearnedTimer);
+    pendingDeleteLearnedTimer = null;
+    if ($("btnDeleteLearnedSkill")) {
+      $("btnDeleteLearnedSkill").textContent = "删除此自学习";
+      $("btnDeleteLearnedSkill").className = "btn-outline btn-xs btn-danger-hover";
+    }
+  }
+
+  function openSkillsModal(opts = {}) {
+    const modal = $("skillsModal");
+    if (!modal) return;
+    skillsModalOpener = opts.opener || document.activeElement;
+    skillsModalFilter = opts.filter || "all";
+    skillsModalQuery = "";
+    if ($("skillsSearchInput")) $("skillsSearchInput").value = "";
+    if ($("btnClearSkillsSearch")) $("btnClearSkillsSearch").hidden = true;
+    if (opts.selectId) selectedSkillId = opts.selectId;
+    clearPendingLearnedDelete();
+    modal.hidden = false;
+    refreshSkillsModalView(Boolean(opts.selectId));
+    setTimeout(() => {
+      if ($("skillsSearchInput")) $("skillsSearchInput").focus();
+    }, 20);
+  }
+
+  function closeSkillsModal() {
+    const modal = $("skillsModal");
+    if (!modal || modal.hidden) return;
+    modal.hidden = true;
+    clearPendingLearnedDelete();
+    if (skillsModalOpener && typeof skillsModalOpener.focus === "function") {
+      skillsModalOpener.focus();
+    }
+    skillsModalOpener = null;
+  }
+
+  function refreshSkillsModalView(preserveSelection) {
+    const items = allGuidesCache || [];
+    let bundleCnt = 0;
+    let manualCnt = 0;
+    let learnedCnt = 0;
+    for (const it of items) {
+      const cat = classifyGuideItem(it);
+      if (cat === "bundle") bundleCnt++;
+      else if (cat === "learned") learnedCnt++;
+      else manualCnt++;
+    }
+    if ($("skillsModalTotalBadge")) {
+      $("skillsModalTotalBadge").textContent = `共 ${items.length} 份`;
+      $("skillsModalTotalBadge").className = items.length ? "pill pill-ok" : "pill pill-neutral";
+    }
+    if ($("tabCntAll")) $("tabCntAll").textContent = String(items.length);
+    if ($("tabCntBundle")) $("tabCntBundle").textContent = String(bundleCnt);
+    if ($("tabCntManual")) $("tabCntManual").textContent = String(manualCnt);
+    if ($("tabCntLearned")) $("tabCntLearned").textContent = String(learnedCnt);
+
+    document.querySelectorAll("#skillsFilterTabs .skills-filter-tab").forEach((tab) => {
+      const active = tab.dataset.cat === skillsModalFilter;
+      tab.classList.toggle("active", active);
+      tab.setAttribute("aria-selected", String(active));
+    });
+
+    const q = (skillsModalQuery || "").trim().toLowerCase();
+    skillsFilteredList = items.filter((it) => {
+      const cat = classifyGuideItem(it);
+      if (skillsModalFilter !== "all" && cat !== skillsModalFilter) return false;
+      if (!q) return true;
+      const hay = [
+        it.name || "",
+        it.id || "",
+        it.relative_path || "",
+        it.description || "",
+        Array.isArray(it.match) ? it.match.join(" ") : "",
+      ].join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+
+    const listEl = $("skillsMasterList");
+    if (!listEl) return;
+    listEl.innerHTML = "";
+    skillsRenderedCount = 0;
+
+    if (!skillsFilteredList.length) {
+      const empty = document.createElement("div");
+      empty.className = "skills-list-empty";
+      empty.textContent = q ? "未找到匹配的技能或提示词，请换个关键词试试。" : "该分类下暂无条目。";
+      listEl.appendChild(empty);
+      if ($("skillsMasterFoot")) $("skillsMasterFoot").textContent = "0 项匹配";
+      selectedSkillId = "";
+      renderSkillInspectorEmpty();
+      return;
+    }
+
+    if (!preserveSelection || !skillsFilteredList.some((x) => x.id === selectedSkillId)) {
+      selectedSkillId = skillsFilteredList[0].id;
+    }
+    appendSkillsListChunk();
+    if ($("skillsMasterFoot")) {
+      $("skillsMasterFoot").textContent = q || skillsModalFilter !== "all"
+        ? `匹配 ${skillsFilteredList.length} / ${items.length} 份`
+        : `共 ${items.length} 份`;
+    }
+    selectSkillInModal(selectedSkillId, false);
+  }
+
+  function appendSkillsListChunk() {
+    const listEl = $("skillsMasterList");
+    if (!listEl || skillsRenderedCount >= skillsFilteredList.length) return;
+    const frag = document.createDocumentFragment();
+    const end = Math.min(skillsRenderedCount + SKILL_LIST_PAGE_CHUNK, skillsFilteredList.length);
+    for (let i = skillsRenderedCount; i < end; i++) {
+      const item = skillsFilteredList[i];
+      const kind = classifyGuideItem(item);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "skill-list-item";
+      btn.dataset.skillId = item.id;
+      btn.setAttribute("role", "option");
+      const isSel = item.id === selectedSkillId;
+      if (isSel) btn.classList.add("is-selected");
+      btn.setAttribute("aria-selected", String(isSel));
+
+      const iconWrap = document.createElement("span");
+      iconWrap.className = `skill-list-icon ${kind === "bundle" ? "is-bundle" : (kind === "learned" ? "is-learned" : "")}`;
+      iconWrap.appendChild(createGuideTypeSvg(kind, 14));
+
+      const txt = document.createElement("div");
+      txt.className = "skill-list-text";
+      const nm = document.createElement("div");
+      nm.className = "skill-list-name";
+      nm.textContent = (item.name || item.id || "").replace(/（默认示例）$/, "");
+      const sub = document.createElement("div");
+      sub.className = "skill-list-sub";
+      if (Array.isArray(item.match) && item.match.length) {
+        sub.textContent = item.match.slice(0, 4).join(" · ");
+      } else {
+        sub.textContent = item.relative_path || item.id || "";
+      }
+      txt.append(nm, sub);
+      btn.append(iconWrap, txt);
+      btn.onclick = () => selectSkillInModal(item.id, true);
+      frag.appendChild(btn);
+    }
+    listEl.appendChild(frag);
+    skillsRenderedCount = end;
+  }
+
+  function renderSkillInspectorEmpty() {
+    if ($("skillsDetailEmpty")) $("skillsDetailEmpty").hidden = false;
+    if ($("skillsDetailContent")) $("skillsDetailContent").hidden = true;
+  }
+
+  async function selectSkillInModal(id, scrollIntoViewIfNeeded) {
+    selectedSkillId = id;
+    clearPendingLearnedDelete();
+    const listEl = $("skillsMasterList");
+    if (listEl) {
+      // Ensure target index is rendered if selected programmatically beyond initial chunk
+      const targetIdx = skillsFilteredList.findIndex((x) => x.id === id);
+      while (targetIdx >= skillsRenderedCount && skillsRenderedCount < skillsFilteredList.length) {
+        appendSkillsListChunk();
+      }
+      listEl.querySelectorAll(".skill-list-item").forEach((el) => {
+        const match = el.dataset.skillId === id;
+        el.classList.toggle("is-selected", match);
+        el.setAttribute("aria-selected", String(match));
+        if (match && scrollIntoViewIfNeeded) {
+          el.scrollIntoView({ block: "nearest" });
+        }
+      });
+    }
+
+    const meta = allGuidesCache.find((x) => x.id === id);
+    if (!meta) {
+      renderSkillInspectorEmpty();
+      return;
+    }
+    if ($("skillsDetailEmpty")) $("skillsDetailEmpty").hidden = true;
+    if ($("skillsDetailContent")) $("skillsDetailContent").hidden = false;
+
+    const kind = classifyGuideItem(meta);
+    $("skillDetailTitle").textContent = meta.name || meta.id;
+    const pill = $("skillDetailTypePill");
+    if (kind === "bundle") {
+      pill.textContent = "标准 Skill 包";
+      pill.className = "pill pill-warn";
+    } else if (kind === "learned") {
+      pill.textContent = "AI 自学习";
+      pill.className = "pill pill-ok";
+    } else {
+      pill.textContent = "手写提示词";
+      pill.className = "pill pill-neutral";
+    }
+    $("skillDetailPath").textContent = meta.relative_path || `${meta.id}.md`;
+
+    const descEl = $("skillDetailDesc");
+    if (meta.description) {
+      descEl.textContent = meta.description;
+      descEl.hidden = false;
+    } else {
+      descEl.textContent = "";
+      descEl.hidden = true;
+    }
+
+    const tagsEl = $("skillDetailTags");
+    tagsEl.innerHTML = "";
+    const terms = Array.isArray(meta.match) ? meta.match : [];
+    const scripts = Array.isArray(meta.scripts) ? meta.scripts : [];
+    const resources = Array.isArray(meta.resources) ? meta.resources : [];
+    for (const sc of scripts) {
+      const t = document.createElement("span");
+      t.className = "skill-meta-tag skill-meta-tag-accent";
+      t.textContent = `脚本: ${sc}`;
+      tagsEl.appendChild(t);
+    }
+    for (const rs of resources) {
+      const t = document.createElement("span");
+      t.className = "skill-meta-tag skill-meta-tag-accent";
+      t.textContent = `参考: ${rs}`;
+      tagsEl.appendChild(t);
+    }
+    for (const kw of terms) {
+      const t = document.createElement("span");
+      t.className = "skill-meta-tag";
+      t.textContent = kw;
+      tagsEl.appendChild(t);
+    }
+    tagsEl.hidden = tagsEl.childElementCount === 0;
+
+    if ($("btnDeleteLearnedSkill")) {
+      $("btnDeleteLearnedSkill").hidden = !meta.learned;
+    }
+
+    const bodyEl = $("skillDetailBody");
+    if (skillDetailCache.has(id)) {
+      bodyEl.textContent = skillDetailCache.get(id);
+      return;
+    }
+    bodyEl.textContent = "正在读取正文…";
+    try {
+      const detail = await invoke("read_ai_guide_detail", { id });
+      const txt = (detail && detail.body) || "（文件正文为空）";
+      skillDetailCache.set(id, txt);
+      if (selectedSkillId === id) {
+        bodyEl.textContent = txt;
+      }
+    } catch (e) {
+      if (selectedSkillId === id) {
+        bodyEl.textContent = `读取失败：${e}`;
+      }
     }
   }
 
@@ -1280,6 +1585,7 @@
         data.ai_config.guides = guides;
         if (mem) data.ai_config.memory = mem;
       }
+      skillDetailCache.clear();
       renderAiGuides(guides);
       if (mem) renderAiMemory(mem);
     } catch (_) {
@@ -1294,11 +1600,116 @@
     try {
       const guides = await invoke("refresh_ai_guides");
       if (data && data.ai_config) data.ai_config.guides = guides;
+      skillDetailCache.clear();
       renderAiGuides(guides);
       toast(`已刷新（${guides.count || 0} 份）`);
     } catch (e) {
       toast(String(e));
     }
+  }
+
+  if ($("btnBrowseSkills")) {
+    $("btnBrowseSkills").onclick = () => openSkillsModal({ filter: "all", opener: $("btnBrowseSkills") });
+  }
+  document.querySelectorAll("#skillsCatStrip .skills-cat-tile").forEach((tile) => {
+    tile.onclick = () => openSkillsModal({ filter: tile.dataset.filter || "all", opener: tile });
+  });
+  if ($("btnCloseSkillsModal")) {
+    $("btnCloseSkillsModal").onclick = closeSkillsModal;
+  }
+  if ($("skillsModal")) {
+    $("skillsModal").onclick = (e) => {
+      if (e.target === $("skillsModal")) closeSkillsModal();
+    };
+  }
+  if ($("btnModalRefreshSkills")) {
+    $("btnModalRefreshSkills").onclick = refreshGuidesList;
+  }
+  if ($("skillsSearchInput")) {
+    $("skillsSearchInput").oninput = () => {
+      skillsModalQuery = $("skillsSearchInput").value || "";
+      if ($("btnClearSkillsSearch")) $("btnClearSkillsSearch").hidden = !skillsModalQuery;
+      refreshSkillsModalView(true);
+    };
+    $("skillsSearchInput").onkeydown = (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        if (!skillsFilteredList.length) return;
+        e.preventDefault();
+        const idx = skillsFilteredList.findIndex((x) => x.id === selectedSkillId);
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        const nextIdx = Math.max(0, Math.min(skillsFilteredList.length - 1, (idx < 0 ? 0 : idx) + delta));
+        selectSkillInModal(skillsFilteredList[nextIdx].id, true);
+      }
+    };
+  }
+  if ($("btnClearSkillsSearch")) {
+    $("btnClearSkillsSearch").onclick = () => {
+      skillsModalQuery = "";
+      if ($("skillsSearchInput")) {
+        $("skillsSearchInput").value = "";
+        $("skillsSearchInput").focus();
+      }
+      $("btnClearSkillsSearch").hidden = true;
+      refreshSkillsModalView(true);
+    };
+  }
+  document.querySelectorAll("#skillsFilterTabs .skills-filter-tab").forEach((tab) => {
+    tab.onclick = () => {
+      skillsModalFilter = tab.dataset.cat || "all";
+      refreshSkillsModalView(true);
+    };
+  });
+  if ($("skillsMasterList")) {
+    $("skillsMasterList").onscroll = () => {
+      const el = $("skillsMasterList");
+      if (el.scrollHeight - el.scrollTop - el.clientHeight < 100) {
+        appendSkillsListChunk();
+      }
+    };
+  }
+  if ($("btnCopySkillBody")) {
+    $("btnCopySkillBody").onclick = async () => {
+      const txt = ($("skillDetailBody") && $("skillDetailBody").textContent) || "";
+      if (!txt.trim()) return;
+      await copyValue(txt, "技能正文");
+    };
+  }
+  if ($("btnOpenSkillFolder")) {
+    $("btnOpenSkillFolder").onclick = () => {
+      const meta = allGuidesCache.find((x) => x.id === selectedSkillId);
+      const inSkills = meta && String(meta.relative_path || "").startsWith("ai-skills/");
+      if (inSkills) openSkillsExplorer();
+      else openGuidesExplorer();
+    };
+  }
+  if ($("btnDeleteLearnedSkill")) {
+    $("btnDeleteLearnedSkill").onclick = async () => {
+      if (!selectedSkillId) return;
+      if (pendingDeleteLearnedId !== selectedSkillId) {
+        clearPendingLearnedDelete();
+        pendingDeleteLearnedId = selectedSkillId;
+        $("btnDeleteLearnedSkill").textContent = "确认删除";
+        $("btnDeleteLearnedSkill").className = "btn-danger-xs";
+        pendingDeleteLearnedTimer = setTimeout(clearPendingLearnedDelete, 3200);
+        return;
+      }
+      const targetId = selectedSkillId;
+      clearPendingLearnedDelete();
+      try {
+        const res = await invoke("delete_ai_learned_guide", { id: targetId });
+        skillDetailCache.delete(targetId);
+        if (data && data.ai_config) {
+          if (res && res.guides) data.ai_config.guides = res.guides;
+          if (res && res.memory) data.ai_config.memory = res.memory;
+        }
+        if (res && res.guides) renderAiGuides(res.guides);
+        if (res && res.memory) renderAiMemory(res.memory);
+        toast("已删除该自学习条目");
+      } catch (e) {
+        toast(String(e));
+      }
+    };
   }
 
   $("btnOpenGuidesDir").onclick = openGuidesExplorer;
@@ -1398,6 +1809,11 @@
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if ($("skillsModal") && !$("skillsModal").hidden) {
+        e.preventDefault();
+        closeSkillsModal();
+        return;
+      }
       setGuidesMenuOpen(false);
     }
   });
